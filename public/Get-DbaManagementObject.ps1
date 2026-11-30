@@ -308,8 +308,10 @@ function Get-DbaManagementObject {
         foreach ($computer in $ComputerName) {
             try {
                 # IsLocalHost also knows the FQDN and the addresses of this computer, which remoting would answer
-                # from a session without the assemblies of this one.
-                if ($computer.IsLocalHost) {
+                # from a session without the assemblies of this one. $env:COMPUTERNAME, the default, is this computer
+                # as well, even where IsLocalHost does not know it: on macOS dbatools sets it from hostname, and that
+                # name can differ from the one .NET reports for the computer.
+                if ($computer.IsLocalHost -or $computer.ComputerName -eq $env:COMPUTERNAME) {
                     Write-Message -Level Verbose -Message "Executing scriptblock against $computer"
                     Invoke-Command -Scriptblock $scriptBlock -ArgumentList $VersionNumber, $false -ErrorAction Stop
                 } else {
