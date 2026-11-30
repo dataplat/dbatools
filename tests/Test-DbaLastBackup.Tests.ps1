@@ -483,4 +483,54 @@ Describe $CommandName -Tag IntegrationTests {
             ($null -eq $fileresult) | Should -Be $true
         }
     }
+
+    Context "A striped backup with a missing file" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The restore needs every file of a striped backup, so a backup to two files of which one is gone has to stop
+            # before the restore.
+            $stripedDbName = "dbatoolsci_stripedbackup$random"
+            $server = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            $server.Query("CREATE DATABASE [$stripedDbName]")
+            $splatStripedBackup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $stripedDbName
+                Path        = $backupPath
+                FileCount   = 2
+            }
+            $stripedBackup = Backup-DbaDatabase @splatStripedBackup
+            $missingFile = $stripedBackup.BackupPath[1]
+            Remove-Item -Path $missingFile
+
+            # An instance that reads the backup folder through a share asks its SMB client, which remembers for about ten
+            # seconds that the file was there. The test waits until the instance itself no longer finds the file.
+            $missingFileDeadline = (Get-Date).AddSeconds(60)
+            while ((Test-DbaPath -SqlInstance $TestConfig.InstanceSingle -Path $missingFile) -and (Get-Date) -lt $missingFileDeadline) {
+                Start-Sleep -Seconds 1
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $stripedResults = Test-DbaLastBackup -SqlInstance $TestConfig.InstanceSingle -Database $stripedDbName
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $stripedDbName, "dbatools-testrestore-$stripedDbName" | Remove-DbaDatabase
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Should skip the restore and report the backup files as missing" {
+            @($stripedBackup.BackupPath).Count | Should -Be 2
+            Test-DbaPath -SqlInstance $TestConfig.InstanceSingle -Path $missingFile | Should -BeFalse
+            @($stripedResults).Count | Should -Be 1
+            $stripedResults.FileExists | Should -BeFalse
+            $stripedResults.RestoreResult | Should -Be "Skipped"
+            $stripedResults.DbccResult | Should -Be "Skipped"
+            $WarnVar | Should -BeNullOrEmpty
+        }
+    }
 }

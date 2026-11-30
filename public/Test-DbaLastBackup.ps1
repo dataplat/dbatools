@@ -191,7 +191,7 @@ function Test-DbaLastBackup {
         - SourceServer (string) - Name of the source SQL Server instance where the backup originated
         - TestServer (string) - Name of the destination SQL Server instance where the restore was tested
         - Database (string) - Name of the database being tested
-        - FileExists (boolean) - Whether the backup files were found and accessible ($true, $false, or $null)
+        - FileExists (boolean) - Whether the backup files were found and accessible ($true, $false, or $null); a backup at a URL (S3, Azure Blob Storage) is not checked before the restore and reports $true
         - Size (dbasize) - Total size of the backup files; dbasize object convertible to Bytes, KB, MB, GB, TB
         - RestoreResult (string) - Result of the restore operation: "Success", "Failure", "Skipped", or error message
         - DbccResult (string) - Result of the DBCC CHECKDB operation: "Success", "Failure", "Skipped", or detailed error
@@ -724,6 +724,12 @@ function Test-DbaLastBackup {
             $fileexists = $true
             $skipRestoreResult = $null
             $skipDbccResult = $null
+            # The files of the full backup. A striped backup has several, and the restore needs every one of them.
+            $fullBackupFiles = @($lastbackup[0].Path)
+            # A backup at a URL is in S3 or Azure Blob Storage, where every instance with the credential reads it. Test-DbaPath
+            # asks the instance for a file on its disks and answers "not found" for every URL, so a backup at a URL skips that
+            # check. The restore below shows whether the instance can read it.
+            $isUrlBackup = $fullBackupFiles[0] -like "http*" -or $fullBackupFiles[0] -like "s3*"
 
             if (-not $copysuccess) {
                 Write-Message -Level Verbose -Message "Failed to copy backups."
@@ -741,21 +747,18 @@ function Test-DbaLastBackup {
                 $fileexists = $false
                 $skipRestoreResult = "Skipped"
                 $skipDbccResult = "Skipped"
-            } elseif ($source -ne $destination -and $lastbackup[0].Path.StartsWith("\\") -eq $false -and $lastbackup[0].Path -notlike "http*" -and $lastbackup[0].Path -notlike "s3*" -and -not $CopyFile) {
+            } elseif ($source -ne $destination -and $lastbackup[0].Path.StartsWith("\\") -eq $false -and -not $isUrlBackup -and -not $CopyFile) {
                 Write-Message -Level Verbose -Message "Path not UNC or cloud storage and source does not match destination. Use -CopyFile to move the backup file."
                 $fileexists = "Skipped"
                 $skipRestoreResult = "Restore not located on shared location"
                 $skipDbccResult = "Skipped"
-            } elseif (($lastbackup[0].Path | ForEach-Object { Test-DbaPath -SqlInstance $destserver -Path $_ }) -eq $false) {
+            } elseif (-not $isUrlBackup -and @($fullBackupFiles | ForEach-Object { Test-DbaPath -SqlInstance $destserver -Path $PSItem }) -contains $false) {
+                # One answer per file. -eq would filter the answers of a striped backup instead of comparing them, and a
+                # backup with one of two files missing would go on to the restore.
                 Write-Message -Level Verbose -Message "SQL Server cannot find backup."
                 $fileexists = $false
                 $skipRestoreResult = "Skipped"
                 $skipDbccResult = "Skipped"
-            }
-
-            if (-not $skipRestoreResult -and ($lastbackup[0].Path -like "http*" -or $lastbackup[0].Path -like "s3*")) {
-                Write-Message -Level Verbose -Message "Looking good."
-                $fileexists = $true
             }
 
             $null = $workItems.Add(@{
