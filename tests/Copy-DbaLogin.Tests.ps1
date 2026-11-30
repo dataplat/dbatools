@@ -2854,5 +2854,82 @@ CREATE LOGIN [$sourceSaName] WITH PASSWORD = N'dbatools.IO_$(Get-Random)', CHECK
                 $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $restoreSaQuery -EnableException
             }
         }
+
+        It "gives the database and the job of a dropped login to sa under the name that -SyncSaName gave it" {
+            # The sa of the source gets a name that comes first among the logins of the copy. So the copy skips it first and
+            # renames the sa of the destination, and only then drops the login that owns a database and a job there.
+            $renamedSourceSaName = "dbatoolsci_a_sa_$(Get-Random)"
+            $ownerLoginName = "dbatoolsci_z_owner_$(Get-Random)"
+            $ownerObjectName = "dbatoolsci_saowner_$(Get-Random)"
+
+            # Puts the sa of the source back under its name.
+            $restoreSourceSaQuery = @"
+DECLARE @saName sysname = (SELECT name FROM sys.server_principals WHERE principal_id = 1);
+DECLARE @renameSa nvarchar(max) = N'ALTER LOGIN ' + QUOTENAME(@saName) + N' WITH NAME = [$sourceSaName]';
+IF @saName <> N'$sourceSaName' EXEC (@renameSa);
+"@
+            try {
+                $splatRenameSourceSa = @{
+                    SqlInstance     = $TestConfig.InstanceCopy1
+                    Query           = "ALTER LOGIN [$sourceSaName] WITH NAME = [$renamedSourceSaName]"
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatRenameSourceSa
+                $splatOwnerLogin = @{
+                    SqlInstance     = $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2
+                    Query           = "CREATE LOGIN [$ownerLoginName] WITH PASSWORD = N'dbatools.IO_$(Get-Random)', CHECK_POLICY = OFF"
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatOwnerLogin
+                $splatOwnerDb = @{
+                    SqlInstance     = $TestConfig.InstanceCopy2
+                    Name            = $ownerObjectName
+                    Owner           = $ownerLoginName
+                    EnableException = $true
+                }
+                $null = New-DbaDatabase @splatOwnerDb
+                $splatOwnerJob = @{
+                    SqlInstance     = $TestConfig.InstanceCopy2
+                    Job             = $ownerObjectName
+                    OwnerLogin      = $ownerLoginName
+                    EnableException = $true
+                }
+                $null = New-DbaAgentJob @splatOwnerJob
+
+                @((Get-DbaLogin -SqlInstance $TestConfig.InstanceCopy1 -Login $renamedSourceSaName, $ownerLoginName).Name)[0] | Should -Be $renamedSourceSaName
+
+                $splatOwnerCopy = @{
+                    Source      = $TestConfig.InstanceCopy1
+                    Destination = $TestConfig.InstanceCopy2
+                    Login       = $renamedSourceSaName, $ownerLoginName
+                    Force       = $true
+                    SyncSaName  = $true
+                }
+                $resultsOwnerCopy = Copy-DbaLogin @splatOwnerCopy
+                @($resultsOwnerCopy).Count | Should -Be 1
+                $resultsOwnerCopy.Name | Should -Be $ownerLoginName
+                $resultsOwnerCopy.Status | Should -Be "Successful"
+                $WarnVar | Should -BeNullOrEmpty
+                (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $saNameQuery).name | Should -Be $renamedSourceSaName
+                (Get-DbaDatabase -SqlInstance $TestConfig.InstanceCopy2 -Database $ownerObjectName).Owner | Should -Be $renamedSourceSaName
+                (Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $ownerObjectName).OwnerLoginName | Should -Be $renamedSourceSaName
+            } finally {
+                $splatRestoreSourceSa = @{
+                    SqlInstance     = $TestConfig.InstanceCopy1
+                    Query           = $restoreSourceSaQuery
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatRestoreSourceSa
+                $splatRestoreDestSa = @{
+                    SqlInstance     = $TestConfig.InstanceCopy2
+                    Query           = $restoreSaQuery
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatRestoreDestSa
+                $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $ownerObjectName | Remove-DbaAgentJob -EnableException
+                $null = Get-DbaDatabase -SqlInstance $TestConfig.InstanceCopy2 -Database $ownerObjectName | Remove-DbaDatabase -EnableException
+                $null = Get-DbaLogin -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Login $ownerLoginName | Remove-DbaLogin -Force -EnableException
+            }
+        }
     }
 }
