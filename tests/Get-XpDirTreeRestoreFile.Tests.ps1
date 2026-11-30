@@ -191,6 +191,8 @@ Describe $CommandName -Tag IntegrationTests {
 
         $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $dbName -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $folderPath -Recurse -ErrorAction SilentlyContinue
+
+        $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
     }
 
     Context "Folders whose names the T-SQL has to quote" {
