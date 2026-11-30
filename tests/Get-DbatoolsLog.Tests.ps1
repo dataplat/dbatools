@@ -110,6 +110,33 @@ Describe $CommandName -Tag IntegrationTests {
             Wait-MessageLogLine -Marker $heldMarker | Should -Not -BeNullOrEmpty
         }
 
+        It "Writes a message whose write to the file failed once the file takes writes again" {
+            # A limit far above the size of the file, so that no new file is started while the current one is locked.
+            Set-DbatoolsConfig -FullName "Logging.MaxMessagefileBytes" -Value 100MB
+
+            $firstMarker = "dbatoolsci_logopen_$(Get-Random)"
+            Write-Message -Level Verbose -Message $firstMarker -FunctionName $CommandName
+            $firstMatch = Wait-MessageLogLine -Marker $firstMarker
+            $firstMatch | Should -Not -BeNullOrEmpty
+
+            # A lock on the bytes after the end of the file lets the logging runspace open the file, but every write fails,
+            # like on a full disk: the flush of the record fails, and the dispose of the writer fails again, because the
+            # writer still holds the bytes of the record. Twelve seconds cover two passes of the logging runspace. Closing
+            # the handle releases the lock.
+            $lockedMarker = "dbatoolsci_loglocked_$(Get-Random)"
+            $locker = [System.IO.File]::Open($firstMatch.Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            try {
+                $locker.Lock($locker.Length, 1MB)
+                Write-Message -Level Verbose -Message $lockedMarker -FunctionName $CommandName
+                Start-Sleep -Seconds 12
+            } finally {
+                $locker.Dispose()
+            }
+
+            Wait-MessageLogLine -Marker $lockedMarker | Should -Not -BeNullOrEmpty
+            "$([Dataplat.Dbatools.Runspace.RunspaceHost]::Runspaces["dbatools-logging"].State)" | Should -Be "Running"
+        }
+
         It "Keeps writing into one file when the size of a file is not limited" {
             Set-DbatoolsConfig -FullName "Logging.MaxMessagefileBytes" -Value 0
 

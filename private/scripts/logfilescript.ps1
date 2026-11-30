@@ -180,7 +180,15 @@ $scriptBlock = {
                 $null = 1
             } finally {
                 if ($writer) {
-                    $writer.Dispose()
+                    # Dispose writes what the writer still holds, and after a write that failed, on a full disk for example,
+                    # it holds the bytes of that record and fails again. That error stays here: the record waits in
+                    # $pendingLine for the next pass, and an error that left this block would end the logging runspace. The
+                    # file is closed all the same.
+                    try {
+                        $writer.Dispose()
+                    } catch {
+                        $null = 1
+                    }
                 }
             }
             #endregion Process Logs
