@@ -231,12 +231,15 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             }
         }
 
-        It "warns that sqlcmd could not replay the file" {
+        It "warns that sqlcmd could not replay the file, with the reason that sqlcmd gave" {
+            # The ODBC sqlcmd writes the reason to its error output, the Go sqlcmd to its output.
             ($replayWarning -join " ") | Should -BeLike "*sqlcmd could not replay the file*$missingDatabase*exit code*"
+            ($replayWarning -join " ") | Should -Match "exit code \d+\. \S"
         }
 
         It "throws the same with -EnableException" {
             $replayException.Exception.Message | Should -BeLike "*sqlcmd could not replay the file*$missingDatabase*exit code*"
+            $replayException.Exception.Message | Should -Match "exit code \d+\. \S"
         }
     }
 

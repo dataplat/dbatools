@@ -65,7 +65,7 @@ function Invoke-DbaXEReplay {
 
         If a replayed batch fails, the error message from sqlcmd is returned as a string. If no output is produced by the queries, nothing is returned.
 
-        If sqlcmd cannot run the replay at all and exits with a code other than 0, for example because it cannot connect to the instance or open the database, the command writes a warning with the exit code and the error output of sqlcmd, or throws with -EnableException.
+        If sqlcmd cannot run the replay at all and exits with a code other than 0, for example because it cannot connect to the instance or open the database, the command writes a warning with the exit code and the reason sqlcmd gave (its error output, or else the last lines of its output), or throws with -EnableException.
 
     .EXAMPLE
         PS C:\> Read-DbaXEFile -Path C:\temp\sample.xel | Invoke-DbaXEReplay -SqlInstance sql2017
@@ -253,14 +253,23 @@ function Invoke-DbaXEReplay {
                         # The error output is read in the background, so that neither of the two outputs can fill its pipe
                         # and stop sqlcmd while the other one is read.
                         $errorOutput = $process.StandardError.ReadToEndAsync()
+                        # The last lines of the output, for the warning below. The array is cut back to ten lines whenever
+                        # it reaches twenty.
+                        $outputTail = @()
                         while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
+                            $newline = $line.Trim()
+                            if ($newline) {
+                                $outputTail += $newline
+                                if ($outputTail.Count -ge 20) {
+                                    $outputTail = $outputTail[-10..-1]
+                                }
+                            }
                             if ($Raw) {
                                 $line
                                 continue
                             }
                             # sqlcmd underlines every column header with dashes as wide as the column, and several columns
                             # give one line of dash runs with spaces in between, so the whole line is tested.
-                            $newline = $line.Trim()
                             if ($newline -and $newline -notmatch "^[-\s]+$") {
                                 "$newline"
                             }
@@ -274,9 +283,14 @@ function Invoke-DbaXEReplay {
 
                     # Errors of the replayed batches come back as messages in the output and leave the exit code at 0.
                     # An exit code other than 0 means sqlcmd could not run the replay at all, for example because it could
-                    # not log in. The ODBC sqlcmd writes the reason to its error output only.
+                    # not log in. The ODBC sqlcmd writes the reason to its error output only, the Go sqlcmd to its output, so
+                    # the warning takes the error output or else the last lines of the output.
                     if ($exitCode -ne 0) {
-                        Stop-Function -Message "sqlcmd could not replay the file on $replayTarget, exit code $exitCode. $($sqlcmdErrors -join " ")" -Target $instance -Continue
+                        $failureReason = $sqlcmdErrors
+                        if (-not $failureReason) {
+                            $failureReason = $outputTail | Select-Object -Last 10
+                        }
+                        Stop-Function -Message "sqlcmd could not replay the file on $replayTarget, exit code $exitCode. $($failureReason -join " ")" -Target $instance -Continue
                     }
                 }
             }
