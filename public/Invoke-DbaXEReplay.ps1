@@ -237,6 +237,22 @@ function Invoke-DbaXEReplay {
                     if (Test-Bound -ParameterName SqlCredential) {
                         $startInfo.EnvironmentVariables["SQLCMDPASSWORD"] = $SqlCredential.GetNetworkCredential().Password
                     }
+                    # A Go sqlcmd built with Go 1.23 or later refuses a server certificate with a negative serial number,
+                    # also with -C, because the TLS handshake of Go parses the certificate also when it does not validate it.
+                    # SQL Server makes a certificate of its own when none is configured, and before SQL Server 2019 CU32 and
+                    # 2022 CU18 its random serial number can be negative: in the containers of SQL Server 2019 CU18 on Linux
+                    # about every second start gave one, and the replay failed with "x509: negative serial number" against a
+                    # server that the connection of dbatools accepts. x509negativeserial=1 in GODEBUG lets the Go sqlcmd read
+                    # such a certificate again. Only with -C, where the certificate is not validated anyway, and only for the
+                    # sqlcmd process. A setting of the caller wins; the ODBC sqlcmd does not read GODEBUG.
+                    if ($server.ConnectionContext.TrustServerCertificate) {
+                        $goDebug = $startInfo.EnvironmentVariables["GODEBUG"]
+                        if (-not $goDebug) {
+                            $startInfo.EnvironmentVariables["GODEBUG"] = "x509negativeserial=1"
+                        } elseif ($goDebug -notmatch "(^|,)\s*x509negativeserial=") {
+                            $startInfo.EnvironmentVariables["GODEBUG"] = "$goDebug,x509negativeserial=1"
+                        }
+                    }
 
                     if ($Raw) {
                         Write-Message -Message "Invoking XEReplay against $instance running on $($server.name) with raw output" -Level Verbose

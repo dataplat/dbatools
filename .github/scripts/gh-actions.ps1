@@ -301,6 +301,9 @@ END
         # default credential, whose password goes to sqlcmd through its environment. The file is written and removed with the
         # file methods of .NET, which keep a backslash in a path as a character of the file name on Linux. The workflow
         # installs sqlcmd, so a missing sqlcmd fails this test instead of skipping it.
+        # The replay runs on all three containers. Each one made a certificate of its own when it started, and in SQL Server
+        # 2019 before CU32 its random serial number is negative about every second time. The Go sqlcmd refuses such a
+        # certificate unless the command lets it read it, so with three of them the test meets one in most runs.
         $null = Get-Command -Name sqlcmd -CommandType Application -ErrorAction Stop
         $tempPath = [System.IO.Path]::GetTempPath()
         $replayFilesBefore = @((Get-ChildItem -LiteralPath $tempPath -Filter "*dbatools-replay-*" -Force).FullName)
@@ -308,10 +311,10 @@ END
             Name       = "sql_batch_completed"
             batch_text = "SELECT SUSER_SNAME() AS dbatoolsci_replay_login"
         }
-        $replayOutput = $batch | Invoke-DbaXEReplay -EnableException
+        $replayOutput = $batch | Invoke-DbaXEReplay -SqlInstance "localhost", "localhost:14333", "localhost:14334" -EnableException
         $replayFilesLeft = @(Get-ChildItem -LiteralPath $tempPath -Filter "*dbatools-replay-*" -Force | Where-Object FullName -notin $replayFilesBefore)
 
-        ($replayOutput -join " ") | Should -BeLike "*sqladmin*"
+        @($replayOutput | Where-Object { $PSItem -eq "sqladmin" }).Count | Should -Be 3
         $replayFilesLeft.Name | Should -BeNullOrEmpty
     }
 
