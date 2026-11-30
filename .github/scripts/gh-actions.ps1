@@ -295,6 +295,26 @@ END
         $publicFiles.Filename | Should -Be $sysadminFiles.Filename
     }
 
+    # The gallery job imports the released dbatools, which leaves its replay file behind on Linux until the fix of #10877 ships.
+    It -Skip:([bool]$env:DBATOOLS_GALLERY_TEST) "replays Extended Events on Linux and removes its replay file" {
+        # Invoke-DbaXEReplay writes the statements to a file in the temp folder and runs it with sqlcmd, as the login of the
+        # default credential, whose password goes to sqlcmd through its environment. The file is written and removed with the
+        # file methods of .NET, which keep a backslash in a path as a character of the file name on Linux. The workflow
+        # installs sqlcmd, so a missing sqlcmd fails this test instead of skipping it.
+        $null = Get-Command -Name sqlcmd -CommandType Application -ErrorAction Stop
+        $tempPath = [System.IO.Path]::GetTempPath()
+        $replayFilesBefore = @((Get-ChildItem -LiteralPath $tempPath -Filter "*dbatools-replay-*" -Force).FullName)
+        $batch = [PSCustomObject]@{
+            Name       = "sql_batch_completed"
+            batch_text = "SELECT SUSER_SNAME() AS dbatoolsci_replay_login"
+        }
+        $replayOutput = $batch | Invoke-DbaXEReplay -EnableException
+        $replayFilesLeft = @(Get-ChildItem -LiteralPath $tempPath -Filter "*dbatools-replay-*" -Force | Where-Object FullName -notin $replayFilesBefore)
+
+        ($replayOutput -join " ") | Should -BeLike "*sqladmin*"
+        $replayFilesLeft.Name | Should -BeNullOrEmpty
+    }
+
     It "copies a certificate" {
         $passwd = ConvertTo-SecureString "dbatools.IOXYZ" -AsPlainText -Force
         $null = New-DbaDbMasterKey -Database tempdb -SecurePassword $passwd -Confirm:$false

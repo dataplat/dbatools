@@ -20,7 +20,7 @@ function Invoke-DbaXEReplay {
 
         For MFA support, please use Connect-DbaInstance.
 
-        The replay itself runs in sqlcmd, which logs in with the user name of the credential (-U) and gets the password through the environment variable SQLCMDPASSWORD, so that it never shows on the command line of sqlcmd. That is SQL Server Authentication.
+        The replay itself runs in sqlcmd, which logs in with the user name of the credential (-U) and gets the password through the environment variable SQLCMDPASSWORD of the sqlcmd process, so that it never shows on the command line of sqlcmd and never enters the environment of the PowerShell session. That is SQL Server Authentication.
 
     .PARAMETER Database
         Sets the initial database context for the replayed SQL statements. This determines which database sqlcmd connects to before executing the captured queries.
@@ -59,7 +59,7 @@ function Invoke-DbaXEReplay {
 
         Returns the output from sqlcmd execution. The exact content depends on the SQL queries being replayed.
 
-        When -Raw is specified, all sqlcmd output is returned unmodified, including headers and formatting lines.
+        When -Raw is specified, the output of sqlcmd is returned unmodified, including headers and formatting lines. The error output of sqlcmd is not part of it, see below.
 
         When -Raw is not specified, output is filtered to remove sqlcmd formatting lines and column headers (lines containing only dashes), but query results and messages remain intact.
 
@@ -104,15 +104,57 @@ function Invoke-DbaXEReplay {
         #Variable marked as unused by PSScriptAnalyzer
         #$querycolumns = 'statement', 'batch_text'
 
-        if (-not (Get-Command sqlcmd -ErrorAction Ignore)) {
+        $sqlcmdCommand = Get-Command -Name sqlcmd -CommandType Application -ErrorAction Ignore | Select-Object -First 1
+        if (-not $sqlcmdCommand) {
             Stop-Function -Message "sqlcmd is not installed. Please install the SQL Server Command Line Utilities."
             return
         }
+        $sqlcmdPath = $sqlcmdCommand.Path
 
-        # The random part keeps two replays that start in the same minute from sharing one file.
+        function Join-SqlcmdArgument {
+            # Builds the command line of sqlcmd from single arguments, so that sqlcmd gets them back as they were: the C
+            # runtime of the ODBC sqlcmd, the Go sqlcmd and .NET on Linux and macOS all split it by the same rules. An
+            # argument with a space, a tab or a quote goes in quotes, a quote inside it gets a backslash, and the
+            # backslashes right before such a quote or before the closing quote are doubled.
+            param (
+                [string[]]$Argument
+            )
+            $quote = [char]34
+            $backslash = [char]92
+            $parts = foreach ($item in $Argument) {
+                if ($item.Length -gt 0 -and $item.IndexOfAny([char[]]@([char]32, [char]9, $quote)) -lt 0) {
+                    $item
+                    continue
+                }
+                $builder = New-Object System.Text.StringBuilder
+                $null = $builder.Append($quote)
+                $backslashCount = 0
+                foreach ($character in $item.ToCharArray()) {
+                    if ($character -eq $backslash) {
+                        $backslashCount++
+                        continue
+                    }
+                    if ($character -eq $quote) {
+                        $null = $builder.Append($backslash, 2 * $backslashCount + 1)
+                    } elseif ($backslashCount -gt 0) {
+                        $null = $builder.Append($backslash, $backslashCount)
+                    }
+                    $null = $builder.Append($character)
+                    $backslashCount = 0
+                }
+                if ($backslashCount -gt 0) {
+                    $null = $builder.Append($backslash, 2 * $backslashCount)
+                }
+                $null = $builder.Append($quote)
+                $builder.ToString()
+            }
+            $parts -join " "
+        }
+
+        # The random part keeps two replays that start in the same minute from sharing one file. Path.Combine and not a
+        # backslash: on Linux and macOS the file methods of .NET below keep a backslash as a character of the file name.
         $timestamp = (Get-Date -Format yyyyMMddHHmm)
-        $temp = ([System.IO.Path]::GetTempPath()).TrimEnd("\")
-        $filename = "$temp\dbatools-replay-$timestamp-$(Get-Random).sql"
+        $filename = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "dbatools-replay-$timestamp-$(Get-Random).sql")
 
         # The file starts with the byte order mark of UTF-8. Without a mark every sqlcmd reads the file in an encoding
         # of its own: the ODBC sqlcmd in the ANSI code page, the Go sqlcmd as UTF-8. Add-Content writes the ANSI code page
@@ -143,18 +185,8 @@ function Invoke-DbaXEReplay {
     end {
         # The replay file holds the captured statements, so it is removed in the finally, also when the replay stops
         # early or throws under -EnableException.
-        $restoreSqlcmdPassword = $false
         try {
             if (Test-FunctionInterrupt) { return }
-
-            # sqlcmd reads the password for -U from the environment variable SQLCMDPASSWORD. With -P on the command line
-            # every user of the computer could read it from the process list while sqlcmd runs. The value the variable had
-            # before is put back in the finally.
-            $callerSqlcmdPassword = [Environment]::GetEnvironmentVariable("SQLCMDPASSWORD")
-            $restoreSqlcmdPassword = $true
-            if (Test-Bound -ParameterName SqlCredential) {
-                [Environment]::SetEnvironmentVariable("SQLCMDPASSWORD", $SqlCredential.GetNetworkCredential().Password)
-            }
 
             foreach ($instance in $SqlInstance) {
                 try {
@@ -191,53 +223,71 @@ function Invoke-DbaXEReplay {
                         $replayTarget += " in database $databaseContext"
                     }
 
+                    # sqlcmd runs as a process of its own, and with -SqlCredential the password goes into the environment of
+                    # that process only, as SQLCMDPASSWORD, which sqlcmd reads for -U. With -P on the command line every user
+                    # of the computer could read it from the process list, and in the environment of this process every
+                    # runspace sees it: two replays at the same time started sqlcmd with the password of each other.
+                    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+                    $startInfo.FileName = $sqlcmdPath
+                    $startInfo.Arguments = Join-SqlcmdArgument -Argument $sqlcmdArguments
+                    $startInfo.UseShellExecute = $false
+                    $startInfo.CreateNoWindow = $true
+                    $startInfo.RedirectStandardOutput = $true
+                    $startInfo.RedirectStandardError = $true
+                    if (Test-Bound -ParameterName SqlCredential) {
+                        $startInfo.EnvironmentVariables["SQLCMDPASSWORD"] = $SqlCredential.GetNetworkCredential().Password
+                    }
+
+                    if ($Raw) {
+                        Write-Message -Message "Invoking XEReplay against $instance running on $($server.name) with raw output" -Level Verbose
+                    } else {
+                        Write-Message -Message "Invoking XEReplay against $instance running on $($server.name)" -Level Verbose
+                    }
+                    try {
+                        $process = [System.Diagnostics.Process]::Start($startInfo)
+                    } catch {
+                        Stop-Function -Message "Could not start sqlcmd ($sqlcmdPath) to replay the file on $replayTarget." -ErrorRecord $_ -Target $instance -Continue
+                    }
+
+                    try {
+                        # The error output is read in the background, so that neither of the two outputs can fill its pipe
+                        # and stop sqlcmd while the other one is read.
+                        $errorOutput = $process.StandardError.ReadToEndAsync()
+                        while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
+                            if ($Raw) {
+                                $line
+                                continue
+                            }
+                            # sqlcmd underlines every column header with dashes as wide as the column, and several columns
+                            # give one line of dash runs with spaces in between, so the whole line is tested.
+                            $newline = $line.Trim()
+                            if ($newline -and $newline -notmatch "^[-\s]+$") {
+                                "$newline"
+                            }
+                        }
+                        $process.WaitForExit()
+                        $exitCode = $process.ExitCode
+                        $sqlcmdErrors = @($errorOutput.Result -split "\r?\n" | ForEach-Object { $PSItem.Trim() } | Where-Object { $PSItem })
+                    } finally {
+                        $process.Dispose()
+                    }
+
                     # Errors of the replayed batches come back as messages in the output and leave the exit code at 0.
                     # An exit code other than 0 means sqlcmd could not run the replay at all, for example because it could
                     # not log in. The ODBC sqlcmd writes the reason to its error output only.
-                    if ($Raw) {
-                        Write-Message -Message "Invoking XEReplay against $instance running on $($server.name) with raw output" -Level Verbose
-                        & sqlcmd @sqlcmdArguments
-                        if ($LASTEXITCODE -ne 0) {
-                            Stop-Function -Message "sqlcmd could not replay the file on $replayTarget, exit code $LASTEXITCODE." -Target $instance -Continue
-                        }
-                        continue
-                    }
-
-                    Write-Message -Message "Invoking XEReplay against $instance running on $($server.name)" -Level Verbose
-                    # The error output is collected with the output, in a scope of its own: Windows PowerShell turns every
-                    # line a native command writes to its error output into an error, and with an ErrorActionPreference
-                    # of Stop in the caller the first such line would end the command.
-                    $output = & {
-                        $ErrorActionPreference = "Continue"
-                        & sqlcmd @sqlcmdArguments 2>&1
-                    }
-                    $exitCode = $LASTEXITCODE
-                    $sqlcmdErrors = @()
-
-                    # sqlcmd underlines every column header with dashes as wide as the column, and several columns
-                    # give one line of dash runs with spaces in between, so the whole line is tested.
-                    foreach ($line in $output) {
-                        if ($line -is [System.Management.Automation.ErrorRecord]) {
-                            $sqlcmdErrors += "$line".Trim()
-                            continue
-                        }
-                        $newline = $line.Trim()
-                        if ($newline -and $newline -notmatch "^[-\s]+$") {
-                            "$newline"
-                        }
-                    }
-
                     if ($exitCode -ne 0) {
                         Stop-Function -Message "sqlcmd could not replay the file on $replayTarget, exit code $exitCode. $($sqlcmdErrors -join " ")" -Target $instance -Continue
                     }
                 }
             }
         } finally {
-            if ($restoreSqlcmdPassword) {
-                [Environment]::SetEnvironmentVariable("SQLCMDPASSWORD", $callerSqlcmdPassword)
-            }
+            # Removed with the file methods of .NET that wrote it, so that both see the same path on every platform.
             if ($filename) {
-                Remove-Item -Path $filename -ErrorAction Ignore
+                try {
+                    [System.IO.File]::Delete($filename)
+                } catch {
+                    Write-Message -Level Warning -Message "Could not remove the replay file $filename, which holds the replayed statements." -ErrorRecord $_ -Target $filename
+                }
             }
         }
     }

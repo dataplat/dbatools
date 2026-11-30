@@ -42,6 +42,37 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
         }
     }
 
+    Context "When replaying into a database whose name has a space" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The command builds the command line of sqlcmd itself, so an argument with a space has to reach sqlcmd as one.
+            $spacedDatabase = "dbatoolsci replay $(Get-Random)"
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $spacedDatabase
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $batch = [PSCustomObject]@{
+                Name       = "sql_batch_completed"
+                batch_text = "SELECT DB_NAME() AS dbatoolsci_replay_db"
+            }
+            $spacedResults = $batch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle -Database $spacedDatabase
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $spacedDatabase
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "runs the batch in that database, without a warning" {
+            $WarnVar | Should -BeNullOrEmpty
+            ($spacedResults -join " ") | Should -BeLike "*$spacedDatabase*"
+        }
+    }
+
     Context "Replaying the events it is given" {
         BeforeAll {
             # An event that is not in -Event is skipped, and the events after it are still replayed. The replay runs in a
@@ -229,12 +260,16 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             $callerPassword = "dbatoolsci_caller_value"
             [Environment]::SetEnvironmentVariable("SQLCMDPASSWORD", $callerPassword)
 
+            # The environment of this process is the one of all its runspaces, so the watcher also records every value
+            # that SQLCMDPASSWORD has in the session while the replay runs.
             $watcher = [powershell]::Create()
             $null = $watcher.AddScript( {
                     param($ParentId)
                     $commandLines = @()
+                    $sessionPasswords = @()
                     $waitUntil = (Get-Date).AddSeconds(30)
                     while ((Get-Date) -lt $waitUntil) {
+                        $sessionPasswords += [Environment]::GetEnvironmentVariable("SQLCMDPASSWORD")
                         $running = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $ParentId" | Where-Object Name -eq "sqlcmd.exe")
                         foreach ($process in $running) {
                             $commandLines += $process.CommandLine
@@ -244,7 +279,10 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
                         }
                         Start-Sleep -Milliseconds 100
                     }
-                    $commandLines | Select-Object -Unique
+                    [PSCustomObject]@{
+                        CommandLines     = @($commandLines | Select-Object -Unique)
+                        SessionPasswords = @($sessionPasswords | Select-Object -Unique)
+                    }
                 }).AddArgument($PID)
             $watcherHandle = $watcher.BeginInvoke()
 
@@ -254,7 +292,9 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             }
             $results = $batch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle -SqlCredential $replayCredential
             $passwordAfter = [Environment]::GetEnvironmentVariable("SQLCMDPASSWORD")
-            $sqlcmdCommandLines = @($watcher.EndInvoke($watcherHandle))
+            $watcherResult = @($watcher.EndInvoke($watcherHandle))[0]
+            $sqlcmdCommandLines = @($watcherResult.CommandLines)
+            $sessionPasswords = @($watcherResult.SessionPasswords)
             $watcher.Dispose()
         }
 
@@ -282,8 +322,101 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             ($sqlcmdCommandLines -join " ") -match "\s-C(\s|$)" | Should -Be $trustsCertificate
         }
 
-        It "puts back the value of SQLCMDPASSWORD that the caller had" {
+        It "leaves SQLCMDPASSWORD of the session at the value of the caller, also while the replay runs" {
+            $sessionPasswords | Should -Not -BeNullOrEmpty
+            $sessionPasswords | Where-Object { $PSItem -cne $callerPassword } | Should -BeNullOrEmpty
             $passwordAfter | Should -BeExactly $callerPassword
+        }
+    }
+
+    Context "Replaying as two SQL logins at the same time" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Two replays in two runspaces of this process, each as a login of its own, whose batches overlap for three
+            # seconds. Each sqlcmd has to log in with the password of its own login.
+            $parallelCredentials = foreach ($number in 1, 2) {
+                $parallelLogin = "dbatoolsci_replaypar$($number)_$(Get-Random)"
+                $parallelPassword = ConvertTo-SecureString -String "P@ssw0rd$(Get-Random)!" -AsPlainText -Force
+                $null = New-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $parallelLogin -SecurePassword $parallelPassword
+                New-Object System.Management.Automation.PSCredential($parallelLogin, $parallelPassword)
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $passwordBefore = [Environment]::GetEnvironmentVariable("SQLCMDPASSWORD")
+            $modulePath = (Get-Module -Name dbatools | Where-Object ModuleType -eq "Script").Path
+            # Every runspace imports dbatools first, which takes a while, so both wait for the start signal, which comes
+            # once both are ready.
+            $readyReplays = [hashtable]::Synchronized(@{ })
+            $startSignal = New-Object System.Threading.ManualResetEvent($false)
+            $parallelReplays = foreach ($parallelCredential in $parallelCredentials) {
+                $replayShell = [powershell]::Create()
+                $null = $replayShell.AddScript( {
+                        param($ModulePath, $Instance, $Credential, $Ready, $StartSignal)
+                        Import-Module -Name $ModulePath
+                        $Ready[$Credential.UserName] = $true
+                        $null = $StartSignal.WaitOne(300000)
+                        $batch = [PSCustomObject]@{
+                            Name       = "sql_batch_completed"
+                            batch_text = "DECLARE @delay datetime = DATEADD(SECOND, 3, 0); WAITFOR DELAY @delay; SELECT SUSER_SNAME() AS dbatoolsci_login;"
+                        }
+                        $replayOutput = $batch | Invoke-DbaXEReplay -SqlInstance $Instance -SqlCredential $Credential -WarningVariable replayWarnings -WarningAction SilentlyContinue
+                        [PSCustomObject]@{
+                            Output   = $replayOutput -join " "
+                            Warnings = $replayWarnings -join " "
+                        }
+                    })
+                $null = $replayShell.AddArgument($modulePath).AddArgument($TestConfig.InstanceSingle).AddArgument($parallelCredential)
+                $null = $replayShell.AddArgument($readyReplays).AddArgument($startSignal)
+                [PSCustomObject]@{
+                    Login  = $parallelCredential.UserName
+                    Shell  = $replayShell
+                    Handle = $replayShell.BeginInvoke()
+                }
+            }
+
+            $readyUntil = (Get-Date).AddMinutes(5)
+            while ($readyReplays.Count -lt 2 -and (Get-Date) -lt $readyUntil) {
+                Start-Sleep -Milliseconds 200
+            }
+            $null = $startSignal.Set()
+
+            $parallelResults = foreach ($parallelReplay in $parallelReplays) {
+                $replayResult = @($parallelReplay.Shell.EndInvoke($parallelReplay.Handle))[0]
+                [PSCustomObject]@{
+                    Login    = $parallelReplay.Login
+                    Output   = $replayResult.Output
+                    Warnings = $replayResult.Warnings
+                }
+                $parallelReplay.Shell.Dispose()
+            }
+            $startSignal.Dispose()
+            $passwordAfterParallel = [Environment]::GetEnvironmentVariable("SQLCMDPASSWORD")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The command connected as the logins through the connection pool, so -Force ends those sessions first.
+            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $parallelCredentials.UserName -Force
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "started both replays at the same time" {
+            $readyReplays.Count | Should -Be 2
+        }
+
+        It "replays each batch as its own login, without a warning" {
+            foreach ($parallelResult in $parallelResults) {
+                $parallelResult.Warnings | Should -BeNullOrEmpty
+                $parallelResult.Output | Should -BeLike "*$($parallelResult.Login)*"
+            }
+        }
+
+        It "leaves SQLCMDPASSWORD of the session as it was" {
+            $passwordAfterParallel | Should -BeExactly $passwordBefore
         }
     }
 }

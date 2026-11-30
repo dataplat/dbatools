@@ -136,6 +136,21 @@ jobs:
           Import-Module ./dbatools.psd1 -Force
           Install-DbaSqlPackage -Force -Verbose
 
+      - name: Install sqlcmd
+        shell: bash
+        run: |
+          # The runner image has no sqlcmd, and Invoke-DbaXEReplay runs it, so its test needs one: the Go sqlcmd from the
+          # package repository of Microsoft, which is added when the image does not know it yet.
+          set -euo pipefail
+          if ! grep -rqs "packages.microsoft.com" /etc/apt/sources.list /etc/apt/sources.list.d/; then
+            curl -fsSL -o /tmp/packages-microsoft-prod.deb "https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/packages-microsoft-prod.deb"
+            sudo dpkg -i /tmp/packages-microsoft-prod.deb
+            rm /tmp/packages-microsoft-prod.deb
+          fi
+          sudo apt-get update
+          sudo apt-get install -y sqlcmd
+          sqlcmd --version
+
       - name: Install Pester 6
         shell: pwsh
         run: |
