@@ -135,10 +135,15 @@ Describe $CommandName -Tag UnitTests {
                 @{ ColumnName = "Kon"; DataTypeName = "tinyint"; MaximumLength = 1; ExpectedType = "Random"; ExpectedSubType = "Number" }
                 @{ ColumnName = "K$([char]0x00F6)n"; DataTypeName = "tinyint"; MaximumLength = 1; ExpectedType = "Random"; ExpectedSubType = "Number" }
                 @{ ColumnName = "Gender"; DataTypeName = "bit"; MaximumLength = 1; ExpectedType = "Random"; ExpectedSubType = "Bool" }
-                @{ ColumnName = "Telefon"; DataTypeName = "bigint"; MaximumLength = 8; ExpectedType = "Random"; ExpectedSubType = "Number" }
+                # Random/Number takes Int32 bounds, so a bigint gets Random/Long
+                @{ ColumnName = "Telefon"; DataTypeName = "bigint"; MaximumLength = 8; ExpectedType = "Random"; ExpectedSubType = "Long" }
                 @{ ColumnName = "Fodelsedatum"; DataTypeName = "int"; MaximumLength = 4; ExpectedType = "Random"; ExpectedSubType = "Number" }
-                # Random/Int produces numbers, so the National ID recommendation stays
-                @{ ColumnName = "Personnummer"; DataTypeName = "bigint"; MaximumLength = 8; ExpectedType = "Random"; ExpectedSubType = "Int" }
+                # Random/Int produces numbers within the int bounds, so the National ID recommendation stays
+                @{ ColumnName = "Personnummer"; DataTypeName = "int"; MaximumLength = 4; ExpectedType = "Random"; ExpectedSubType = "Int" }
+                # but Random/Int cannot take the bigint MaxValue
+                @{ ColumnName = "Personnummer"; DataTypeName = "bigint"; MaximumLength = 8; ExpectedType = "Random"; ExpectedSubType = "Long" }
+                # Finance/CreditcardNumber generates a formatted string
+                @{ ColumnName = "CreditCardNumber"; DataTypeName = "bigint"; MaximumLength = 8; ExpectedType = "Random"; ExpectedSubType = "Long" }
             ) {
                 $mockDatabase = New-MockMaskingDatabase -ColumnName $ColumnName -DataTypeName $DataTypeName -MaximumLength $MaximumLength
                 Mock Get-DbaDatabase { $mockDatabase }
@@ -208,6 +213,17 @@ Describe $CommandName -Tag IntegrationTests {
                 );
                 INSERT INTO dbo.Person (Kon)
                 SELECT 1 + (n % 2) FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_objects) AS numbers;")
+
+        # bigint columns whose known names generate something that cannot take the bigint bounds
+        $testDatabase.Query("
+                CREATE TABLE dbo.Account
+                (
+                    Id           INT IDENTITY PRIMARY KEY,
+                    Balance      BIGINT NOT NULL,
+                    Personnummer BIGINT NOT NULL
+                );
+                INSERT INTO dbo.Account (Balance, Personnummer)
+                SELECT -n, -1000 - n FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_objects) AS numbers;")
 
         # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
         $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
@@ -309,6 +325,64 @@ Describe $CommandName -Tag IntegrationTests {
                     }
                 })
             $changed.Count | Should -BeGreaterThan 0
+        }
+
+        It "Generates a configuration that masks bigint columns whose known names do not fit the bigint bounds" {
+            $splatQuery = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                Query       = "SELECT Id, Balance, Personnummer FROM dbo.Account ORDER BY Id"
+            }
+            $before = @(Invoke-DbaQuery @splatQuery)
+
+            # Finance/Amount generates a decimal and Random/Int (the National ID rule) takes Int32 bounds
+            $customKnownNameFile = Join-Path -Path $backupPath -ChildPath "bigint-knownnames.json"
+            Set-Content -Path $customKnownNameFile -Value '[
+                { "Name": "Balance", "Category": "Financial", "Pattern": ["^Balance$"], "MaskingType": "Finance", "MaskingSubType": "Amount" },
+                { "Name": "National ID", "Category": "Personal", "Pattern": ["^Personnummer$"], "MaskingType": "Random", "MaskingSubType": "Int" }
+            ]'
+
+            $splatMaskingConfig = @{
+                SqlInstance             = $TestConfig.InstanceSingle
+                Database                = $maskingDbName
+                Table                   = "Account"
+                Path                    = $backupPath
+                KnownNameFilePath       = $customKnownNameFile
+                ExcludeDefaultKnownName = $true
+                ExcludeDefaultPattern   = $true
+            }
+            $configResults = New-DbaDbMaskingConfig @splatMaskingConfig
+            $jsonOutput = Get-Content $configResults.FullName | ConvertFrom-Json
+
+            foreach ($columnName in "Balance", "Personnummer") {
+                $column = $jsonOutput.Tables.Columns | Where-Object Name -eq $columnName
+                $column.MaskingType | Should -Be "Random"
+                $column.SubType | Should -Be "Long"
+                $column.MaxValue | Should -Be 9223372036854775807
+            }
+
+            # No -MaxValue, so the bigint bound from the configuration reaches the generator
+            $splatMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                FilePath    = $configResults.FullName
+            }
+            $maskingResults = @(Invoke-DbaDbDataMasking @splatMasking)
+
+            # A generator that cannot take the bounds gives "Failure" and leaves the column unmasked
+            $WarnVar | Where-Object { "$PSItem" -match "Failure|convert" } | Should -BeNullOrEmpty
+            $maskingResults.Count | Should -Be 1
+            $maskingResults[0].Rows | Should -Be 20
+
+            # The originals are negative and Random/Long generates from 1 up, so every value changes
+            $after = @(Invoke-DbaQuery @splatQuery)
+            $after.Count | Should -Be $before.Count
+            for ($i = 0; $i -lt $before.Count; $i++) {
+                $after[$i].Balance | Should -Not -Be $before[$i].Balance
+                $after[$i].Personnummer | Should -Not -Be $before[$i].Personnummer
+                $after[$i].Balance | Should -BeGreaterThan 0
+                $after[$i].Personnummer | Should -BeGreaterThan 0
+            }
         }
     }
 }

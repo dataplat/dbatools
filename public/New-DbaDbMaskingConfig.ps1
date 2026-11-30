@@ -253,11 +253,26 @@ function New-DbaDbMaskingConfig {
             'numeric', 'smallint', 'tinyint'
         )
         $booleanDataTypes = @('bit', 'bool')
-        $numericRandomSubTypes = @(
-            'Byte', 'Decimal', 'Double', 'Even', 'Float',
-            'Int', 'Long', 'Number', 'Odd', 'SByte',
-            'Short', 'UInt', 'ULong', 'UShort'
-        )
+        # Get-DbaRandomizedValue hands MinValue and MaxValue unchanged to the Bogus method of the same name, so a
+        # Random subtype only fits when its parameter type holds the column's MaxValue. Random/Int for a bigint
+        # column throws on the 9223372036854775807 bound and leaves the column unmasked. $null means no column
+        # MaxValue is too large: Decimal, Double, Float and ULong take wider types and SByte is clamped.
+        $numericRandomSubTypeMax = @{
+            Byte    = [decimal][byte]::MaxValue
+            Decimal = $null
+            Double  = $null
+            Even    = [decimal][int]::MaxValue
+            Float   = $null
+            Int     = [decimal][int]::MaxValue
+            Long    = [decimal][long]::MaxValue
+            Number  = [decimal][int]::MaxValue
+            Odd     = [decimal][int]::MaxValue
+            SByte   = $null
+            Short   = [decimal][int16]::MaxValue
+            UInt    = [decimal][uint32]::MaxValue
+            ULong   = $null
+            UShort  = [decimal][uint16]::MaxValue
+        }
 
         $maskingconfig = @()
     }
@@ -542,7 +557,11 @@ function New-DbaDbMaskingConfig {
                     if ($result) {
                         $isCompatible = $true
                         if ($columnType -in $numericDataTypes) {
-                            $isCompatible = $result.MaskingType -eq "Random" -and $result.MaskingSubType -in $numericRandomSubTypes
+                            $isCompatible = $result.MaskingType -eq "Random" -and $numericRandomSubTypeMax.ContainsKey([string]$result.MaskingSubType)
+                            if ($isCompatible -and $null -ne $maxValue) {
+                                $subTypeMax = $numericRandomSubTypeMax[[string]$result.MaskingSubType]
+                                $isCompatible = $null -eq $subTypeMax -or [decimal]$maxValue -le $subTypeMax
+                            }
                         } elseif ($columnType -in $booleanDataTypes) {
                             $isCompatible = $result.MaskingType -eq "Random" -and $result.MaskingSubType -eq "Bool"
                         }
@@ -576,7 +595,8 @@ function New-DbaDbMaskingConfig {
 
                         switch ($columnType) {
                             { $_ -in "bit", "bool" } { $subType = "Bool" }
-                            "bigint" { $subType = "Number" }
+                            # Random/Number takes Int32 bounds and throws on the bigint MaxValue
+                            "bigint" { $subType = "Long" }
                             { $_ -in "char", "nchar", "nvarchar", "varchar" } { $subType = "String2" }
                             "date" {
                                 $type = "Date"
