@@ -122,7 +122,7 @@ function Get-DbaWaitResource {
         $dbId = $matches.DbId
         $dbName = ($server.Databases | Where-Object ID -eq $dbId).Name
         if ($null -eq $dbName) {
-            stop-function -Message "Database with id $dbId does not exist on $server"
+            Stop-Function -Message "Database with id $dbId does not exist on $server"
             return
         }
         if ($resourceType -eq 'PAGE') {

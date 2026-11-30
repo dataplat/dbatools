@@ -414,7 +414,7 @@ function Invoke-Parallel {
             $eol = [System.Environment]::NewLine
             $ScriptBlock = $ExecutionContext.InvokeCommand.NewScriptBlock("param($($ParamsToAdd -Join ", "))$eol" + $Scriptblock.ToString())
         } else {
-            Throw "Must provide ScriptBlock or ScriptFile"; Break
+            Throw "Must provide ScriptBlock or ScriptFile"
         }
 
         Write-Debug "`$ScriptBlock: $($ScriptBlock | Out-String)"

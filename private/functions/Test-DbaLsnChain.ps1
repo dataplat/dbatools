@@ -67,7 +67,6 @@ function Test-DbaLsnChain {
             Write-Message -Level Warning -Message "More than 1 full backup from a different LSN, or less than 1, neither supported"
 
             return $false
-            break;
         }
 
         #If same multiple Full DB backup exist with Same FirstLSN, just select one
@@ -82,7 +81,6 @@ function Test-DbaLsnChain {
             if (($BackupWrongLSN | Where-Object { [BigInt]$_.LastLSN.ToString() -lt $FullDBLastLsn }).count -gt 0) {
                 Write-Message -Level Warning -Message "We have non matching LSNs - not supported"
                 return $false
-                break;
             }
         }
         $DiffAnchor = $TestHistory | Where-Object { $_.$TypeName -in ('Database Differential', 'Differential') }
@@ -90,7 +88,6 @@ function Test-DbaLsnChain {
         if (($DiffAnchor.FirstLSN | Select-Object -Unique | Measure-Object).count -gt 1) {
             Write-Message -Level Warning -Message "More than 1 differential backup, not supported"
             return $false
-            break;
         } elseif (($DiffAnchor | Measure-Object).Count -eq 1) {
             Write-Message -Level VeryVerbose -Message "Found a diff file, setting Log Anchor"
             $TlogAnchor = $DiffAnchor
@@ -120,13 +117,11 @@ function Test-DbaLsnChain {
                 Write-Message -Level Warning -Message "Break in LSN Chain between $($TlogAnchor.FullName) and $($TranLogBackups[($i)].FullName) "
                 Write-Message -Level Verbose -Message "Anchor $($TlogAnchor.LastLsn) - FirstLSN $($TranLogBackups[$i].FirstLsn)"
                 return $false
-                break
             }
         } else {
             if ([BigInt]$TranLogBackups[($i - 1)].LastLsn.ToString() -ne [BigInt]$TranLogBackups[($i)].FirstLsn.ToString() -and ($TranLogBackups[($i)] -ne $TranLogBackups[($i - 1)])) {
                 Write-Message -Level Warning -Message "Break in transaction log between $($TranLogBackups[($i-1)].FullName) and $($TranLogBackups[($i)].FullName) "
                 return $false
-                break
             }
         }
         $i++
