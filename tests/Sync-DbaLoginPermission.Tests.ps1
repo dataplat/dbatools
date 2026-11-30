@@ -448,6 +448,115 @@ INNER JOIN sys.database_principals AS dbmember ON dbmember.principal_id = roleme
         }
     }
 
+    Context "When two databases on a case sensitive instance are one database on the other instance" -Skip:(-not $hasCaseSensitive) {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The login has no user in the database on the other instance, so the sync creates one for the first of the two
+            # databases. The second database has to find that user as the user of the login and add its own permissions,
+            # instead of taking it for the user of another login and skipping the database.
+            $mergeRandom = Get-Random
+            $mergeCsInstance = $TestConfig.InstanceCaseSensitive
+            $mergeLogin = "dbatoolsci_csmerge_$mergeRandom"
+            $mergePassword = ConvertTo-SecureString -String "dbatools.IO!$mergeRandom" -AsPlainText -Force
+            $mergeDbUpper = "dbatoolsci_CsMerge_$mergeRandom"
+            $mergeDbLower = $mergeDbUpper.ToLowerInvariant()
+
+            $splatMergeLogin = @{
+                SqlInstance    = $mergeCsInstance, $TestConfig.InstanceMulti1
+                Login          = $mergeLogin
+                SecurePassword = $mergePassword
+            }
+            $null = New-DbaLogin @splatMergeLogin
+
+            # The second database is created under a name of its own and renamed, because the names of the files come from
+            # the name of the database, and NTFS ignores case.
+            $null = New-DbaDatabase -SqlInstance $mergeCsInstance -Name $mergeDbUpper, "dbatoolsci_csmergetmp_$mergeRandom"
+            $null = Invoke-DbaQuery -SqlInstance $mergeCsInstance -Query "ALTER DATABASE [dbatoolsci_csmergetmp_$mergeRandom] MODIFY NAME = [$mergeDbLower]"
+            # The user of the login has one permission in each of the two databases.
+            $splatMergeUpperUser = @{
+                SqlInstance = $mergeCsInstance
+                Database    = $mergeDbUpper
+                Query       = "CREATE USER [$mergeLogin] FOR LOGIN [$mergeLogin]; GRANT CREATE TABLE TO [$mergeLogin];"
+            }
+            $null = Invoke-DbaQuery @splatMergeUpperUser
+            $splatMergeLowerUser = @{
+                SqlInstance = $mergeCsInstance
+                Database    = $mergeDbLower
+                Query       = "CREATE USER [$mergeLogin] FOR LOGIN [$mergeLogin]; GRANT CREATE VIEW TO [$mergeLogin];"
+            }
+            $null = Invoke-DbaQuery @splatMergeLowerUser
+
+            # On the other instance the database exists once, and the login has no user in it.
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceMulti1 -Name $mergeDbUpper
+
+            # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatSyncMerge = @{
+                Source      = $mergeCsInstance
+                Destination = $TestConfig.InstanceMulti1
+                Login       = $mergeLogin
+            }
+            $mergeResult = Sync-DbaLoginPermission @splatSyncMerge
+            $mergeWarnings = $WarnVar
+
+            $mergePermissionSql = @"
+SELECT grantee.name AS Grantee, SUSER_SNAME(grantee.sid) AS LoginName, perm.permission_name AS Permission
+FROM sys.database_permissions AS perm
+INNER JOIN sys.database_principals AS grantee ON grantee.principal_id = perm.grantee_principal_id
+WHERE perm.class = 0
+"@
+            $splatMergePermission = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Database    = $mergeDbUpper
+                Query       = $mergePermissionSql
+            }
+            $mergePermissions = Invoke-DbaQuery @splatMergePermission
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $splatMergeCsCleanup = @{
+                SqlInstance = $mergeCsInstance
+                Database    = $mergeDbUpper, $mergeDbLower
+                ErrorAction = "SilentlyContinue"
+            }
+            $null = Remove-DbaDatabase @splatMergeCsCleanup
+            $splatMergeCiCleanup = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Database    = $mergeDbUpper
+                ErrorAction = "SilentlyContinue"
+            }
+            $null = Remove-DbaDatabase @splatMergeCiCleanup
+            $splatMergeLoginCleanup = @{
+                SqlInstance = $mergeCsInstance, $TestConfig.InstanceMulti1
+                Login       = $mergeLogin
+                Force       = $true
+                ErrorAction = "SilentlyContinue"
+            }
+            $null = Remove-DbaLogin @splatMergeLoginCleanup
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Syncs the login without a warning" {
+            $mergeWarnings | Should -BeNullOrEmpty
+            @($mergeResult).Count | Should -Be 1
+            $mergeResult.Status | Should -Be "Successful"
+        }
+
+        It "Gives the user it created the permissions of both databases" {
+            $mergeLoginPermissions = @($mergePermissions | Where-Object LoginName -eq $mergeLogin)
+            $mergeLoginPermissions.Grantee | Select-Object -Unique | Should -Be $mergeLogin
+            $mergeLoginPermissions.Permission | Should -Contain "CREATE TABLE"
+            $mergeLoginPermissions.Permission | Should -Contain "CREATE VIEW"
+        }
+    }
+
     Context "When a user of the name of the source user belongs to another login" {
         BeforeAll {
             # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.

@@ -508,6 +508,10 @@ function Update-SqlPermission {
                         # parent server, but only ours puts the previous database back. See #10555.
                         $destDb.Invoke($sql.Replace("[$dbUsername]", "[$newDbUsername]").Replace("[$loginName]", "[$newLoginName]"))
                         Write-Message -Level Verbose -Message "Adding user $newDbUsername (login: $newLoginName) to $dbName successfully performed."
+                        # From now on this is the user of the login in this database. A case sensitive source can have two
+                        # databases that the destination finds as one, and the second one has to find this user as the user
+                        # of the login, not as a user of another login that the check above skips.
+                        $destDbUsers[$destDb.Name] = $newDbUsername
                     } catch {
                         Stop-Function -Message "Failed to add $newDbUsername (login: $newLoginName) to $dbName on $destination." -Target $db -ErrorRecord $_
                     }
