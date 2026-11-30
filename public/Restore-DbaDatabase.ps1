@@ -401,7 +401,7 @@ function Restore-DbaDatabase {
 
     .EXAMPLE
         PS C:\> $SuspectPage = Get-DbaSuspectPage -SqlInstance server\instance1 -Database ProdFinance
-        PS C:\> Get-DbaDbBackupHistory -SqlInstance server\instance1 -Database ProdFinance -Last | Restore-DbaDatabase -PageRestore $SuspectPage -PageRestoreTailFolder c:\temp -TrustDbBackupHistory
+        PS C:\> Get-DbaDbBackupHistory -SqlInstance server\instance1 -Database ProdFinance -Last | Restore-DbaDatabase -SqlInstance server\instance1 -PageRestore $SuspectPage -PageRestoreTailFolder c:\temp -TrustDbBackupHistory
 
         Gets a list of Suspect Pages using Get-DbaSuspectPage. Then uses Get-DbaDbBackupHistory and Restore-DbaDatabase to perform a restore of the suspect pages and bring them up to date
         If server\instance1 is Enterprise edition this will be done online, if not it will be performed offline
@@ -652,6 +652,12 @@ function Restore-DbaDatabase {
                 Stop-Function -Category InvalidArgument -Message "The switches OutputScriptOnly and VerifyOnly cannot both be specified at the same time, stopping"
                 return
             }
+        }
+        # -DatabaseName takes pipeline input as well, so piped backup history binds to it too and would become the name of
+        # the database to restore. The page restore needs the blanking as much as the restore above; the end block takes the
+        # name from the backup history.
+        if ($PSCmdlet.ParameterSetName -eq "RestorePage" -and -not $PSBoundParameters.ContainsKey("DatabaseName")) {
+            $PipeDatabaseName = $true
         }
 
         if ($StatementTimeout -eq 0) {
@@ -915,6 +921,11 @@ function Restore-DbaDatabase {
             if ((@($FilteredBackupHistory | Where-Object { $_.IsVerified -eq $True })).count -lt $FilteredBackupHistory.count) {
                 $DbUnVerified = ($FilteredBackupHistory | Where-Object { $_.IsVerified -eq $False } | Sort-Object -Property Database -Unique).Database -join ','
                 Stop-Function -Message "Database $DbUnverified unable to be restored, see warnings for details"
+                # A page restore would go on with a tail-log backup WITH NORECOVERY, a restore of it and the recovery: the
+                # database goes offline and the output looks like success, although no page was restored.
+                if ($PSCmdlet.ParameterSetName -eq "RestorePage") {
+                    return
+                }
             }
             If ($PSCmdlet.ParameterSetName -eq "RestorePage") {
                 if (($FilteredBackupHistory.Database | Sort-Object -Unique | Measure-Object).count -ne 1) {
@@ -922,6 +933,8 @@ function Restore-DbaDatabase {
                     return
                 } else {
                     $WithReplace = $false
+                    # The tail-log backup and the recovery below name the database the pages are restored in.
+                    $DatabaseName = $FilteredBackupHistory.Database | Sort-Object -Unique
                 }
             }
             Write-Message -Message "Passing in to restore" -Level Verbose

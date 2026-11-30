@@ -897,6 +897,96 @@ use master
         }
     }
 
+    Context "Page level restores from the backup history in the pipeline" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $pageDbName = "dbatoolsci_pagerestore_$(Get-Random)"
+            $pageBackupPath = "$backupPath\$pageDbName"
+            $null = New-Item -Path $pageBackupPath -ItemType Directory
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $pageDbName -RecoveryModel Full
+            $setupQuery = @"
+CREATE TABLE dbo.Customers (Id int IDENTITY PRIMARY KEY, Name nvarchar(100) NOT NULL);
+INSERT dbo.Customers (Name) SELECT TOP (1000) REPLICATE(N'x', 100) FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b;
+"@
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Query $setupQuery
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Type Full -Path $pageBackupPath -FilePath "full.bak"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Query "INSERT dbo.Customers (Name) VALUES (N'after the full backup');"
+            $firstLogBackup = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Type Log -Path $pageBackupPath -FilePath "first.trn"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Query "INSERT dbo.Customers (Name) VALUES (N'after the first log backup');"
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Type Log -Path $pageBackupPath -FilePath "second.trn"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Query "INSERT dbo.Customers (Name) VALUES (N'after the second log backup');"
+            # A third log backup, so that two log backups follow the gap the test below makes: with only one, Test-DbaLsnChain
+            # does not check the chain on Windows PowerShell 5.1.
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Type Log -Path $pageBackupPath -FilePath "third.trn"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Query "INSERT dbo.Customers (Name) VALUES (N'after the third log backup');"
+
+            # Invoke-DbaDbCorruption is private. It gets a connected server, which keeps $TestConfig out of the module scope.
+            $corruptionServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            InModuleScope dbatools -Parameters @{ Server = $corruptionServer; DatabaseName = $pageDbName } {
+                $null = Invoke-DbaDbCorruption -SqlInstance $Server -Database $DatabaseName -Table "Customers" -Confirm:$false -EnableException
+            }
+            try {
+                # The read fails on the bad checksum, which records the page in msdb.dbo.suspect_pages.
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Query "SELECT COUNT(*) FROM dbo.Customers"
+            } catch {
+                $null = 1
+            }
+            $suspectPage = Get-DbaSuspectPage -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database msdb -Query "DELETE FROM dbo.suspect_pages WHERE database_id = DB_ID(N'$pageDbName')"
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Has a suspect page to restore" {
+            @($suspectPage) | Should -HaveCount 1
+        }
+
+        It "Stops before the tail-log backup when the backups cannot be verified" {
+            # Without the first log backup the log chain has a gap, so the verification fails. The tail-log backup
+            # WITH NORECOVERY, its restore and the recovery have to stay undone. -DatabaseName keeps the name of the
+            # database right also where the piped history would bind to it, so only the stop is tested here.
+            $filesBefore = @((Get-ChildItem -Path $pageBackupPath -File).Name)
+            $historyWithGap = Get-DbaDbBackupHistory -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Last | Where-Object { $PSItem.Path -notcontains $firstLogBackup.BackupPath }
+            $splatPageRestoreWithGap = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                DatabaseName          = $pageDbName
+                PageRestore           = $suspectPage
+                PageRestoreTailFolder = $pageBackupPath
+                TrustDbBackupHistory  = $true
+                WarningAction         = "SilentlyContinue"
+            }
+            $restoreResult = $historyWithGap | Restore-DbaDatabase @splatPageRestoreWithGap
+
+            $restoreResult | Should -BeNullOrEmpty
+            @($WarnVar | Where-Object { "$PSItem" -like "*$pageDbName unable to be restored*" }) | Should -HaveCount 1
+            @(Get-ChildItem -Path $pageBackupPath -File | Where-Object Name -notin $filesBefore) | Should -BeNullOrEmpty
+        }
+
+        It "Restores the pages from the backup history in the pipeline, as the example of the help does" {
+            # Without -DatabaseName: the piped backup history binds to -DatabaseName as well.
+            $splatPageRestore = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                PageRestore           = $suspectPage
+                PageRestoreTailFolder = $pageBackupPath
+                TrustDbBackupHistory  = $true
+            }
+            $null = Get-DbaDbBackupHistory -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Last | Restore-DbaDatabase @splatPageRestore
+
+            $WarnVar | Should -BeNullOrEmpty
+            (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Query "SELECT COUNT(*) AS RowsLeft FROM dbo.Customers").RowsLeft | Should -Be 1004
+            @(Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Query "DBCC CHECKDB WITH NO_INFOMSGS, TABLERESULTS") | Should -HaveCount 0
+        }
+    }
+
 
     Context "Testing Backup to Restore piping" {
         It "Should backup and restore cleanly" {
