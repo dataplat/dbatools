@@ -139,16 +139,18 @@ jobs:
       - name: Install sqlcmd
         shell: bash
         run: |
-          # The runner image has no sqlcmd, and Invoke-DbaXEReplay runs it, so its test needs one: the Go sqlcmd from the
-          # package repository of Microsoft, which is added when the image does not know it yet.
+          # The runner image has no sqlcmd, and Invoke-DbaXEReplay runs it, so its test needs one: the Go sqlcmd from its
+          # release on GitHub, pinned by version and checksum. The package repository of Microsoft does not have it for
+          # every Ubuntu release that ubuntu-latest can be (none for 26.04 in November 2026).
           set -euo pipefail
-          if ! grep -rqs "packages.microsoft.com" /etc/apt/sources.list /etc/apt/sources.list.d/; then
-            curl -fsSL -o /tmp/packages-microsoft-prod.deb "https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/packages-microsoft-prod.deb"
-            sudo dpkg -i /tmp/packages-microsoft-prod.deb
-            rm /tmp/packages-microsoft-prod.deb
-          fi
-          sudo apt-get update
-          sudo apt-get install -y sqlcmd
+          version="v1.10.0"
+          checksum="92516d98c63d99b0994de5b61350c91f6915f9b76f139a59039fbcb225c2e987"
+          curl -fsSL -o /tmp/sqlcmd-linux-amd64.tar.bz2 "https://github.com/microsoft/go-sqlcmd/releases/download/${version}/sqlcmd-linux-amd64.tar.bz2"
+          echo "${checksum}  /tmp/sqlcmd-linux-amd64.tar.bz2" | sha256sum --check --strict
+          mkdir -p /tmp/go-sqlcmd
+          tar -xjf /tmp/sqlcmd-linux-amd64.tar.bz2 -C /tmp/go-sqlcmd sqlcmd
+          sudo install -m 0755 /tmp/go-sqlcmd/sqlcmd /usr/local/bin/sqlcmd
+          rm -rf /tmp/sqlcmd-linux-amd64.tar.bz2 /tmp/go-sqlcmd
           sqlcmd --version
 
       - name: Install Pester 6
