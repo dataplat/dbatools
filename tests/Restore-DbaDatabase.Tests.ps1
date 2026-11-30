@@ -1211,11 +1211,11 @@ COMMIT TRAN dbatoolstest
             $null = New-Item -Path $gapBackupPath -ItemType Directory
             $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $gapSourceName -RecoveryModel Full
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $gapSourceName -Query "CREATE TABLE dbo.Rows (Id int IDENTITY PRIMARY KEY);"
-            $gapFullBackup = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $gapSourceName -Type Full -Path $gapBackupPath -FilePath "full.bak"
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $gapSourceName -Type Full -Path $gapBackupPath -FilePath "full.bak"
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $gapSourceName -Query "INSERT dbo.Rows DEFAULT VALUES;"
-            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $gapSourceName -Type Log -Path $gapBackupPath -FilePath "first.trn"
+            $gapFirstLog = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $gapSourceName -Type Log -Path $gapBackupPath -FilePath "first.trn"
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $gapSourceName -Query "INSERT dbo.Rows DEFAULT VALUES;"
-            $gapSecondLog = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $gapSourceName -Type Log -Path $gapBackupPath -FilePath "second.trn"
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $gapSourceName -Type Log -Path $gapBackupPath -FilePath "second.trn"
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
@@ -1231,13 +1231,17 @@ COMMIT TRAN dbatoolstest
         It "Refuses a full backup and the only log backup after a gap, and creates no database" {
             # The LSN check has to look at the chain also when a single log backup follows the full backup, on Windows
             # PowerShell 5.1 as well. Otherwise the full backup is restored, the log backup fails and the database is left restoring.
+            # Piped backup history, because Restore-DbaDatabase turns it into PSCustomObjects, which have no Count on 5.1;
+            # the BackupHistory objects of -Path have one.
+            $historyWithGap = Get-DbaDbBackupHistory -SqlInstance $TestConfig.InstanceSingle -Database $gapSourceName -Last | Where-Object { $PSItem.Path -notcontains $gapFirstLog.BackupPath }
             $splatRestoreWithGap = @{
-                SqlInstance   = $TestConfig.InstanceSingle
-                Path          = $gapFullBackup.BackupPath, $gapSecondLog.BackupPath
-                DatabaseName  = $gapTargetName
-                WarningAction = "SilentlyContinue"
+                SqlInstance          = $TestConfig.InstanceSingle
+                DatabaseName         = $gapTargetName
+                ReplaceDbNameInFile  = $true
+                TrustDbBackupHistory = $true
+                WarningAction        = "SilentlyContinue"
             }
-            $restoreResult = Restore-DbaDatabase @splatRestoreWithGap
+            $restoreResult = $historyWithGap | Restore-DbaDatabase @splatRestoreWithGap
 
             $restoreResult | Should -BeNullOrEmpty
             @($WarnVar | Where-Object { "$PSItem" -like "*Break in LSN Chain*" }) | Should -HaveCount 1
