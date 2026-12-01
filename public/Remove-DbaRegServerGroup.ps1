@@ -85,6 +85,11 @@ function Remove-DbaRegServerGroup {
         [Microsoft.SqlServer.Management.RegisteredServers.ServerGroup[]]$InputObject,
         [switch]$EnableException
     )
+    begin {
+        # A group takes its subgroups with it. A subgroup that comes after its parent, in the same call or later in the
+        # pipeline, is gone when its turn comes, so the command remembers the groups it dropped.
+        $droppedGroups = @()
+    }
     process {
         foreach ($instance in $SqlInstance) {
             $InputObject += Get-DbaRegServerGroup -SqlInstance $instance -SqlCredential $SqlCredential -Group $Name
@@ -112,25 +117,47 @@ function Remove-DbaRegServerGroup {
                     Stop-Function -Message "You cannot use dbatools to remove or add registered server groups in Azure Data Studio" -Continue
                 }
 
-                # try to avoid 'Collection was modified after the enumerator was instantiated' issue
-                if ($regservergroup.ID) {
-                    $null = $parentserver.ServerConnection.ExecuteNonQuery($regservergroup.ScriptDrop().GetScript())
-                    Disconnect-RegServer -Server $parentserver
+                # The URN of a subgroup starts with the URN of its parent group.
+                $groupUrn = "$($regservergroup.Urn)"
+                $droppedWith = @($droppedGroups | Where-Object { $PSItem.Target -eq $target -and ($groupUrn -eq $PSItem.Urn -or $groupUrn.StartsWith("$($PSItem.Urn)/")) })[0]
+
+                if ($droppedWith) {
+                    Write-Message -Level Verbose -Message "Group $($regservergroup.Name) on $target was dropped together with group $($droppedWith.Name)."
                 } else {
-                    $regservergroup.Drop()
+                    $dropError = $null
+                    try {
+                        # try to avoid 'Collection was modified after the enumerator was instantiated' issue
+                        if ($regservergroup.ID) {
+                            $null = $parentserver.ServerConnection.ExecuteNonQuery($regservergroup.ScriptDrop().GetScript())
+                        } else {
+                            $regservergroup.Drop()
+                        }
+                    } catch {
+                        $dropError = $_
+                    } finally {
+                        if ($regservergroup.ID) {
+                            Disconnect-RegServer -Server $parentserver
+                        }
+                    }
+
+                    if ($dropError) {
+                        Stop-Function -Message "Failed to drop group $($regservergroup.Name) on $($target): $($dropError.Exception.GetBaseException().Message)" -ErrorRecord $dropError -Target $regservergroup -Continue
+                    }
+
+                    $droppedGroups += [PSCustomObject]@{
+                        Target = $target
+                        Urn    = $groupUrn
+                        Name   = $regservergroup.Name
+                    }
                 }
 
-                try {
-                    [PSCustomObject]@{
-                        ComputerName = $parentserver.ComputerName
-                        InstanceName = $parentserver.InstanceName
-                        SqlInstance  = $parentserver.SqlInstance
-                        Name         = $regservergroup.Name
-                        Status       = "Dropped"
-                    } | Select-DefaultView -Property $defaults
-                } catch {
-                    Stop-Function -Message "Failed to drop $regservergroup on $parentserver" -ErrorRecord $_ -Continue
-                }
+                [PSCustomObject]@{
+                    ComputerName = $parentserver.ComputerName
+                    InstanceName = $parentserver.InstanceName
+                    SqlInstance  = $parentserver.SqlInstance
+                    Name         = $regservergroup.Name
+                    Status       = "Dropped"
+                } | Select-DefaultView -Property $defaults
             }
         }
     }

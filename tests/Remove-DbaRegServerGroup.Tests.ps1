@@ -110,4 +110,75 @@ Describe $CommandName -Tag IntegrationTests {
             { $callerServer.ConnectionContext.ExecuteScalar("SELECT COUNT(*) FROM #dbatoolsci_marker") } | Should -Not -Throw
         }
     }
+
+    Context "When a group is gone before the command reaches it" {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A group takes its subgroups with it, so a subgroup that comes after its parent is gone when its turn comes.
+            $pipedParentName = "dbatoolsci-nested-piped-$(Get-Random)"
+            $namedParentName = "dbatoolsci-nested-named-$(Get-Random)"
+            foreach ($nestedParentName in $pipedParentName, $namedParentName) {
+                $null = Add-DbaRegServerGroup -SqlInstance $TestConfig.InstanceSingle -Name $nestedParentName
+                $splatSubgroup = @{
+                    SqlInstance = $TestConfig.InstanceSingle
+                    Name        = "dbatoolsci-subgroup"
+                    Group       = $nestedParentName
+                }
+                $null = Add-DbaRegServerGroup @splatSubgroup
+            }
+            $pipedGroups = Get-DbaRegServerGroup -SqlInstance $TestConfig.InstanceSingle -Group $pipedParentName, "$pipedParentName\dbatoolsci-subgroup"
+
+            # A group that was removed after it was read cannot be dropped any more.
+            $goneGroupName = "dbatoolsci-gone-$(Get-Random)"
+            $null = Add-DbaRegServerGroup -SqlInstance $TestConfig.InstanceSingle -Name $goneGroupName
+            $goneGroup = Get-DbaRegServerGroup -SqlInstance $TestConfig.InstanceSingle -Group $goneGroupName
+            $null = Remove-DbaRegServerGroup -SqlInstance $TestConfig.InstanceSingle -Name $goneGroupName
+
+            # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Get-DbaRegServerGroup -SqlInstance $TestConfig.InstanceSingle | Where-Object Name -in $pipedParentName, $namedParentName | Remove-DbaRegServerGroup
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Drops a group and its subgroup piped in that order" {
+            # The drop of the subgroup failed with a raw MethodInvocationException, and the subgroup was reported as dropped all the same.
+            $pipedResults = $pipedGroups | Remove-DbaRegServerGroup -ErrorVariable pipedErrors
+            $pipedErrors | Should -BeNullOrEmpty
+            $WarnVar | Should -BeNullOrEmpty
+            $pipedResults.Name | Should -Be @($pipedParentName, "dbatoolsci-subgroup")
+            $pipedResults.Status | Should -Be @("Dropped", "Dropped")
+            Get-DbaRegServerGroup -SqlInstance $TestConfig.InstanceSingle | Where-Object Name -eq $pipedParentName | Should -BeNullOrEmpty
+        }
+
+        It "Drops a group and its subgroup by name with -EnableException" {
+            $splatNamed = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Name            = $namedParentName, "$namedParentName\dbatoolsci-subgroup"
+                EnableException = $true
+            }
+            $namedResults = Remove-DbaRegServerGroup @splatNamed
+            $namedResults.Name | Should -Be @($namedParentName, "dbatoolsci-subgroup")
+            $namedResults.Status | Should -Be @("Dropped", "Dropped")
+        }
+
+        It "Warns instead of a raw error when a group cannot be dropped" {
+            # The raw MethodInvocationException did not say why, and the group was reported as dropped.
+            $goneResults = $goneGroup | Remove-DbaRegServerGroup -WarningAction SilentlyContinue
+            $goneResults | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*Failed to drop group $goneGroupName*"
+        }
+
+        It "Throws for such a group with -EnableException" {
+            { Remove-DbaRegServerGroup -InputObject $goneGroup -EnableException } | Should -Throw
+        }
+    }
 }
