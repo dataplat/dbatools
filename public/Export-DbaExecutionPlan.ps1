@@ -159,24 +159,37 @@ function Export-DbaExecutionPlan {
             foreach ($queryPlan in $object.BatchQueryPlanRaw) {
                 $fileName = "$path\$shortName-batch.sqlplan"
 
+                # The plan cache has no plan for a batch while one of its statements is not compiled yet, for example a
+                # statement on a temp table of the batch in a branch that never ran. The [xml] cast turns the missing plan
+                # into a document without a root element, and the plans of the statements are there all the same.
+                if ($null -eq $queryPlan.DocumentElement) {
+                    Write-Message -Level Verbose -Message "The plan cache has no plan for the batch of $shortName, so $fileName is not written."
+                    continue
+                }
+
                 try {
                     if ($Pscmdlet.ShouldProcess("localhost", "Writing XML file to $fileName")) {
                         $queryPlan.Save($fileName)
                     }
                 } catch {
-                    Stop-Function -Message "Skipped query plan for $fileName because it is null." -Target $fileName -ErrorRecord $_ -Continue
+                    Stop-Function -Message "Failed to write the query plan to $fileName." -Target $fileName -ErrorRecord $_ -Continue
                 }
             }
 
             foreach ($statementPlan in $object.SingleStatementPlanRaw) {
                 $fileName = "$path\$shortName.sqlplan"
 
+                if ($null -eq $statementPlan.DocumentElement) {
+                    Write-Message -Level Verbose -Message "The plan cache has no plan for the statement $shortName, so $fileName is not written."
+                    continue
+                }
+
                 try {
                     if ($Pscmdlet.ShouldProcess("localhost", "Writing XML file to $fileName")) {
                         $statementPlan.Save($fileName)
                     }
                 } catch {
-                    Stop-Function -Message "Skipped statement plan for $fileName because it is null." -Target $fileName -ErrorRecord $_ -Continue
+                    Stop-Function -Message "Failed to write the statement plan to $fileName." -Target $fileName -ErrorRecord $_ -Continue
                 }
             }
 
@@ -234,7 +247,7 @@ function Export-DbaExecutionPlan {
                         CROSS APPLY sys.dm_exec_query_plan(deqs.plan_handle) AS deqp
                         CROSS APPLY sys.dm_exec_sql_text(deqs.plan_handle) AS execText"
 
-            if ($ExcludeDatabase -or $Database -or $SinceCreation -or $SinceLastExecution -or $ExcludeEmptyQueryPlan -eq $true) {
+            if ($ExcludeDatabase -or $Database -or $SinceCreation -or $SinceLastExecution) {
                 $where = " WHERE "
             }
 
@@ -258,10 +271,6 @@ function Export-DbaExecutionPlan {
             if (Test-Bound 'ExcludeDatabase') {
                 $dbList = $ExcludeDatabase -join "','"
                 $whereArray += " DB_NAME(deqp.dbid) NOT IN ('$dbList') "
-            }
-
-            if (Test-Bound 'ExcludeEmptyQueryPlan') {
-                $whereArray += " detqp.query_plan IS NOT NULL"
             }
 
             if ($where.Length -gt 0) {
