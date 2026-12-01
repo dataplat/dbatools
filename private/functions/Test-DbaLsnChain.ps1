@@ -76,10 +76,13 @@ function Test-DbaLsnChain {
         #Via LSN chain:
         [BigInt]$CheckPointLsn = $FullDBAnchor.CheckPointLsn.ToString()
         [BigInt]$FullDBLastLsn = $FullDBAnchor.LastLsn.ToString()
-        $BackupWrongLSN = $FilteredRestoreFiles | Where-Object { [BigInt]$_.DatabaseBackupLsn.ToString() -ne $CheckPointLsn }
+        # $TestHistory, not $FilteredRestoreFiles: piped in, as Test-DbaBackupInformation does it, the parameter holds only
+        # the last backup in the end block. And @() around every result that is counted: Windows PowerShell 5.1 gives a
+        # single PSCustomObject no Count, so a check of exactly one backup never ran there.
+        $BackupWrongLSN = @($TestHistory | Where-Object { [BigInt]$_.DatabaseBackupLsn.ToString() -ne $CheckPointLsn })
         #Should be 0 in there, if not, lets check that they're from during the full backup
         if ($BackupWrongLSN.count -gt 0 ) {
-            if (($BackupWrongLSN | Where-Object { [BigInt]$_.LastLSN.ToString() -lt $FullDBLastLsn }).count -gt 0) {
+            if (@($BackupWrongLSN | Where-Object { [BigInt]$_.LastLSN.ToString() -lt $FullDBLastLsn }).count -gt 0) {
                 Write-Message -Level Warning -Message "We have non matching LSNs - not supported"
                 return $false
                 break;
@@ -112,6 +115,9 @@ function Test-DbaLsnChain {
         }, @{
             Expression = { [BigInt]$_.FirstLsn.ToString() }
         }
+        # An array also for a single log backup, so that the loop below counts it on Windows PowerShell 5.1 as well and
+        # checks that it follows the anchor.
+        $TranLogBackups = @($TranLogBackups)
 
     for ($i = 0; $i -lt ($TranLogBackups.Count)) {
         Write-Message -Level Debug -Message "looping t logs"
