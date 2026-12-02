@@ -273,6 +273,11 @@ function New-DbaDbMaskingConfig {
             ULong   = $null
             UShort  = [decimal][uint16]::MaxValue
         }
+        # For a numeric column Invoke-DbaDbDataMasking turns these subtypes into a shuffle of the digits of the
+        # existing value, whatever the masking type, so the value keeps its length and can still meet a constraint
+        $numericShuffleSubTypes = @('Shuffle', 'String', 'String2')
+        # These take decimal bounds and generate a number within them
+        $numericBoundedGenerators = @('Finance/Amount', 'Commerce/Price')
 
         $maskingconfig = @()
     }
@@ -557,10 +562,16 @@ function New-DbaDbMaskingConfig {
                     if ($result) {
                         $isCompatible = $true
                         if ($columnType -in $numericDataTypes) {
-                            $isCompatible = $result.MaskingType -eq "Random" -and $numericRandomSubTypeMax.ContainsKey([string]$result.MaskingSubType)
-                            if ($isCompatible -and $null -ne $maxValue) {
-                                $subTypeMax = $numericRandomSubTypeMax[[string]$result.MaskingSubType]
-                                $isCompatible = $null -eq $subTypeMax -or [decimal]$maxValue -le $subTypeMax
+                            if ($result.MaskingSubType -in $numericShuffleSubTypes) {
+                                $isCompatible = $true
+                            } elseif ("$($result.MaskingType)/$($result.MaskingSubType)" -in $numericBoundedGenerators) {
+                                $isCompatible = $true
+                            } else {
+                                $isCompatible = $result.MaskingType -eq "Random" -and $numericRandomSubTypeMax.ContainsKey([string]$result.MaskingSubType)
+                                if ($isCompatible -and $null -ne $maxValue) {
+                                    $subTypeMax = $numericRandomSubTypeMax[[string]$result.MaskingSubType]
+                                    $isCompatible = $null -eq $subTypeMax -or [decimal]$maxValue -le $subTypeMax
+                                }
                             }
                         } elseif ($columnType -in $booleanDataTypes) {
                             $isCompatible = $result.MaskingType -eq "Random" -and $result.MaskingSubType -eq "Bool"
