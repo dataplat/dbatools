@@ -169,8 +169,10 @@ function New-DbaDbMaskingConfig {
         # Get the known names
         if (-not $ExcludeDefaultKnownName) {
             try {
-                $knownNameFilePath = Resolve-Path -Path "$script:PSModuleRoot\bin\datamasking\pii-knownnames.json"
-                $knownNames += Get-Content -Path $knownNameFilePath -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                # Not $knownNameFilePath: variable names are case insensitive, so that name overwrote -KnownNameFilePath
+                $defaultKnownNameFilePath = Resolve-Path -Path "$script:PSModuleRoot\bin\datamasking\pii-knownnames.json"
+                # The default files are UTF-8 without a BOM, which Windows PowerShell would otherwise read as ANSI
+                $knownNames += Get-Content -Path $defaultKnownNameFilePath -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
             } catch {
                 Stop-Function -Message "Couldn't parse known names file" -ErrorRecord $_
                 return
@@ -180,8 +182,8 @@ function New-DbaDbMaskingConfig {
         # Get the patterns
         if (-not $ExcludeDefaultPattern) {
             try {
-                $patternFilePath = Resolve-Path -Path "$script:PSModuleRoot\bin\datamasking\pii-patterns.json"
-                $patterns = Get-Content -Path $patternFilePath -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                $defaultPatternFilePath = Resolve-Path -Path "$script:PSModuleRoot\bin\datamasking\pii-patterns.json"
+                $patterns = Get-Content -Path $defaultPatternFilePath -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
             } catch {
                 Stop-Function -Message "Couldn't parse pattern file" -ErrorRecord $_
                 return
@@ -242,6 +244,40 @@ function New-DbaDbMaskingConfig {
             'uniqueidentifier', 'userdefineddatatype',
             'varchar'
         )
+
+        # Invoke-DbaDbDataMasking can only write a number to these data types. A known name or pattern that
+        # generates anything else, such as Person/Gender (Male/Female) for a tinyint gender code, fails the
+        # conversion and leaves the column unmasked.
+        $numericDataTypes = @(
+            'bigint', 'decimal', 'float', 'int', 'money',
+            'numeric', 'smallint', 'tinyint'
+        )
+        $booleanDataTypes = @('bit', 'bool')
+        # Get-DbaRandomizedValue hands MinValue and MaxValue unchanged to the Bogus method of the same name, so a
+        # Random subtype only fits when its parameter type holds the column's MaxValue. Random/Int for a bigint
+        # column throws on the 9223372036854775807 bound and leaves the column unmasked. $null means no column
+        # MaxValue is too large: Decimal, Double, Float and ULong take wider types and SByte is clamped.
+        $numericRandomSubTypeMax = @{
+            Byte    = [decimal][byte]::MaxValue
+            Decimal = $null
+            Double  = $null
+            Even    = [decimal][int]::MaxValue
+            Float   = $null
+            Int     = [decimal][int]::MaxValue
+            Long    = [decimal][long]::MaxValue
+            Number  = [decimal][int]::MaxValue
+            Odd     = [decimal][int]::MaxValue
+            SByte   = $null
+            Short   = [decimal][int16]::MaxValue
+            UInt    = [decimal][uint32]::MaxValue
+            ULong   = $null
+            UShort  = [decimal][uint16]::MaxValue
+        }
+        # For a numeric column Invoke-DbaDbDataMasking turns these subtypes into a shuffle of the digits of the
+        # existing value, whatever the masking type, so the value keeps its length and can still meet a constraint
+        $numericShuffleSubTypes = @('Shuffle', 'String', 'String2')
+        # These take decimal bounds and generate a number within them
+        $numericBoundedGenerators = @('Finance/Amount', 'Commerce/Price')
 
         $maskingconfig = @()
     }
@@ -521,6 +557,32 @@ function New-DbaDbMaskingConfig {
                         }
                     }
 
+                    # The column still is PII, but its masking follows the data type when the recommendation
+                    # cannot produce a value of that type
+                    if ($result) {
+                        $isCompatible = $true
+                        if ($columnType -in $numericDataTypes) {
+                            if ($result.MaskingSubType -in $numericShuffleSubTypes) {
+                                $isCompatible = $true
+                            } elseif ("$($result.MaskingType)/$($result.MaskingSubType)" -in $numericBoundedGenerators) {
+                                $isCompatible = $true
+                            } else {
+                                $isCompatible = $result.MaskingType -eq "Random" -and $numericRandomSubTypeMax.ContainsKey([string]$result.MaskingSubType)
+                                if ($isCompatible -and $null -ne $maxValue) {
+                                    $subTypeMax = $numericRandomSubTypeMax[[string]$result.MaskingSubType]
+                                    $isCompatible = $null -eq $subTypeMax -or [decimal]$maxValue -le $subTypeMax
+                                }
+                            }
+                        } elseif ($columnType -in $booleanDataTypes) {
+                            $isCompatible = $result.MaskingType -eq "Random" -and $result.MaskingSubType -eq "Bool"
+                        }
+
+                        if (-not $isCompatible) {
+                            Write-Message -Level Verbose -Message "Column [$($columnobject.Name)] matches $($result.'PII-Name') ($($result.MaskingType)/$($result.MaskingSubType)), which does not produce $columnType values. Using the masking for its data type instead."
+                            $result = $null
+                        }
+                    }
+
                     if ($result) {
                         $columns += [PSCustomObject]@{
                             Name            = $columnobject.Name
@@ -544,7 +606,8 @@ function New-DbaDbMaskingConfig {
 
                         switch ($columnType) {
                             { $_ -in "bit", "bool" } { $subType = "Bool" }
-                            "bigint" { $subType = "Number" }
+                            # Random/Number takes Int32 bounds and throws on the bigint MaxValue
+                            "bigint" { $subType = "Long" }
                             { $_ -in "char", "nchar", "nvarchar", "varchar" } { $subType = "String2" }
                             "date" {
                                 $type = "Date"
