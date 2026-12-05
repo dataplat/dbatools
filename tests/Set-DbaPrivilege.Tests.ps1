@@ -364,21 +364,6 @@ Describe $CommandName -Tag IntegrationTests {
             { Set-DbaPrivilege @splatUnreachable } | Should -Throw -ExpectedMessage "*Failed to connect to $unreachableComputer*"
         }
 
-        It "Warns and goes on with the next computer when it cannot connect to one" {
-            $splatUnreachableFirst = @{
-                ComputerName  = $unreachableComputer, $env:COMPUTERNAME
-                Type          = "CreateGlobalObjects"
-                User          = $currentUser
-                Confirm       = $false
-                WarningAction = "SilentlyContinue"
-            }
-            $null = Set-DbaPrivilege @splatUnreachableFirst
-
-            # Test-PSRemoting warns with the reason of WinRM first, then the command with its own message.
-            @($WarnVar | Where-Object { "$PSItem" -like "*Failed to connect to $unreachableComputer*" }) | Should -HaveCount 1
-            (Get-DbaPrivilege -ComputerName $env:COMPUTERNAME 3>$null | Where-Object User -eq $currentUser).CreateGlobalObjects | Should -BeTrue
-        }
-
         It "Throws with -EnableException when the computer runs no SQL Server service, and leaves no policy export behind" {
             # Only the service lookup is replaced, so that the computer looks like one without SQL Server.
             Mock -ModuleName dbatools -CommandName Get-DbaService -MockWith { }
@@ -460,7 +445,7 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         AfterAll {
-            Remove-TestRightHolder -Privilege SeLockMemoryPrivilege, SeServiceLogonRight -UserName $localUserName -Sid $localUserSid
+            Remove-TestRightHolder -Privilege SeLockMemoryPrivilege, SeServiceLogonRight, SeBatchLogonRight -UserName $localUserName -Sid $localUserSid
             Remove-LocalUser -Name $localUserName -ErrorAction SilentlyContinue
         }
 
@@ -502,6 +487,27 @@ Describe $CommandName -Tag IntegrationTests {
 
             $WarnVar | Should -BeLike "*Cannot resolve dbatoolsci_nosuchuser_*"
             @(Get-TestRightEntry -Privilege SeLockMemoryPrivilege) | Should -Be $holdersBefore
+        }
+
+        It "Warns and goes on with the next computer when it cannot connect to one" {
+            # The account of this context has no other test that grants it this right, so the right shows whether the
+            # computer after the one that cannot be reached was processed. A name in the reserved top-level domain .invalid
+            # never resolves, so the remoting test fails at once.
+            $unreachableFirstComputer = "dbatoolsci-nohost.invalid"
+            $batchLogonBefore = @(Get-TestRightEntry -Privilege SeBatchLogonRight | Where-Object { $PSItem -eq $localUserName -or $PSItem -eq "*$localUserSid" })
+            $splatUnreachableFirst = @{
+                ComputerName  = $unreachableFirstComputer, $env:COMPUTERNAME
+                Type          = "BatchLogon"
+                User          = $dotAccount
+                Confirm       = $false
+                WarningAction = "SilentlyContinue"
+            }
+            $null = Set-DbaPrivilege @splatUnreachableFirst
+
+            # Test-PSRemoting warns with the reason of WinRM first, then the command with its own message.
+            @($WarnVar | Where-Object { "$PSItem" -like "*Failed to connect to $unreachableFirstComputer*" }) | Should -HaveCount 1
+            $batchLogonBefore | Should -BeNullOrEmpty
+            Get-TestRightEntry -Privilege SeBatchLogonRight | Where-Object { $PSItem -eq $localUserName -or $PSItem -eq "*$localUserSid" } | Should -Not -BeNullOrEmpty
         }
     }
 }
