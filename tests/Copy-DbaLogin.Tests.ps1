@@ -2707,14 +2707,14 @@ Describe $CommandName -Tag IntegrationTests {
             $splatTwinUserState = @{
                 SqlInstance  = $twinDestination
                 Database     = $twinDbName
-                Query        = "SELECT p.permission_name AS Name FROM sys.database_permissions AS p WHERE p.grantee_principal_id = DATABASE_PRINCIPAL_ID(@user) AND p.class = 0 AND p.state = 'G' UNION ALL SELECT r.name FROM sys.database_role_members AS rm JOIN sys.database_principals AS r ON r.principal_id = rm.role_principal_id WHERE rm.member_principal_id = DATABASE_PRINCIPAL_ID(@user)"
+                Query        = "SELECT p.permission_name COLLATE DATABASE_DEFAULT AS Name FROM sys.database_permissions AS p WHERE p.grantee_principal_id = DATABASE_PRINCIPAL_ID(@user) AND p.class = 0 AND p.state = 'G' UNION ALL SELECT r.name COLLATE DATABASE_DEFAULT FROM sys.database_role_members AS rm JOIN sys.database_principals AS r ON r.principal_id = rm.role_principal_id WHERE rm.member_principal_id = DATABASE_PRINCIPAL_ID(@user)"
                 SqlParameter = @{
                     user = $twinDestUser
                 }
             }
             $splatTwinLoginState = @{
                 SqlInstance  = $twinDestination
-                Query        = "SELECT p.permission_name AS Name FROM sys.server_permissions AS p WHERE p.grantee_principal_id = SUSER_ID(@login) AND p.permission_name <> N'CONNECT SQL' UNION ALL SELECT r.name FROM sys.server_role_members AS rm JOIN sys.server_principals AS r ON r.principal_id = rm.role_principal_id WHERE rm.member_principal_id = SUSER_ID(@login)"
+                Query        = "SELECT p.permission_name COLLATE DATABASE_DEFAULT AS Name FROM sys.server_permissions AS p WHERE p.grantee_principal_id = SUSER_ID(@login) AND p.permission_name <> N'CONNECT SQL' UNION ALL SELECT r.name COLLATE DATABASE_DEFAULT FROM sys.server_role_members AS rm JOIN sys.server_principals AS r ON r.principal_id = rm.role_principal_id WHERE rm.member_principal_id = SUSER_ID(@login)"
                 SqlParameter = @{
                     login = $twinLowerName
                 }
