@@ -254,12 +254,12 @@ Describe $CommandName -Tag IntegrationTests {
             $splatPlanProbe = @{
                 SqlInstance = $TestConfig.InstanceSingle
                 Database    = "tempdb"
-                Query       = "SELECT COUNT(*) AS dbatoolsci_plan_probe_nostatement FROM sys.objects"
+                Query       = "SELECT COUNT(*) AS dbatoolsci_statementplan_probe FROM sys.objects"
             }
             foreach ($i in 1..2) {
                 $null = Invoke-DbaQuery @splatPlanProbe
             }
-            $probePlan = @(Get-DbaExecutionPlan -SqlInstance $TestConfig.InstanceSingle -Database tempdb | Where-Object { $PSItem.StatementSimple.StatementText -like "*dbatoolsci_plan_probe_nostatement*" })[0]
+            $probePlan = @(Get-DbaExecutionPlan -SqlInstance $TestConfig.InstanceSingle -Database tempdb | Where-Object { $PSItem.StatementSimple.StatementText -like "*dbatoolsci_statementplan_probe*" })[0]
 
             # A plan that the plan cache gave without the plan of the statement, as the [xml] cast of a missing plan has it:
             # a document without a root element. And one without either plan, as after the plan left the cache.
