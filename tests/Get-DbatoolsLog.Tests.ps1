@@ -51,10 +51,12 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         $originalMaxMessagefileBytes = Get-DbatoolsConfigValue -FullName "Logging.MaxMessagefileBytes"
+        $originalMaxMessageCount = Get-DbatoolsConfigValue -FullName "Logging.MaxMessageCount"
     }
 
     AfterAll {
         Set-DbatoolsConfig -FullName "Logging.MaxMessagefileBytes" -Value $originalMaxMessagefileBytes
+        Set-DbatoolsConfig -FullName "Logging.MaxMessageCount" -Value $originalMaxMessageCount
     }
 
     Context "Writing the message log file" {
@@ -135,6 +137,38 @@ Describe $CommandName -Tag IntegrationTests {
 
             Wait-MessageLogLine -Marker $lockedMarker | Should -Not -BeNullOrEmpty
             "$([Dataplat.Dbatools.Runspace.RunspaceHost]::Runspaces["dbatools-logging"].State)" | Should -Be "Running"
+        }
+
+        It "Keeps no more messages waiting for a file that refuses writers than the session keeps in memory" {
+            # A limit far above the size of the file, so that no new file is started while the current one is held.
+            Set-DbatoolsConfig -FullName "Logging.MaxMessagefileBytes" -Value 100MB
+            Set-DbatoolsConfig -FullName "Logging.MaxMessageCount" -Value 5
+
+            $firstMarker = "dbatoolsci_logcapfirst_$(Get-Random)"
+            Write-Message -Level Verbose -Message $firstMarker -FunctionName $CommandName
+            $firstMatch = Wait-MessageLogLine -Marker $firstMarker
+            $firstMatch | Should -Not -BeNullOrEmpty
+
+            # Twenty messages wait while a reader that shares only reading keeps every writer out of the file. Twelve
+            # seconds cover two passes of the logging runspace.
+            $cappedMarkers = foreach ($number in 1..20) {
+                "dbatoolsci_logcap_$($number)_$(Get-Random)"
+            }
+            $holder = [System.IO.File]::Open($firstMatch.Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+            try {
+                foreach ($cappedMarker in $cappedMarkers) {
+                    Write-Message -Level Verbose -Message $cappedMarker -FunctionName $CommandName
+                }
+                Start-Sleep -Seconds 12
+                $waitingRecords = [Dataplat.Dbatools.Message.LogHost]::OutQueueLog.Count
+            } finally {
+                $holder.Dispose()
+            }
+
+            $waitingRecords | Should -BeLessOrEqual 5
+            # The newest messages are written once the file is free, the oldest are gone.
+            Wait-MessageLogLine -Marker $cappedMarkers[-1] | Should -Not -BeNullOrEmpty
+            Get-ChildItem -Path $logPath -Filter $logFilter | Select-String -Pattern $cappedMarkers[0] -SimpleMatch | Should -BeNullOrEmpty
         }
 
         It "Keeps writing into one file when the size of a file is not limited" {

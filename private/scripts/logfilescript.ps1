@@ -139,10 +139,12 @@ $scriptBlock = {
                         $num_Message++
                     }
                     if (-not $writer) {
-                        $CurrentFile = "$($root.FullName)\dbatools_$($pid)_message_$($num_Message).log"
+                        # Path.Combine and not a backslash: the FileStream below takes the path as it is, and on Linux and
+                        # macOS a backslash is a character of the file name, so the file would land next to the folder.
+                        $CurrentFile = [System.IO.Path]::Combine($root.FullName, "dbatools_$($pid)_message_$($num_Message).log")
                         if ($maxMessagefileBytes -gt 0 -and (Test-Path -Path $CurrentFile) -and (Get-Item -Path $CurrentFile).Length -gt $maxMessagefileBytes) {
                             $num_Message++
-                            $CurrentFile = "$($root.FullName)\dbatools_$($pid)_message_$($num_Message).log"
+                            $CurrentFile = [System.IO.Path]::Combine($root.FullName, "dbatools_$($pid)_message_$($num_Message).log")
                         }
                         $fileStream = New-Object -TypeName System.IO.FileStream -ArgumentList $CurrentFile, ([System.IO.FileMode]::Append), ([System.IO.FileAccess]::Write), ([System.IO.FileShare]::Read) -ErrorAction Stop
                         # The default encoding of Add-Content in both editions, which wrote these files before.
@@ -178,6 +180,14 @@ $scriptBlock = {
                 # The file refused to be opened or written, for example because another program holds it without sharing
                 # writing. The records wait for the next pass.
                 $null = 1
+                # They wait in the queue, which has no limit of its own. A file that never takes a write would let it grow
+                # for as long as the session runs, so no more records wait than the session keeps messages in memory. The
+                # oldest go first.
+                $maxWaitingRecords = [Dataplat.Dbatools.Message.LogHost]::MaxMessageCount
+                while ($maxWaitingRecords -gt 0 -and [Dataplat.Dbatools.Message.LogHost]::OutQueueLog.Count -gt $maxWaitingRecords) {
+                    $droppedEntry = $null
+                    $null = [Dataplat.Dbatools.Message.LogHost]::OutQueueLog.TryDequeue([ref]$droppedEntry)
+                }
             } finally {
                 if ($writer) {
                     # Dispose writes what the writer still holds, and after a write that failed, on a full disk for example,
