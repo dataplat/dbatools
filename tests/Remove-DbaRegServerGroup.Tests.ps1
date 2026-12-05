@@ -181,4 +181,71 @@ Describe $CommandName -Tag IntegrationTests {
             { Remove-DbaRegServerGroup -InputObject $goneGroup -EnableException } | Should -Throw
         }
     }
+
+    Context "Groups that only their store or the case of their name tell apart" {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Local registration files. A group in one file has the same URN as the group of the same name in another file,
+            # and one file keeps groups whose names differ only in case.
+            $storeFolder = "$($TestConfig.Temp)\$CommandName-$(Get-Random)"
+            $null = New-Item -Path $storeFolder -ItemType Directory
+            $storeTemplate = Join-Path -Path (Get-Module -Name dbatools | Where-Object ModuleType -eq "Script").ModuleBase -ChildPath "bin\RegSrvr.xml"
+            $storeFiles = foreach ($storeName in "a", "b", "c") {
+                $storeFile = "$storeFolder\$storeName.xml"
+                Copy-Item -Path $storeTemplate -Destination $storeFile
+                $storeFile
+            }
+            # One store per file: a store writes what it holds back to its file.
+            $storeClass = [Microsoft.SqlServer.Management.RegisteredServers.RegisteredServersStore]
+            $localStores = foreach ($storeFile in $storeFiles) {
+                $storeClass::InitializeLocalRegisteredServersStore($storeFile)
+            }
+            $groupClass = "Microsoft.SqlServer.Management.RegisteredServers.ServerGroup"
+            $localGroups = foreach ($groupSpec in @(@(0, "dbatoolsci-ops"), @(1, "dbatoolsci-ops"), @(2, "dbatoolsci-Ops"), @(2, "dbatoolsci-ops"))) {
+                $localGroup = New-Object -TypeName $groupClass -ArgumentList $localStores[$groupSpec[0]].DatabaseEngineServerGroup, $groupSpec[1]
+                $localGroup.Create()
+                $localGroup
+            }
+
+            function Test-GroupInFile {
+                param (
+                    [string]$Path,
+                    [string]$GroupName
+                )
+                (Get-Content -Path $Path -Raw) -cmatch ">$([regex]::Escape($GroupName))</RegisteredServers:Name>"
+            }
+
+            # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            Remove-Item -Path $storeFolder -Recurse -ErrorAction SilentlyContinue
+        }
+
+        It "Has every group in its file" {
+            Test-GroupInFile -Path $storeFiles[0] -GroupName "dbatoolsci-ops" | Should -BeTrue
+            Test-GroupInFile -Path $storeFiles[1] -GroupName "dbatoolsci-ops" | Should -BeTrue
+            Test-GroupInFile -Path $storeFiles[2] -GroupName "dbatoolsci-Ops" | Should -BeTrue
+            Test-GroupInFile -Path $storeFiles[2] -GroupName "dbatoolsci-ops" | Should -BeTrue
+        }
+
+        It "Drops the group of the same name in each of two local stores" {
+            $storeResults = Remove-DbaRegServerGroup -InputObject $localGroups[0], $localGroups[1]
+            $WarnVar | Should -BeNullOrEmpty
+            $storeResults.Status | Should -Be @("Dropped", "Dropped")
+            Test-GroupInFile -Path $storeFiles[0] -GroupName "dbatoolsci-ops" | Should -BeFalse
+            Test-GroupInFile -Path $storeFiles[1] -GroupName "dbatoolsci-ops" | Should -BeFalse
+        }
+
+        It "Drops both groups whose names differ only in case" {
+            $caseResults = Remove-DbaRegServerGroup -InputObject $localGroups[2], $localGroups[3]
+            $WarnVar | Should -BeNullOrEmpty
+            $caseResults.Status | Should -Be @("Dropped", "Dropped")
+            Test-GroupInFile -Path $storeFiles[2] -GroupName "dbatoolsci-Ops" | Should -BeFalse
+            Test-GroupInFile -Path $storeFiles[2] -GroupName "dbatoolsci-ops" | Should -BeFalse
+        }
+    }
 }

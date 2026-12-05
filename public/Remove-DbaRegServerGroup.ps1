@@ -118,8 +118,21 @@ function Remove-DbaRegServerGroup {
                 }
 
                 # The URN of a subgroup starts with the URN of its parent group.
+                # The URN names neither the central management server nor the file of a local store, so the groups are
+                # told apart by their store as well: the instance, or the file that the store of a local group reads. And
+                # by the exact name, because a case sensitive server and a local store keep groups whose names differ only
+                # in case.
+                if ($regservergroup.ID) {
+                    $storeKey = $target
+                } else {
+                    $groupStore = $regservergroup
+                    while ($groupStore -and $groupStore -isnot [Microsoft.SqlServer.Management.RegisteredServers.RegisteredServersStore]) {
+                        $groupStore = $groupStore.Parent
+                    }
+                    $storeKey = "$($groupStore.DomainInstanceName)"
+                }
                 $groupUrn = "$($regservergroup.Urn)"
-                $droppedWith = @($droppedGroups | Where-Object { $PSItem.Target -eq $target -and ($groupUrn -eq $PSItem.Urn -or $groupUrn.StartsWith("$($PSItem.Urn)/")) })[0]
+                $droppedWith = @($droppedGroups | Where-Object { $PSItem.StoreKey -eq $storeKey -and ($groupUrn -ceq $PSItem.Urn -or $groupUrn.StartsWith("$($PSItem.Urn)/", [System.StringComparison]::Ordinal)) })[0]
 
                 if ($droppedWith) {
                     Write-Message -Level Verbose -Message "Group $($regservergroup.Name) on $target was dropped together with group $($droppedWith.Name)."
@@ -145,9 +158,9 @@ function Remove-DbaRegServerGroup {
                     }
 
                     $droppedGroups += [PSCustomObject]@{
-                        Target = $target
-                        Urn    = $groupUrn
-                        Name   = $regservergroup.Name
+                        StoreKey = $storeKey
+                        Urn      = $groupUrn
+                        Name     = $regservergroup.Name
                     }
                 }
 
