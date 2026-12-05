@@ -896,8 +896,11 @@ function Copy-DbaLogin {
                         Write-Message -Level Verbose -Message "Attempting Login Migration."
                         Copy-Login -sourceserver $sourceServer -destserver $destServer -Login $loginObject -Exclude $ExcludeLogin
 
-                        if ($SyncSaName -and -not $saSyncedDestinations[$destServer.DomainInstanceName]) {
-                            $saSyncedDestinations[$destServer.DomainInstanceName] = $true
+                        # Keyed by the destination as it was given. DomainInstanceName is the name the server reports, and
+                        # two containers with the same host name report the same one behind two ports.
+                        $saSyncKey = $destinstance.FullSmoName
+                        if ($SyncSaName -and -not $saSyncedDestinations[$saSyncKey]) {
+                            $saSyncedDestinations[$saSyncKey] = $true
                             $sa = $sourceServer.Logins | Where-Object id -eq 1
                             $destSa = $destServer.Logins | Where-Object id -eq 1
                             $saName = $sa.Name

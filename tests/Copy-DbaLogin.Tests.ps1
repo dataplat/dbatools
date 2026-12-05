@@ -2799,12 +2799,17 @@ CREATE LOGIN [$skippedLoginName] WITH PASSWORD = N'dbatools.IO_$(Get-Random)', C
 "@
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Query $createSkippedLogin
 
-            # Puts the sa of the destination back under its name and drops a login that only stands in its way.
+            # Puts the sa of the destination back under its name.
             $restoreSaQuery = @"
-IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'$sourceSaName' AND principal_id <> 1) DROP LOGIN [$sourceSaName];
 DECLARE @saName sysname = (SELECT name FROM sys.server_principals WHERE principal_id = 1);
 DECLARE @renameSa nvarchar(max) = N'ALTER LOGIN ' + QUOTENAME(@saName) + N' WITH NAME = [$destSaName]';
 IF @saName <> N'$destSaName' EXEC (@renameSa);
+"@
+            # Puts the sa of the source back under its name.
+            $restoreSourceSaQuery = @"
+DECLARE @saName sysname = (SELECT name FROM sys.server_principals WHERE principal_id = 1);
+DECLARE @renameSa nvarchar(max) = N'ALTER LOGIN ' + QUOTENAME(@saName) + N' WITH NAME = [$sourceSaName]';
+IF @saName <> N'$sourceSaName' EXEC (@renameSa);
 "@
             $splatSaSync = @{
                 Source      = $TestConfig.InstanceCopy1
@@ -2839,18 +2844,44 @@ IF @saName <> N'$destSaName' EXEC (@renameSa);
         }
 
         It "warns when sa cannot be renamed" {
+            # The sa of the source gets a name of its own, and a login of that name on the destination makes the rename
+            # fail. Only that login is dropped again, and only when this test created it: a login that the destination had
+            # before keeps its place.
+            $blockedSourceSaName = "dbatoolsci_sablock_$(Get-Random)"
+            $blockerCreated = $false
             try {
-                # A login with the name of the source sa on the destination makes the rename fail.
-                $blockSaQuery = @"
-ALTER LOGIN [$destSaName] WITH NAME = [$renamedSaName];
-CREATE LOGIN [$sourceSaName] WITH PASSWORD = N'dbatools.IO_$(Get-Random)', CHECK_POLICY = OFF;
-"@
-                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $blockSaQuery -EnableException
+                $splatRenameSourceSa = @{
+                    SqlInstance     = $TestConfig.InstanceCopy1
+                    Query           = "ALTER LOGIN [$sourceSaName] WITH NAME = [$blockedSourceSaName]"
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatRenameSourceSa
+                $splatBlocker = @{
+                    SqlInstance     = $TestConfig.InstanceCopy2
+                    Query           = "CREATE LOGIN [$blockedSourceSaName] WITH PASSWORD = N'dbatools.IO_$(Get-Random)', CHECK_POLICY = OFF"
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatBlocker
+                $blockerCreated = $true
 
                 $resultsSaBlocked = Copy-DbaLogin @splatSaSync -WarningAction SilentlyContinue
                 $resultsSaBlocked.Status | Should -Be "Skipped"
                 $WarnVar | Should -Match "Could not change sa username to match source"
             } finally {
+                $splatRestoreSourceSa = @{
+                    SqlInstance     = $TestConfig.InstanceCopy1
+                    Query           = $restoreSourceSaQuery
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatRestoreSourceSa
+                if ($blockerCreated) {
+                    $splatDropBlocker = @{
+                        SqlInstance     = $TestConfig.InstanceCopy2
+                        Query           = "DROP LOGIN [$blockedSourceSaName]"
+                        EnableException = $true
+                    }
+                    $null = Invoke-DbaQuery @splatDropBlocker
+                }
                 $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $restoreSaQuery -EnableException
             }
         }
@@ -2862,12 +2893,6 @@ CREATE LOGIN [$sourceSaName] WITH PASSWORD = N'dbatools.IO_$(Get-Random)', CHECK
             $ownerLoginName = "dbatoolsci_z_owner_$(Get-Random)"
             $ownerObjectName = "dbatoolsci_saowner_$(Get-Random)"
 
-            # Puts the sa of the source back under its name.
-            $restoreSourceSaQuery = @"
-DECLARE @saName sysname = (SELECT name FROM sys.server_principals WHERE principal_id = 1);
-DECLARE @renameSa nvarchar(max) = N'ALTER LOGIN ' + QUOTENAME(@saName) + N' WITH NAME = [$sourceSaName]';
-IF @saName <> N'$sourceSaName' EXEC (@renameSa);
-"@
             try {
                 $splatRenameSourceSa = @{
                     SqlInstance     = $TestConfig.InstanceCopy1
