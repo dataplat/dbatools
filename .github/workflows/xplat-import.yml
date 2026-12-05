@@ -77,7 +77,17 @@ jobs:
       shell: pwsh
       run: |
         Import-Module ./dbatools.psd1 -ErrorAction Stop
-        (Get-DbaManagementObject).LoadTemplate -ne $null
+        # Without -ComputerName Get-DbaManagementObject looks at this session and returns at least the SMO it loaded.
+        # A call that goes through remoting instead warns and returns nothing, on macOS and Linux for lack of a WSMan
+        # client, so a warning or no load template fails the step.
+        $managementObjects = Get-DbaManagementObject -WarningVariable managementWarnings
+        $managementObjects.LoadTemplate -ne $null
+        if ($managementWarnings) {
+            throw "Get-DbaManagementObject warned: $managementWarnings"
+        }
+        if (-not ($managementObjects | Where-Object LoadTemplate)) {
+            throw "Get-DbaManagementObject returned no load template."
+        }
 
     - name: Compare the SMO enumeration floors with the baseline
       shell: pwsh
