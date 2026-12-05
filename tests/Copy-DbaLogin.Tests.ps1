@@ -2656,6 +2656,134 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "A login whose name differs only in case on the destination keeps its permissions when the login is copied" -Skip:(-not $hasCaseSensitive) {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $twinRandom = Get-Random
+            $twinDestination = $TestConfig.InstanceCaseSensitive
+            $twinDbName = "dbatoolsci_twin_$twinRandom"
+            $twinLoginName = "dbatoolsci_Twin_$twinRandom"
+            $twinLowerName = $twinLoginName.ToLowerInvariant()
+            $twinSourceUser = "dbatoolsci_srcuser_$twinRandom"
+            $twinDestUser = "dbatoolsci_twinuser_$twinRandom"
+            $twinDestRole = "dbatoolsci_twinrole_$twinRandom"
+            $twinPassword = ConvertTo-SecureString -String "dbatools.IO.Twin11" -AsPlainText -Force
+
+            # The source login has a user of another name in the database, which reads all tables.
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceCopy1 -Name $twinDbName
+            $splatSourceLogin = @{
+                SqlInstance    = $TestConfig.InstanceCopy1
+                Login          = $twinLoginName
+                SecurePassword = $twinPassword
+            }
+            $null = New-DbaLogin @splatSourceLogin
+            $splatSourceUser = @{
+                SqlInstance = $TestConfig.InstanceCopy1
+                Database    = $twinDbName
+                Query       = "CREATE USER [$twinSourceUser] FOR LOGIN [$twinLoginName]; ALTER ROLE db_datareader ADD MEMBER [$twinSourceUser];"
+            }
+            $null = Invoke-DbaQuery @splatSourceUser
+
+            # The destination has the login only in lower case, so the copy creates the login of the source next to it.
+            # The other login has a user of a third name with a permission and a role that the source does not have, and
+            # a server permission and a server role of its own.
+            $null = New-DbaDatabase -SqlInstance $twinDestination -Name $twinDbName
+            $splatDestLogin = @{
+                SqlInstance    = $twinDestination
+                Login          = $twinLowerName
+                SecurePassword = $twinPassword
+            }
+            $null = New-DbaLogin @splatDestLogin
+            $splatDestUser = @{
+                SqlInstance = $twinDestination
+                Database    = $twinDbName
+                Query       = "CREATE USER [$twinDestUser] FOR LOGIN [$twinLowerName]; GRANT CREATE TABLE TO [$twinDestUser]; CREATE ROLE [$twinDestRole]; ALTER ROLE [$twinDestRole] ADD MEMBER [$twinDestUser];"
+            }
+            $null = Invoke-DbaQuery @splatDestUser
+            $null = Invoke-DbaQuery -SqlInstance $twinDestination -Query "GRANT VIEW SERVER STATE TO [$twinLowerName]; ALTER SERVER ROLE dbcreator ADD MEMBER [$twinLowerName];"
+
+            $splatTwinUserState = @{
+                SqlInstance  = $twinDestination
+                Database     = $twinDbName
+                Query        = "SELECT p.permission_name AS Name FROM sys.database_permissions AS p WHERE p.grantee_principal_id = DATABASE_PRINCIPAL_ID(@user) AND p.class = 0 AND p.state = 'G' UNION ALL SELECT r.name FROM sys.database_role_members AS rm JOIN sys.database_principals AS r ON r.principal_id = rm.role_principal_id WHERE rm.member_principal_id = DATABASE_PRINCIPAL_ID(@user)"
+                SqlParameter = @{
+                    user = $twinDestUser
+                }
+            }
+            $splatTwinLoginState = @{
+                SqlInstance  = $twinDestination
+                Query        = "SELECT p.permission_name AS Name FROM sys.server_permissions AS p WHERE p.grantee_principal_id = SUSER_ID(@login) AND p.permission_name <> N'CONNECT SQL' UNION ALL SELECT r.name FROM sys.server_role_members AS rm JOIN sys.server_principals AS r ON r.principal_id = rm.role_principal_id WHERE rm.member_principal_id = SUSER_ID(@login)"
+                SqlParameter = @{
+                    login = $twinLowerName
+                }
+            }
+
+            # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatTwinCopy = @{
+                Source      = $TestConfig.InstanceCopy1
+                Destination = $twinDestination
+                Login       = $twinLoginName
+            }
+            $twinResult = Copy-DbaLogin @splatTwinCopy
+            $twinWarn = $WarnVar
+            $twinUserAfter = @(Invoke-DbaQuery @splatTwinUserState -EnableException | ForEach-Object { $PSItem.Name })
+            $twinLoginAfter = @(Invoke-DbaQuery @splatTwinLoginState -EnableException | ForEach-Object { $PSItem.Name })
+            $splatCopiedLogin = @{
+                SqlInstance     = $twinDestination
+                Query           = "SELECT name FROM sys.server_principals WHERE name = @login"
+                SqlParameter    = @{
+                    login = $twinLoginName
+                }
+                EnableException = $true
+            }
+            $twinCopiedLogin = Invoke-DbaQuery @splatCopiedLogin
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $splatRemoveTwinDb = @{
+                SqlInstance = $TestConfig.InstanceCopy1, $twinDestination
+                Database    = $twinDbName
+                ErrorAction = "SilentlyContinue"
+            }
+            $null = Remove-DbaDatabase @splatRemoveTwinDb
+            $splatRemoveTwinSource = @{
+                SqlInstance = $TestConfig.InstanceCopy1
+                Login       = $twinLoginName
+                ErrorAction = "SilentlyContinue"
+            }
+            $null = Remove-DbaLogin @splatRemoveTwinSource
+            # Through T-SQL: Remove-DbaLogin compares the names in PowerShell, which ignores case.
+            $null = Invoke-DbaQuery -SqlInstance $twinDestination -Query "IF SUSER_ID(N'$twinLoginName') IS NOT NULL DROP LOGIN [$twinLoginName]; IF SUSER_ID(N'$twinLowerName') IS NOT NULL DROP LOGIN [$twinLowerName];"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "copies the login next to the one whose name differs only in case" {
+            $twinWarn | Should -BeNullOrEmpty
+            @($twinResult) | Should -HaveCount 1
+            $twinResult.Status | Should -Be "Successful"
+            $twinCopiedLogin.name | Should -BeExactly $twinLoginName
+        }
+
+        It "leaves the permission and the roles of the database user of the other login as they were" {
+            $twinUserAfter | Should -Contain "CREATE TABLE"
+            $twinUserAfter | Should -Contain $twinDestRole
+            $twinUserAfter | Should -Not -Contain "db_datareader"
+        }
+
+        It "leaves the server permission and the server role of the other login as they were" {
+            $twinLoginAfter | Should -Contain "VIEW SERVER STATE"
+            $twinLoginAfter | Should -Contain "dbcreator"
+        }
+    }
+
     Context "An existing login is not dropped when SQL Server 2022 before CU12 cannot take the password hash of the source login (#10772)" -Skip:(-not $hasSql2022BeforeCU12) {
         BeforeAll {
             # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
