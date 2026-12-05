@@ -77,6 +77,7 @@ function Restore-DbaDatabase {
         Generates the T-SQL RESTORE statements without executing them, allowing for script review or manual execution.
         Use this to validate restore commands, create deployment scripts, or when you need approval before running restores.
         Helpful for compliance environments where all database changes must be reviewed before execution.
+        With Recover, returns the RESTORE WITH RECOVERY statement and leaves the database in RESTORING. Cannot be used with PageRestore.
 
     .PARAMETER VerifyOnly
         Validates backup files and restore paths without performing the actual restore operation.
@@ -230,6 +231,8 @@ function Restore-DbaDatabase {
         Performs targeted restoration of specific damaged pages using output from Get-DbaSuspectPages.
         Use this for repairing isolated page corruption without restoring the entire database.
         Enterprise Edition enables online page restore while Standard Edition requires the database offline during repair.
+        The pages have to belong to the database of the backups. Pages of another database are refused before the tail log backup is taken.
+        Cannot be used with OutputScriptOnly, because the tail log backup WITH NORECOVERY cannot be scripted without running it.
 
     .PARAMETER PageRestoreTailFolder
         Specifies where to create the tail log backup required for page restore operations.
@@ -295,6 +298,8 @@ function Restore-DbaDatabase {
         - DatabaseName: The name of the database that was recovered
         - RestoreComplete: Boolean indicating if recovery succeeded
         - Scripts: The T-SQL RESTORE statement that was executed
+
+        With -OutputScriptOnly, -Recover returns the RESTORE WITH RECOVERY statement as a string instead and executes nothing.
 
         No direct output (for standard restore operations)
 
@@ -659,6 +664,12 @@ function Restore-DbaDatabase {
         if ($PSCmdlet.ParameterSetName -eq "RestorePage" -and -not $PSBoundParameters.ContainsKey("DatabaseName")) {
             $PipeDatabaseName = $true
         }
+        # The tail-log backup WITH NORECOVERY of a page restore cannot be scripted: the restore of the tail needs the backup
+        # file it writes. So it ran for real, also with -OutputScriptOnly, and a dry run took the database offline.
+        if ($PSCmdlet.ParameterSetName -eq "RestorePage" -and $OutputScriptOnly) {
+            Stop-Function -Category InvalidArgument -Message "A page restore cannot be scripted with -OutputScriptOnly: it has to take a real tail-log backup WITH NORECOVERY, which takes the database offline"
+            return
+        }
 
         if ($StatementTimeout -eq 0) {
             Write-Message -Level Verbose -Message "Changing statement timeout to infinity"
@@ -801,6 +812,11 @@ function Restore-DbaDatabase {
                 $RestoreComplete = $true
                 $RecoverSql = "RESTORE DATABASE [$Database] WITH RECOVERY"
                 Write-Message -Message "Recovery Sql Query - $RecoverSql" -level verbose
+                if ($OutputScriptOnly) {
+                    # The statement only, as the restore returns its statements: the database stays in RESTORING.
+                    $RecoverSql
+                    continue
+                }
                 try {
                     $null = $RestoreInstance.query($RecoverSql)
                 } catch {
@@ -935,6 +951,14 @@ function Restore-DbaDatabase {
                     $WithReplace = $false
                     # The tail-log backup and the recovery below name the database the pages are restored in.
                     $DatabaseName = $FilteredBackupHistory.Database | Sort-Object -Unique
+                    # The restore takes only the file and page numbers. Pages of another database would take this one
+                    # offline for nothing, or replace its pages of the same numbers without a word.
+                    $foreignPages = @($PageRestore | Where-Object { $PSItem.Database -and $PSItem.Database -ne $DatabaseName })
+                    if ($foreignPages) {
+                        $foreignDatabases = ($foreignPages.Database | Sort-Object -Unique) -join ", "
+                        Stop-Function -Message "The pages to restore belong to $foreignDatabases, but the backups are of $DatabaseName. Pass the suspect pages and the backups of one database" -Target $DatabaseName
+                        return
+                    }
                 }
             }
             Write-Message -Message "Passing in to restore" -Level Verbose
