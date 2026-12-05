@@ -155,19 +155,26 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
 
-            # The first batch writes more than the output pipe of sqlcmd holds, so its first lines reach the caller while
-            # sqlcmd still runs. The second batch would write a row five seconds later.
+            # sqlcmd hands over the output of a batch as soon as the batch ends, so the lines of the first batch reach the
+            # caller while sqlcmd waits in the second batch, which would write a row five seconds later. The first batch
+            # writes only a few lines: a sqlcmd that writes more than the pipe holds after the caller stopped reading
+            # fails on the full or closed pipe, and would never reach the second batch, with or without the command
+            # stopping it.
             $stopEvents = @(
                 [PSCustomObject]@{
                     Name       = "sql_batch_completed"
-                    batch_text = "SELECT TOP (2000) REPLICATE('x', 200) AS dbatoolsci_replay_filler FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b"
+                    batch_text = "SELECT TOP (3) REPLICATE('x', 20) AS dbatoolsci_replay_first FROM sys.objects"
                 }
                 [PSCustomObject]@{
                     Name       = "sql_batch_completed"
                     batch_text = "WAITFOR DELAY '00:00:05'; INSERT tempdb.dbo.$stopTable (Id) VALUES (1);"
                 }
             )
+            $stopTempPath = ([System.IO.Path]::GetTempPath()).TrimEnd("\")
+            $stopFilesBefore = @((Get-ChildItem -Path $stopTempPath -Filter "dbatools-replay-*.sql").FullName)
             $firstLine = $stopEvents | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle | Select-Object -First 1
+            $stopWarn = $WarnVar
+            $stopFilesLeft = @(Get-ChildItem -Path $stopTempPath -Filter "dbatools-replay-*.sql" | Where-Object FullName -notin $stopFilesBefore)
             # By now the second batch would have written its row.
             Start-Sleep -Seconds 8
             $sqlcmdLeft = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $PID" | Where-Object Name -eq "sqlcmd.exe")
@@ -179,6 +186,9 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
 
             foreach ($leftProcess in $sqlcmdLeft) {
                 Stop-Process -Id $leftProcess.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+            if ($stopFilesLeft) {
+                Remove-Item -Path $stopFilesLeft.FullName -ErrorAction SilentlyContinue
             }
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "IF OBJECT_ID(N'dbo.$stopTable') IS NOT NULL DROP TABLE dbo.$stopTable;"
 
@@ -195,6 +205,11 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
 
         It "does not run the batches that follow" {
             $rowsWritten | Should -Be 0
+        }
+
+        It "removes the replay file without a warning" {
+            $stopFilesLeft | Should -BeNullOrEmpty
+            $stopWarn | Should -BeNullOrEmpty
         }
     }
 
