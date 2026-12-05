@@ -93,7 +93,9 @@ jobs:
         # a file next to that folder on Linux and macOS, where the backslash is a character of the file name.
         $logPath = [Dataplat.Dbatools.Message.LogHost]::LoggingPath
         $marker = "dbatoolsci_xplatlog_$(Get-Random)"
-        Write-Message -Level Verbose -Message $marker -FunctionName "xplat-import"
+        # Write-Message is not exported, so it runs in the scope of the script module.
+        $dbatoolsModule = Get-Module -Name dbatools | Where-Object ModuleType -eq "Script"
+        & $dbatoolsModule { param ($Text) Write-Message -Level Verbose -Message $Text -FunctionName "xplat-import" } $marker
         $deadline = (Get-Date).AddSeconds(60)
         $found = $null
         while (-not $found -and (Get-Date) -lt $deadline) {
