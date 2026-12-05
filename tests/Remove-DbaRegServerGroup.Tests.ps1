@@ -235,6 +235,7 @@ Describe $CommandName -Tag IntegrationTests {
         It "Drops the group of the same name in each of two local stores" {
             $storeResults = Remove-DbaRegServerGroup -InputObject $localGroups[0], $localGroups[1]
             $WarnVar | Should -BeNullOrEmpty
+            @($storeResults).Count | Should -Be 2
             $storeResults.Status | Should -Be @("Dropped", "Dropped")
             Test-GroupInFile -Path $storeFiles[0] -GroupName "dbatoolsci-ops" | Should -BeFalse
             Test-GroupInFile -Path $storeFiles[1] -GroupName "dbatoolsci-ops" | Should -BeFalse
@@ -243,6 +244,7 @@ Describe $CommandName -Tag IntegrationTests {
         It "Drops both groups whose names differ only in case" {
             $caseResults = Remove-DbaRegServerGroup -InputObject $localGroups[2], $localGroups[3]
             $WarnVar | Should -BeNullOrEmpty
+            @($caseResults).Count | Should -Be 2
             $caseResults.Status | Should -Be @("Dropped", "Dropped")
             Test-GroupInFile -Path $storeFiles[2] -GroupName "dbatoolsci-Ops" | Should -BeFalse
             Test-GroupInFile -Path $storeFiles[2] -GroupName "dbatoolsci-ops" | Should -BeFalse
