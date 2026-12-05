@@ -265,6 +265,7 @@ function Invoke-DbaXEReplay {
                         Stop-Function -Message "Could not start sqlcmd ($sqlcmdPath) to replay the file on $replayTarget." -ErrorRecord $_ -Target $instance -Continue
                     }
 
+                    $replayFinished = $false
                     try {
                         # The error output is read in the background, so that neither of the two outputs can fill its pipe
                         # and stop sqlcmd while the other one is read.
@@ -272,6 +273,12 @@ function Invoke-DbaXEReplay {
                         # The last lines of the output, for the warning below. The array is cut back to ten lines whenever
                         # it reaches twenty.
                         $outputTail = @()
+                        # sqlcmd underlines every column header with dashes as wide as the column, and several columns give
+                        # one line of dash runs with spaces in between. Only the line right after a header is such an
+                        # underline: the rows that follow it can be dashes as well, up to the empty line that ends the
+                        # result set.
+                        $inRows = $false
+                        $previousLine = ""
                         while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
                             $newline = $line.Trim()
                             if ($newline) {
@@ -284,16 +291,33 @@ function Invoke-DbaXEReplay {
                                 $line
                                 continue
                             }
-                            # sqlcmd underlines every column header with dashes as wide as the column, and several columns
-                            # give one line of dash runs with spaces in between, so the whole line is tested.
-                            if ($newline -and $newline -notmatch "^[-\s]+$") {
+                            if (-not $newline) {
+                                $inRows = $false
+                            } elseif (-not $inRows -and $previousLine -and $newline -match "^[-\s]+$") {
+                                $inRows = $true
+                            } else {
                                 "$newline"
                             }
+                            $previousLine = $newline
                         }
                         $process.WaitForExit()
+                        $replayFinished = $true
                         $exitCode = $process.ExitCode
                         $sqlcmdErrors = @($errorOutput.Result -split "\r?\n" | ForEach-Object { $PSItem.Trim() } | Where-Object { $PSItem })
                     } finally {
+                        # A consumer that stops the pipeline early, as Select-Object -First does, ends the command here while
+                        # sqlcmd still replays. Dispose only lets go of the process: sqlcmd went on with the remaining
+                        # batches, or waited on its full output with its session and any transaction it had opened.
+                        if (-not $replayFinished) {
+                            try {
+                                if (-not $process.HasExited) {
+                                    $process.Kill()
+                                    $null = $process.WaitForExit(10000)
+                                }
+                            } catch {
+                                Write-Message -Level Verbose -Message "Could not stop sqlcmd after the replay on $replayTarget ended early: $_"
+                            }
+                        }
                         $process.Dispose()
                     }
 

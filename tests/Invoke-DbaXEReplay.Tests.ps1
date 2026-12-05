@@ -122,6 +122,13 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
                 batch_text = "SELECT 1 AS dbatoolsci_first, 2 AS dbatoolsci_second"
             }
             $results = $batch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle
+
+            # Rows can be dashes as well. Only the line under the header is the underline of sqlcmd.
+            $dashBatch = [PSCustomObject]@{
+                Name       = "sql_batch_completed"
+                batch_text = "SELECT dbatoolsci_value FROM (VALUES ('a'), ('-'), ('- -')) AS t (dbatoolsci_value)"
+            }
+            $dashResults = $dashBatch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle
         }
 
         It "keeps the column headers" {
@@ -130,6 +137,64 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
 
         It "leaves out the dashes that underline the column headers" {
             $results | Where-Object { $PSItem -match "^[-\s]+$" } | Should -BeNullOrEmpty
+            $dashResults | Where-Object { $PSItem -match "^-{16}$" } | Should -BeNullOrEmpty
+        }
+
+        It "keeps the rows that are dashes" {
+            @($dashResults | Where-Object { $PSItem -eq "-" }) | Should -HaveCount 1
+            @($dashResults | Where-Object { $PSItem -eq "- -" }) | Should -HaveCount 1
+        }
+    }
+
+    Context "Stopping the replay when the caller stops reading" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $stopTable = "dbatoolsci_replay_stop_$(Get-Random)"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "CREATE TABLE dbo.$stopTable (Id int NOT NULL);"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            # The first batch writes more than the output pipe of sqlcmd holds, so its first lines reach the caller while
+            # sqlcmd still runs. The second batch would write a row five seconds later.
+            $stopEvents = @(
+                [PSCustomObject]@{
+                    Name       = "sql_batch_completed"
+                    batch_text = "SELECT TOP (2000) REPLICATE('x', 200) AS dbatoolsci_replay_filler FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b"
+                }
+                [PSCustomObject]@{
+                    Name       = "sql_batch_completed"
+                    batch_text = "WAITFOR DELAY '00:00:05'; INSERT tempdb.dbo.$stopTable (Id) VALUES (1);"
+                }
+            )
+            $firstLine = $stopEvents | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle | Select-Object -First 1
+            # By now the second batch would have written its row.
+            Start-Sleep -Seconds 8
+            $sqlcmdLeft = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $PID" | Where-Object Name -eq "sqlcmd.exe")
+            $rowsWritten = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "SELECT COUNT(*) AS RowsWritten FROM dbo.$stopTable").RowsWritten
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            foreach ($leftProcess in $sqlcmdLeft) {
+                Stop-Process -Id $leftProcess.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "IF OBJECT_ID(N'dbo.$stopTable') IS NOT NULL DROP TABLE dbo.$stopTable;"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "returns the first line to the caller" {
+            $firstLine | Should -Not -BeNullOrEmpty
+        }
+
+        It "stops sqlcmd" {
+            $sqlcmdLeft | Should -BeNullOrEmpty
+        }
+
+        It "does not run the batches that follow" {
+            $rowsWritten | Should -Be 0
         }
     }
 
