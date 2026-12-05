@@ -175,6 +175,7 @@ Describe $CommandName -Tag IntegrationTests {
             $plans | Should -HaveCount 2
             $results = Export-DbaExecutionPlan -InputObject $plans -Path $inputExportPath
             $results | Should -HaveCount 2
+            @($results.OutputFile | Where-Object { -not (Test-Path -Path $PSItem) }) | Should -BeNullOrEmpty
         }
     }
 
@@ -228,6 +229,7 @@ Describe $CommandName -Tag IntegrationTests {
             @($results).Count | Should -Be $noBatchPlans.Count
             @(Get-ChildItem -Path "$noBatchPlanExportPath\InputObject" -Filter "*.sqlplan").Count | Should -Be $noBatchPlans.Count
             Get-ChildItem -Path "$noBatchPlanExportPath\InputObject" -Filter "*-batch.sqlplan" | Should -BeNullOrEmpty
+            @($results.OutputFile | Where-Object { -not (Test-Path -Path $PSItem) }) | Should -BeNullOrEmpty
         }
 
         It "Exports an instance with -EnableException" {
@@ -240,6 +242,64 @@ Describe $CommandName -Tag IntegrationTests {
             }
             { $null = Export-DbaExecutionPlan @splatExportInstance } | Should -Not -Throw
             Get-ChildItem -Path "$noBatchPlanExportPath\SqlInstance" -Filter "*.sqlplan" | Should -Not -BeNullOrEmpty
+        }
+    }
+
+    Context "When a plan has no plan for the statement" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $noStatementExportPath = Join-Path -Path $TestConfig.Temp -ChildPath "dbatoolsci_execplan_$(Get-Random)"
+            $null = New-Item -ItemType Directory -Path "$noStatementExportPath\BatchOnly", "$noStatementExportPath\NoPlan"
+            $splatPlanProbe = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = "tempdb"
+                Query       = "SELECT COUNT(*) AS dbatoolsci_plan_probe_nostatement FROM sys.objects"
+            }
+            foreach ($i in 1..2) {
+                $null = Invoke-DbaQuery @splatPlanProbe
+            }
+            $probePlan = @(Get-DbaExecutionPlan -SqlInstance $TestConfig.InstanceSingle -Database tempdb | Where-Object { $PSItem.StatementSimple.StatementText -like "*dbatoolsci_plan_probe_nostatement*" })[0]
+
+            # A plan that the plan cache gave without the plan of the statement, as the [xml] cast of a missing plan has it:
+            # a document without a root element. And one without either plan, as after the plan left the cache.
+            $batchOnlyPlan = $probePlan | Select-Object *
+            $batchOnlyPlan.SingleStatementPlanRaw = New-Object System.Xml.XmlDocument
+            $noPlan = $probePlan | Select-Object *
+            $noPlan.SingleStatementPlanRaw = New-Object System.Xml.XmlDocument
+            $noPlan.BatchQueryPlanRaw = New-Object System.Xml.XmlDocument
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            Remove-Item -Path $noStatementExportPath -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        It "Has a cached plan with the plan of its batch" {
+            $probePlan | Should -Not -BeNullOrEmpty
+            $probePlan.BatchQueryPlanRaw.DocumentElement | Should -Not -BeNullOrEmpty
+        }
+
+        It "Reports the file of the batch plan when that is the only file it writes" {
+            # OutputFile named the file of the statement plan, which was not written.
+            $results = Export-DbaExecutionPlan -InputObject $batchOnlyPlan -Path "$noStatementExportPath\BatchOnly"
+            $WarnVar | Should -BeNullOrEmpty
+            @($results) | Should -HaveCount 1
+            $results.OutputFile | Should -BeLike "*-batch.sqlplan"
+            $results.OutputFile | Should -Exist
+        }
+
+        It "Reports no export when it writes no file, also with -EnableException" {
+            # The command reported an export with a path where no file was.
+            $splatNoPlan = @{
+                InputObject     = $noPlan
+                Path            = "$noStatementExportPath\NoPlan"
+                EnableException = $true
+            }
+            $results = Export-DbaExecutionPlan @splatNoPlan
+            $results | Should -BeNullOrEmpty
+            Get-ChildItem -Path "$noStatementExportPath\NoPlan" | Should -BeNullOrEmpty
         }
     }
 }

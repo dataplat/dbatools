@@ -77,7 +77,7 @@ function Export-DbaExecutionPlan {
     .OUTPUTS
         PSCustomObject
 
-        Returns one object per execution plan exported. Each object contains information about the exported plan and the file where it was saved.
+        Returns one object per execution plan exported. Each object contains information about the exported plan and the file where it was saved. A plan of which no file could be written, because the plan cache had no plan for the statement and its batch any more, returns no object.
 
         Default display properties (via Select-DefaultView):
         - ComputerName: The computer name of the SQL Server instance
@@ -87,7 +87,7 @@ function Export-DbaExecutionPlan {
         - SqlHandle: Hexadecimal identifier for the SQL statement (used internally by SQL Server)
         - CreationTime: DateTime when the plan was first compiled/cached
         - LastExecutionTime: DateTime when the plan was last executed
-        - OutputFile: Full path to the .sqlplan file saved to disk
+        - OutputFile: Full path to the .sqlplan file saved to disk: the plan of the statement, or the plan of the batch (-batch.sqlplan) when the plan cache has none for the statement
 
         Additional properties available (not displayed by default):
         - PlanHandle: Hexadecimal identifier for the compiled plan
@@ -155,6 +155,9 @@ function Export-DbaExecutionPlan {
             $sqlHandle = "0x"; $object.SqlHandle | ForEach-Object { $sqlHandle += ("{0:X}" -f $_).PadLeft(2, "0") }
             $sqlHandle = $sqlHandle.TrimStart('0x02000000').TrimEnd('0000000000000000000000000000000000000000')
             $shortName = "$instanceName-$dbName-$queryPosition-$sqlHandle"
+            # The file that OutputFile reports: the plan of the statement, or the plan of the batch when the statement has
+            # none. Only a file that was saved, so that a caller who keeps the path finds the plan there.
+            $exportedFile = $null
 
             foreach ($queryPlan in $object.BatchQueryPlanRaw) {
                 $fileName = "$path\$shortName-batch.sqlplan"
@@ -170,6 +173,7 @@ function Export-DbaExecutionPlan {
                 try {
                     if ($Pscmdlet.ShouldProcess("localhost", "Writing XML file to $fileName")) {
                         $queryPlan.Save($fileName)
+                        $exportedFile = $fileName
                     }
                 } catch {
                     Stop-Function -Message "Failed to write the query plan to $fileName." -Target $fileName -ErrorRecord $_ -Continue
@@ -187,14 +191,20 @@ function Export-DbaExecutionPlan {
                 try {
                     if ($Pscmdlet.ShouldProcess("localhost", "Writing XML file to $fileName")) {
                         $statementPlan.Save($fileName)
+                        $exportedFile = $fileName
                     }
                 } catch {
                     Stop-Function -Message "Failed to write the statement plan to $fileName." -Target $fileName -ErrorRecord $_ -Continue
                 }
             }
 
+            if (-not $exportedFile) {
+                Write-Message -Level Verbose -Message "No plan of $shortName was written, so there is no export to report."
+                return
+            }
+
             if ($Pscmdlet.ShouldProcess("console", "Showing output object")) {
-                Add-Member -Force -InputObject $object -MemberType NoteProperty -Name OutputFile -Value $fileName
+                Add-Member -Force -InputObject $object -MemberType NoteProperty -Name OutputFile -Value $exportedFile
                 Select-DefaultView -InputObject $object -Property ComputerName, InstanceName, SqlInstance, DatabaseName, SqlHandle, CreationTime, LastExecutionTime, OutputFile
             }
         }
