@@ -510,15 +510,30 @@ Describe $CommandName -Tag IntegrationTests {
                 Start-Sleep -Seconds 1
             }
 
+            # With -CopyFile the file that is there is copied before the restore is skipped, so the copy has to go again.
+            $stripedCopyPath = "$backupPath\stripedcopy$random"
+            $null = New-Item -Path $stripedCopyPath -ItemType Directory
+
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
 
             $stripedResults = Test-DbaLastBackup -SqlInstance $TestConfig.InstanceSingle -Database $stripedDbName
+            $stripedWarn = $WarnVar
+            $splatStripedCopy = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $stripedDbName
+                CopyFile    = $true
+                CopyPath    = $stripedCopyPath
+            }
+            $stripedCopyResults = Test-DbaLastBackup @splatStripedCopy
+            $stripedCopyWarn = $WarnVar
+            $stripedCopyLeft = @(Get-ChildItem -Path $stripedCopyPath -File)
         }
 
         AfterAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
             Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $stripedDbName, "dbatools-testrestore-$stripedDbName" | Remove-DbaDatabase
+            Remove-Item -Path $stripedCopyPath -Recurse -ErrorAction SilentlyContinue
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
@@ -530,7 +545,14 @@ Describe $CommandName -Tag IntegrationTests {
             $stripedResults.FileExists | Should -BeFalse
             $stripedResults.RestoreResult | Should -Be "Skipped"
             $stripedResults.DbccResult | Should -Be "Skipped"
-            $WarnVar | Should -BeNullOrEmpty
+            $stripedWarn | Should -BeNullOrEmpty
+        }
+
+        It "Should remove the file it copied with -CopyFile when it skips the restore" {
+            @($stripedCopyResults).Count | Should -Be 1
+            $stripedCopyResults.RestoreResult | Should -Be "Skipped"
+            $stripedCopyWarn | Should -BeNullOrEmpty
+            $stripedCopyLeft | Should -BeNullOrEmpty
         }
     }
 }

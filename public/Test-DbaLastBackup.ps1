@@ -779,6 +779,23 @@ function Test-DbaLastBackup {
                 })
         }
 
+        # Removes the backup files that -CopyFile copied for a work item. The restore loop calls it also when the restore is
+        # skipped: a striped backup with a missing file, for example, has its other files copied before the check for the
+        # missing one, and they stayed on the destination.
+        $removeCopiedBackupFiles = {
+            param (
+                $CopiedWorkItem
+            )
+            if ($CopiedWorkItem.RemoveArray) {
+                Write-Message -Level Verbose -Message "Removing copied backup file from $($CopiedWorkItem.DestinationName)."
+                try {
+                    $CopiedWorkItem.RemoveArray | Remove-Item -ErrorAction Stop
+                } catch {
+                    Write-Message -Level Warning -Message $_ -ErrorRecord $_ -Target $CopiedWorkItem.Source
+                }
+            }
+        }
+
         # Shared restore loop - processes work items from both -Path and -InputObject paths
         foreach ($workItem in $workItems) {
             $dbName = $workItem.DbName
@@ -803,6 +820,7 @@ function Test-DbaLastBackup {
                 $destdb = $destserver.Databases[$prefixedDbName]
 
                 if ($destdb) {
+                    & $removeCopiedBackupFiles $workItem
                     Stop-Function -Message "$prefixedDbName already exists on $destinationName - skipping." -Continue
                 }
 
@@ -929,16 +947,10 @@ function Test-DbaLastBackup {
                 if ($destserver.Databases[$prefixedDbName] -and -not $NoDrop) {
                     Write-Message -Level Warning -Message "$prefixedDbName was not dropped."
                 }
-
-                if ($workItem.RemoveArray) {
-                    Write-Message -Level Verbose -Message "Removing copied backup file from $destinationName."
-                    try {
-                        $workItem.RemoveArray | Remove-Item -ErrorAction Stop
-                    } catch {
-                        Write-Message -Level Warning -Message $_ -ErrorRecord $_ -Target $workItem.Source
-                    }
-                }
             }
+
+            # Also when the restore was skipped.
+            & $removeCopiedBackupFiles $workItem
 
             if ($Pscmdlet.ShouldProcess("console", "Showing results")) {
                 [PSCustomObject]@{
