@@ -376,6 +376,10 @@ Describe $CommandName -Tag IntegrationTests {
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
 
+            # Pester 6 calls no command for a call that no -ParameterFilter matches, so every other path goes to the real
+            # Test-DbaPath through a mock without a filter.
+            $realTestDbaPath = Get-Command -Name Test-DbaPath -CommandType Function
+            Mock Test-DbaPath -ModuleName dbatools -MockWith { & $realTestDbaPath @PesterBoundParameters }
             Mock Test-DbaPath -ModuleName dbatools -ParameterFilter { "$Path" -like "*a_gone*" } -MockWith { $false }
         }
 
