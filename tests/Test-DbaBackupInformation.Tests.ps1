@@ -104,6 +104,7 @@ Describe $CommandName -Tag UnitTests {
                     )
                     FullName         = "\\backups\testdb.bak"
                 }
+                $script:verifiedHistory = $script:scalarHistory | Select-Object *, @{ Name = "IsVerified"; Expression = { $true } }
 
                 Mock Connect-DbaInstance { $script:scalarServer }
                 Mock Get-DbaDbPhysicalFile { @() }
@@ -119,6 +120,13 @@ Describe $CommandName -Tag UnitTests {
 
             It "fails verification when the only backup file is missing" {
                 $output = $script:scalarHistory | Test-DbaBackupInformation -SqlInstance "sql1" -WarningVariable warnvar 3> $null
+
+                $output.IsVerified | Should -BeFalse
+                $warnvar | Should -BeLike "*cannot be read*"
+            }
+
+            It "fails verification of history that an earlier test had verified" {
+                $output = $script:verifiedHistory | Test-DbaBackupInformation -SqlInstance "sql1" -WarningVariable warnvar 3> $null
 
                 $output.IsVerified | Should -BeFalse
                 $warnvar | Should -BeLike "*cannot be read*"
