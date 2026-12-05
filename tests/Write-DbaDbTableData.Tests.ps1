@@ -118,9 +118,16 @@ Describe $CommandName -Tag IntegrationTests {
         $tableName = "##outputtest$random"
         $serverMaster = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle -Database master
 
-        $results = Get-ChildItem | Select-Object -First 5 Name, Length | Write-DbaDbTableData -SqlInstance $serverMaster -Table $tableName -AutoCreateTable
+        $splatWrite = @{
+            SqlInstance     = $serverMaster
+            Table           = $tableName
+            AutoCreateTable = $true
+        }
+        $results = Get-ChildItem | Select-Object -First 5 Name, Length | Write-DbaDbTableData @splatWrite
 
         @($results).Count | Should -Be 0
+        $result = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "SELECT COUNT(*) AS RowTotal FROM [$tableName]"
+        $result.RowTotal | Should -Be 5
     }
 
     It "does not fail after a global temp table in another database than tempdb on an instance name" {
@@ -131,6 +138,7 @@ Describe $CommandName -Tag IntegrationTests {
             Database        = "master"
             Table           = $tableName
             AutoCreateTable = $true
+            # The failure was an error of PowerShell itself and not a warning of dbatools, so only ErrorAction makes it fail the test.
             ErrorAction     = "Stop"
         }
         $results = Get-ChildItem | Select-Object -First 5 Name, Length | Write-DbaDbTableData @splatWrite
