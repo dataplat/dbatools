@@ -121,7 +121,9 @@ Describe $CommandName -Tag UnitTests {
         Context "A subfolder the instance cannot access" {
             BeforeAll {
                 $array = (@{ subdirectory = "full.bak"; depth = 1; file = 1 },
-                    @{ subdirectory = "recurse"; depth = 1; file = 0 })
+                    @{ subdirectory = "recurse"; depth = 1; file = 0 },
+                    @{ subdirectory = "zok"; depth = 1; file = 0 })
+                $zokArray = @(@{ subdirectory = "log.trn"; depth = 1; file = 1 })
                 Mock Test-DbaPath { $Path -notlike "*recurse*" }
                 Mock Connect-DbaInstance -MockWith {
                     $obj = [PSCustomObject]@{
@@ -142,6 +144,9 @@ Describe $CommandName -Tag UnitTests {
                         if ($query -eq "EXEC master.sys.xp_dirtree N'c:\temp\',1,1;") {
                             return $array
                         }
+                        if ($query -eq "EXEC master.sys.xp_dirtree N'c:\temp\zok\',1,1;") {
+                            return $zokArray
+                        }
                     }
                     $obj.PSObject.TypeNames.Clear()
                     $obj.PSObject.TypeNames.Add("Microsoft.SqlServer.Management.Smo.Server")
@@ -152,6 +157,12 @@ Describe $CommandName -Tag UnitTests {
                 # The integration tests cannot build a subfolder that the instance lists but cannot access, so the
                 # passing on of -EnableException to the subfolders is checked here.
                 { Get-XpDirTreeRestoreFile -path c:\temp -SqlInstance bad\bad -EnableException } | Should -Throw -ExpectedMessage "*cannot access c:\temp\recurse\*"
+            }
+            It "Should warn about that subfolder without -EnableException and list the folder and the other subfolders" {
+                $output = Get-XpDirTreeRestoreFile -path c:\temp -SqlInstance bad\bad -WarningVariable subfolderWarnings 3> $null
+                $output.FullName | Should -Be @("c:\temp\full.bak", "c:\temp\zok\log.trn")
+                @($subfolderWarnings) | Should -HaveCount 1
+                "$subfolderWarnings" | Should -BeLike "*cannot access c:\temp\recurse\*"
             }
         }
     }

@@ -291,7 +291,17 @@ function Get-DbaBackupInformation {
                     } else {
                         Write-Message -Message "Testing a folder $f" -Level Verbose
                         try {
-                            $Files += $Check = Get-XpDirTreeRestoreFile -Path $f -SqlInstance $server -NoRecurse:$NoXpDirRecurse -EnableException
+                            # The -EnableException of the caller and not always: Get-XpDirTreeRestoreFile passes it on to the
+                            # subfolders, and a subfolder that it cannot list would throw away every backup of the folder,
+                            # also those of the folder itself and of the other subfolders. Without it, that subfolder warns
+                            # and the others are read.
+                            $splatXpDirTree = @{
+                                Path            = $f
+                                SqlInstance     = $server
+                                NoRecurse       = $NoXpDirRecurse
+                                EnableException = $EnableException
+                            }
+                            $Files += $Check = Get-XpDirTreeRestoreFile @splatXpDirTree
                         } catch {
                             Stop-Function -Message "Failure on $($server.Name)" -ErrorRecord $PSItem -Target $server.Name -Continue
                         }
