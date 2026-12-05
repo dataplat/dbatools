@@ -136,6 +136,23 @@ jobs:
           Import-Module ./dbatools.psd1 -Force
           Install-DbaSqlPackage -Force -Verbose
 
+      - name: Install sqlcmd
+        shell: bash
+        run: |
+          # The runner image has no sqlcmd, and Invoke-DbaXEReplay runs it, so its test needs one: the Go sqlcmd from its
+          # release on GitHub, pinned by version and checksum. The package repository of Microsoft does not have it for
+          # every Ubuntu release that ubuntu-latest can be (none for 26.04 in November 2026).
+          set -euo pipefail
+          version="v1.10.0"
+          checksum="92516d98c63d99b0994de5b61350c91f6915f9b76f139a59039fbcb225c2e987"
+          curl -fsSL -o /tmp/sqlcmd-linux-amd64.tar.bz2 "https://github.com/microsoft/go-sqlcmd/releases/download/${version}/sqlcmd-linux-amd64.tar.bz2"
+          echo "${checksum}  /tmp/sqlcmd-linux-amd64.tar.bz2" | sha256sum --check --strict
+          mkdir -p /tmp/go-sqlcmd
+          tar -xjf /tmp/sqlcmd-linux-amd64.tar.bz2 -C /tmp/go-sqlcmd sqlcmd
+          sudo install -m 0755 /tmp/go-sqlcmd/sqlcmd /usr/local/bin/sqlcmd
+          rm -rf /tmp/sqlcmd-linux-amd64.tar.bz2 /tmp/go-sqlcmd
+          sqlcmd --version
+
       - name: Install Pester 6
         shell: pwsh
         run: |
