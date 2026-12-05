@@ -12,7 +12,10 @@ function Get-DbaCommandStructureFinding {
         Stop-Function continues with -Continue (default mode) and with -SilentlyContinue (under
         EnableException), so either switch requires the target. The search for the target stops at a
         function or scriptblock boundary: a loop around a helper definition or a callback is not proof,
-        because the continue then binds to whatever loop is running when it executes.
+        because the continue then binds to whatever loop is running when it executes. A plain continue
+        or break is held to the same rule, with a trap as a further target, because without a target
+        of its own PowerShell looks for one up the call stack: it skips an item of a loop of the caller,
+        or ends the whole calling script when there is none.
 
         Rule 3: when begin can set the command's interrupt flag, process starts with
         if (Test-FunctionInterrupt) { return }. Stop-Function sets the flag in its caller's scope
@@ -446,6 +449,54 @@ function Get-DbaCommandStructureFinding {
             $message = "Stop-Function can continue, and no loop or switch encloses it in the same function or scriptblock"
         }
         & $newFinding "1" $call $message
+    }
+
+    # A plain continue or break needs the same local target (#10806). A trap is a target as well: there
+    # continue resumes after the statement that failed and break ends the scope, both without leaving it.
+    $jumps = @($Ast.FindAll({
+                param($Node)
+                $Node -is [System.Management.Automation.Language.ContinueStatementAst] -or $Node -is [System.Management.Automation.Language.BreakStatementAst]
+            }, $true))
+    foreach ($jump in $jumps) {
+        if ($jump -is [System.Management.Automation.Language.ContinueStatementAst]) {
+            $keyword = "continue"
+        } else {
+            $keyword = "break"
+        }
+
+        $label = $null
+        if ($jump.Label) {
+            $label = & $getLabel $jump.Label
+        }
+        if ($label -eq "unknown") {
+            & $newFinding "1" $jump "$keyword names a label that cannot be read statically, so its target cannot be checked"
+            continue
+        }
+
+        $hasTarget = $false
+        $parent = $jump.Parent
+        while ($parent) {
+            if ($parent -is [System.Management.Automation.Language.FunctionDefinitionAst] -or $parent -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { break }
+            if ($parent -is [System.Management.Automation.Language.LoopStatementAst] -or $parent -is [System.Management.Automation.Language.SwitchStatementAst]) {
+                if (-not $label -or $parent.Label -eq $label) {
+                    $hasTarget = $true
+                    break
+                }
+            }
+            if ($parent -is [System.Management.Automation.Language.TrapStatementAst] -and -not $label) {
+                $hasTarget = $true
+                break
+            }
+            $parent = $parent.Parent
+        }
+        if ($hasTarget) { continue }
+
+        if ($label) {
+            $message = "$keyword names :$label, and no loop or switch with that label encloses it in the same function or scriptblock"
+        } else {
+            $message = "$keyword has no loop, switch or trap around it in the same function or scriptblock"
+        }
+        & $newFinding "1" $jump $message
     }
     #endregion Rule 1
 
