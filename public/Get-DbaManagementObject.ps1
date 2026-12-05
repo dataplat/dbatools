@@ -145,7 +145,9 @@ function Get-DbaManagementObject {
                             Version      = [string]$localversion
                             Loaded       = [bool]$isLoaded
                             Path         = [string]$loadedversionPath
-                            LoadTemplate = [string]("Add-Type -Path " + [string]$loadedversionPath)
+                            # In single quotes, with an apostrophe of the path doubled: a path with a space, as under
+                            # C:\Program Files, was split into several arguments.
+                            LoadTemplate = [string]("Add-Type -Path '" + ([string]$loadedversionPath).Replace("'", "''") + "'")
                         }
                     } else {
                         <# DO NOT use Write-Message as this is inside of a script block #>
@@ -167,7 +169,7 @@ function Get-DbaManagementObject {
                                 Version      = [string]$localversion
                                 Loaded       = [bool]$isLoaded
                                 Path         = [string]$loadedversionPath
-                                LoadTemplate = [string]("Add-Type -Path " + [string]$loadedversionPath)
+                                LoadTemplate = [string]("Add-Type -Path '" + ([string]$loadedversionPath).Replace("'", "''") + "'")
                             }
                         }
                     }
@@ -196,7 +198,7 @@ function Get-DbaManagementObject {
                             Version      = [string]$assemblyVersion
                             Loaded       = $true
                             Path         = [string]$assembly.Location
-                            LoadTemplate = [string]("Add-Type -Path `"" + [string]$assembly.Location + "`"")
+                            LoadTemplate = [string]("Add-Type -Path '" + ([string]$assembly.Location).Replace("'", "''") + "'")
                         }
                     }
                 }
@@ -297,7 +299,7 @@ function Get-DbaManagementObject {
                         Version      = [string]$moduleVersion
                         Loaded       = $true
                         Path         = [string]$sniModule.FileName
-                        LoadTemplate = if ($sqlClientPath) { [string]("Add-Type -Path `"" + [string]$sqlClientPath + "`" -ReferencedAssemblies `"" + [string]$sniModule.FileName + "`"") } else { "" }
+                        LoadTemplate = if ($sqlClientPath) { [string]("Add-Type -Path '" + ([string]$sqlClientPath).Replace("'", "''") + "' -ReferencedAssemblies '" + ([string]$sniModule.FileName).Replace("'", "''") + "'") } else { "" }
                     }
                 }
             }

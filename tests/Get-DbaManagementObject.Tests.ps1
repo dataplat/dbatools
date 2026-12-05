@@ -62,4 +62,24 @@ Describe $CommandName -Tag IntegrationTests {
         $WarnVar | Should -BeNullOrEmpty
         @($addressResults).Count | Should -Be @($results).Count
     }
+
+    It "writes load templates that pass each path as one argument" {
+        # Without quotes a path with a space, as under C:\Program Files, was split into several arguments. In double
+        # quotes a dollar sign of the path would be read as a variable.
+        $pathTemplates = @($results | Where-Object LoadTemplate -like "Add-Type -Path *")
+        $pathTemplates | Should -Not -BeNullOrEmpty
+        foreach ($pathTemplate in $pathTemplates) {
+            $parseErrors = $null
+            $templateAst = [System.Management.Automation.Language.Parser]::ParseInput($pathTemplate.LoadTemplate, [ref]$null, [ref]$parseErrors)
+            $parseErrors | Should -BeNullOrEmpty
+            $commandAst = $templateAst.Find({ param ($ast) $ast -is [System.Management.Automation.Language.CommandAst] }, $true)
+            $pathArgument = $commandAst.CommandElements[2]
+            $pathArgument | Should -BeOfType [System.Management.Automation.Language.StringConstantExpressionAst]
+            "$($pathArgument.StringConstantType)" | Should -Be "SingleQuoted"
+            # The template of an SNI module loads SqlClient, so only the other templates name the path of their row.
+            if ($pathTemplate.LoadTemplate -notlike "*-ReferencedAssemblies*") {
+                $pathArgument.Value | Should -Be $pathTemplate.Path
+            }
+        }
+    }
 }
