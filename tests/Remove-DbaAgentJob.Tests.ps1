@@ -160,6 +160,33 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "Command returns only the result object (#10870)" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $outputJobName = "dbatoolsci_testjob_output_$(Get-Random)"
+            $outputJob = New-DbaAgentJob -SqlInstance $TestConfig.InstanceSingle -Job $outputJobName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $results = $outputJob | Remove-DbaAgentJob
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceSingle -Job $outputJobName | Remove-DbaAgentJob -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "returns one object for the removed job" {
+            @($results).Count | Should -Be 1
+            $results.Name | Should -Be $outputJobName
+            $results.Status | Should -Be "Dropped"
+        }
+    }
+
     Context "The connection of the caller keeps its database (#10555)" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
