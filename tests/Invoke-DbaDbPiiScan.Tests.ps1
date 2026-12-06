@@ -184,6 +184,16 @@ Describe $CommandName -Tag UnitTests {
                 @{ ColumnName = "Fodselsdato"; Expected = "Date" }
                 @{ ColumnName = "Syntymaaika"; Expected = "Date" }
                 @{ ColumnName = "KundEpost"; Expected = "E-mail" }
+                @{ ColumnName = "Epost"; Expected = "E-mail" }
+                @{ ColumnName = "epost"; Expected = "E-mail" }
+                @{ ColumnName = "kund_epost"; Expected = "E-mail" }
+                @{ ColumnName = "E_post"; Expected = "E-mail" }
+                # Written as one word without a capital, Epost is found at the end of the name, in front of an address or
+                # in front of the capital of the next word
+                @{ ColumnName = "Kundepost"; Expected = "E-mail" }
+                @{ ColumnName = "kundepostadress"; Expected = "E-mail" }
+                @{ ColumnName = "kundepostAdress"; Expected = "E-mail" }
+                @{ ColumnName = "KUNDEPOST"; Expected = "E-mail" }
                 @{ ColumnName = "Sahkoposti"; Expected = "E-mail" }
                 @{ ColumnName = "Telefon"; Expected = "Phone" }
                 @{ ColumnName = "Puhelin"; Expected = "Phone" }
@@ -207,6 +217,17 @@ Describe $CommandName -Tag UnitTests {
 
             $notKnownNameCases = @(
                 @{ ColumnName = "Reposted"; NotExpected = "E-mail" }
+                # An e in front of Post is the end of another word here, so these are no Epost columns. E-mail comes
+                # before Zipcode in the file, so it also took the postcode columns away from the Zipcode rule.
+                @{ ColumnName = "HomePostcode"; NotExpected = "E-mail" }
+                @{ ColumnName = "CodePostal"; NotExpected = "E-mail" }
+                @{ ColumnName = "DatePosted"; NotExpected = "E-mail" }
+                @{ ColumnName = "InvoicePosted"; NotExpected = "E-mail" }
+                @{ ColumnName = "REPOST"; NotExpected = "E-mail" }
+                @{ ColumnName = "Repost"; NotExpected = "E-mail" }
+                @{ ColumnName = "REPostDate"; NotExpected = "E-mail" }
+                @{ ColumnName = "TypePost"; NotExpected = "E-mail" }
+                @{ ColumnName = "homepostcode"; NotExpected = "E-mail" }
                 @{ ColumnName = "Konto"; NotExpected = "Gender" }
                 @{ ColumnName = "Ikon"; NotExpected = "Gender" }
                 @{ ColumnName = "CprStatus"; NotExpected = "National ID" }
@@ -229,6 +250,9 @@ Describe $CommandName -Tag UnitTests {
                 @{ CountryCode = "FI"; Name = "National ID"; Value = "321052-308T"; Expected = $false }
                 @{ CountryCode = "FI"; Name = "National ID"; Value = "001052-308T"; Expected = $false }
                 @{ CountryCode = "FI"; Name = "National ID"; Value = "130052-308T"; Expected = $false }
+                # G, I, O, Q and Z are no check characters
+                @{ CountryCode = "FI"; Name = "National ID"; Value = "131052-308G"; Expected = $false }
+                @{ CountryCode = "FI"; Name = "National ID"; Value = "131052-308Z"; Expected = $false }
                 @{ CountryCode = "US"; Name = "National ID"; Value = "123-45-6789"; Expected = $true }
                 @{ CountryCode = "US"; Name = "National ID"; Value = "123456789"; Expected = $false }
                 @{ CountryCode = "FR"; Name = "National ID"; Value = "1 85 05 78 006 084 36"; Expected = $true }
@@ -250,6 +274,13 @@ Describe $CommandName -Tag UnitTests {
                 @{ CountryCode = "All"; Name = "Creditcard"; Value = "5555555555554444"; Expected = $true }
                 @{ CountryCode = "All"; Name = "Creditcard"; Value = "30569309025904"; Expected = $true }
                 @{ CountryCode = "All"; Name = "IBAN Number"; Value = "SE45 5000 0000 0583 9825 7466"; Expected = $true }
+                # The shortest IBAN, with a last group of three characters, and one with letters in the bank code
+                @{ CountryCode = "All"; Name = "IBAN Number"; Value = "NO93 8601 1117 947"; Expected = $true }
+                @{ CountryCode = "All"; Name = "IBAN Number"; Value = "GB82 WEST 1234 5698 7654 32"; Expected = $true }
+                # Two letters, two digits and words of four letters are ordinary text. An IBAN starts at a word
+                # boundary and has a digit in its third group.
+                @{ CountryCode = "All"; Name = "IBAN Number"; Value = "Windows10 Home Edition"; Expected = $false }
+                @{ CountryCode = "All"; Name = "IBAN Number"; Value = "Room AB12 Main Road"; Expected = $false }
                 @{ CountryCode = "All"; Name = "Website"; Value = "https://example.com/page"; Expected = $true }
             )
         }
@@ -690,6 +721,82 @@ INSERT dbo.NationalId (FrValid, FrUnknownMonth, FrInvalidMonth, FiValid, FiInval
         It "Reports only the three valid columns" {
             @($nationalIdResults | Where-Object { $null -eq $PSItem }).Count | Should -Be 0
             $nationalIdResults.Count | Should -Be 3
+        }
+    }
+
+    Context "When scanning with the E-mail known name, the IBAN pattern with spaces and the Finnish check character" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Created here, after the scan above, which reads every table of the database. The first three columns are
+            # scanned by their names, the others by their values.
+            $ruleSql = @"
+CREATE TABLE dbo.RuleCheck (Id INT IDENTITY(1,1) NOT NULL, KundEpost NVARCHAR(50) NOT NULL, HomePostcode NVARCHAR(10) NOT NULL, DatePosted NVARCHAR(20) NOT NULL, PayTo NVARCHAR(40) NOT NULL, Product NVARCHAR(40) NOT NULL, FiWrongCheck NVARCHAR(20) NOT NULL);
+INSERT dbo.RuleCheck (KundEpost, HomePostcode, DatePosted, PayTo, Product, FiWrongCheck) VALUES (N'a', N'b', N'c', N'NO93 8601 1117 947', N'Windows10 Home Edition', N'131052-308G');
+INSERT dbo.RuleCheck (KundEpost, HomePostcode, DatePosted, PayTo, Product, FiWrongCheck) VALUES (N'd', N'e', N'f', N'SE45 5000 0000 0583 9825 7466', N'Room AB12 Main Road', N'131052-308Z');
+"@
+            $splatRuleTable = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $nationalIdDb
+                Query       = $ruleSql
+            }
+            $null = Invoke-DbaQuery @splatRuleTable
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatKnownNameScan = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                Database              = $nationalIdDb
+                Table                 = "RuleCheck"
+                ExcludeDefaultPattern = $true
+            }
+            $knownNameResults = @(Invoke-DbaDbPiiScan @splatKnownNameScan)
+            $knownNameWarnings = @($WarnVar)
+
+            $splatPatternScan = @{
+                SqlInstance             = $TestConfig.InstanceSingle
+                Database                = $nationalIdDb
+                Table                   = "RuleCheck"
+                CountryCode             = "All", "FI"
+                ExcludeDefaultKnownName = $true
+            }
+            $patternResults = @(Invoke-DbaDbPiiScan @splatPatternScan)
+            $patternWarnings = @($WarnVar)
+        }
+
+        It "Does not warn" {
+            $knownNameWarnings | Should -BeNullOrEmpty
+            $patternWarnings | Should -BeNullOrEmpty
+        }
+
+        It "Finds an Epost column as E-mail" {
+            $epostResults = @($knownNameResults | Where-Object Column -eq "KundEpost")
+            $epostResults.Count | Should -Be 1
+            $epostResults[0]."PII-Name" | Should -Be "E-mail"
+            $epostResults[0].FoundWith | Should -Be "KnownName"
+        }
+
+        It "Does not report a column whose name has Post after another word as E-mail" {
+            # HomePostcode and DatePosted have epost in them, which the E-mail known name matched. It comes before
+            # Zipcode in the file, so the postcode column was not reported as a Zipcode.
+            $knownNameResults | Where-Object { $PSItem.Column -in "HomePostcode", "DatePosted" -and $PSItem."PII-Name" -eq "E-mail" } | Should -BeNullOrEmpty
+            $postcodeResults = @($knownNameResults | Where-Object Column -eq "HomePostcode")
+            $postcodeResults.Count | Should -Be 1
+            $postcodeResults[0]."PII-Name" | Should -Be "Zipcode"
+        }
+
+        It "Finds an IBAN with spaces" {
+            $ibanResults = @($patternResults | Where-Object { $PSItem.Column -eq "PayTo" -and $PSItem."PII-Name" -eq "IBAN Number" })
+            $ibanResults.Count | Should -Be 1
+            $ibanResults[0].FoundWith | Should -Be "Pattern"
+        }
+
+        It "Does not report ordinary text as an IBAN" {
+            $patternResults | Where-Object { $PSItem.Column -eq "Product" -and $PSItem."PII-Name" -eq "IBAN Number" } | Should -BeNullOrEmpty
+        }
+
+        It "Does not report Finnish values with a letter that is no check character" {
+            $patternResults | Where-Object { $PSItem.Column -eq "FiWrongCheck" -and $PSItem."PII-Name" -eq "National ID" } | Should -BeNullOrEmpty
         }
     }
 }

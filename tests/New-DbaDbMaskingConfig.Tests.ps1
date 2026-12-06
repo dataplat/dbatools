@@ -49,24 +49,35 @@ Describe $CommandName -Tag UnitTests {
                     # Random/Number takes Int32 bounds, so a bigint gets Random/Long
                     @{ ColumnName = "Telefon"; DataTypeName = "bigint"; MaximumLength = 8; ExpectedType = "Random"; ExpectedSubType = "Long" }
                     @{ ColumnName = "Fodelsedatum"; DataTypeName = "int"; MaximumLength = 4; ExpectedType = "Random"; ExpectedSubType = "Number" }
-                    # Random/Int produces numbers within the int bounds, so the National ID recommendation stays
+                    # Random/Int produces numbers, so the National ID recommendation stays for a numeric column.
+                    # Get-DbaRandomizedValue brings the MaxValue of a bigint column into the Int32 bounds of Random/Int.
                     @{ ColumnName = "Personnummer"; DataTypeName = "int"; MaximumLength = 4; ExpectedType = "Random"; ExpectedSubType = "Int" }
-                    # but Random/Int cannot take the bigint MaxValue
-                    @{ ColumnName = "Personnummer"; DataTypeName = "bigint"; MaximumLength = 8; ExpectedType = "Random"; ExpectedSubType = "Long" }
+                    @{ ColumnName = "Personnummer"; DataTypeName = "bigint"; MaximumLength = 8; ExpectedType = "Random"; ExpectedSubType = "Int" }
+                    # In a text column Random/Int would write a number between the length bounds, so the built-in rules
+                    # that recommend it get Random/KeepFormat there
+                    @{ ColumnName = "Personnummer"; DataTypeName = "nvarchar"; MaximumLength = 13; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "Medborgarskap"; DataTypeName = "char"; MaximumLength = 2; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "Personnummer"; DataTypeName = "ntext"; MaximumLength = 16; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "Personnummer"; DataTypeName = "text"; MaximumLength = 16; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
                     # Finance/CreditcardNumber generates a formatted string
                     @{ ColumnName = "CreditCardNumber"; DataTypeName = "bigint"; MaximumLength = 8; ExpectedType = "Random"; ExpectedSubType = "Long" }
                     # Invoke-DbaDbDataMasking shuffles the digits of a numeric column for Random/String, so the Other recommendation stays
                     @{ ColumnName = "LegacyGuid"; DataTypeName = "int"; MaximumLength = 4; ExpectedType = "Random"; ExpectedSubType = "String" }
                 )
 
+                # A custom rule is used as configured, whatever the data type of the column. Only the recommendation of a
+                # built-in rule is adjusted to the column.
                 $customRuleCases = @(
-                    # A shuffle of the existing digits and the generators that take decimal bounds can write the column
-                    @{ DataTypeName = "int"; MaskingType = "Random"; MaskingSubType = "Shuffle"; ExpectedType = "Random"; ExpectedSubType = "Shuffle" }
-                    @{ DataTypeName = "tinyint"; MaskingType = "Random"; MaskingSubType = "String2"; ExpectedType = "Random"; ExpectedSubType = "String2" }
-                    @{ DataTypeName = "bigint"; MaskingType = "Finance"; MaskingSubType = "Amount"; ExpectedType = "Finance"; ExpectedSubType = "Amount" }
-                    @{ DataTypeName = "money"; MaskingType = "Commerce"; MaskingSubType = "Price"; ExpectedType = "Commerce"; ExpectedSubType = "Price" }
-                    # Finance/Account generates digits that are not bound by the column
-                    @{ DataTypeName = "smallint"; MaskingType = "Finance"; MaskingSubType = "Account"; ExpectedType = "Random"; ExpectedSubType = "Number" }
+                    @{ DataTypeName = "int"; MaskingType = "Random"; MaskingSubType = "Shuffle" }
+                    @{ DataTypeName = "tinyint"; MaskingType = "Random"; MaskingSubType = "String2" }
+                    @{ DataTypeName = "bigint"; MaskingType = "Finance"; MaskingSubType = "Amount" }
+                    @{ DataTypeName = "money"; MaskingType = "Commerce"; MaskingSubType = "Price" }
+                    @{ DataTypeName = "smallint"; MaskingType = "Finance"; MaskingSubType = "Account" }
+                    # Random/Even takes Int32 bounds, which the MaxValue of a bigint column is outside of. The rule still
+                    # works, for example with -MaxValue 100, so it is not replaced by Random/Long.
+                    @{ DataTypeName = "bigint"; MaskingType = "Random"; MaskingSubType = "Even" }
+                    @{ DataTypeName = "nvarchar"; MaskingType = "Random"; MaskingSubType = "Int" }
+                    @{ DataTypeName = "bit"; MaskingType = "Person"; MaskingSubType = "Gender" }
                 )
             }
 
@@ -181,7 +192,7 @@ Describe $CommandName -Tag UnitTests {
                 $column.SubType | Should -Be $ExpectedSubType
             }
 
-            It "masks the <DataTypeName> column with the custom rule <MaskingType>/<MaskingSubType> as <ExpectedType>/<ExpectedSubType>" -ForEach $customRuleCases {
+            It "uses the custom rule <MaskingType>/<MaskingSubType> for a <DataTypeName> column as configured" -ForEach $customRuleCases {
                 $customKnownNameFile = Join-Path -Path $TestDrive -ChildPath "custom-numeric-knownnames.json"
                 Set-Content -Path $customKnownNameFile -Value "[{ ""Name"": ""Code"", ""Category"": ""Personal"", ""Pattern"": [""^Code$""], ""MaskingType"": ""$MaskingType"", ""MaskingSubType"": ""$MaskingSubType"" }]"
                 $mockDatabase = New-MockMaskingDatabase -ColumnName "Code" -DataTypeName $DataTypeName -MaximumLength 4
@@ -198,8 +209,8 @@ Describe $CommandName -Tag UnitTests {
                 $file = New-DbaDbMaskingConfig @splatConfig
                 $column = Get-MockMaskingColumn -File $file
 
-                $column.MaskingType | Should -Be $ExpectedType
-                $column.SubType | Should -Be $ExpectedSubType
+                $column.MaskingType | Should -Be $MaskingType
+                $column.SubType | Should -Be $MaskingSubType
             }
         }
     }
@@ -253,7 +264,8 @@ Describe $CommandName -Tag IntegrationTests {
                 INSERT INTO dbo.Person (Kon)
                 SELECT 1 + (n % 2) FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_objects) AS numbers;")
 
-        # bigint columns, one with a known name that takes the bigint bounds and two that cannot
+        # bigint columns: Balance gets a custom rule, Personnummer matches a built-in rule that generates a number and
+        # Telefon one that does not
         $testDatabase.Query("
                 CREATE TABLE dbo.Account
                 (
@@ -276,20 +288,23 @@ Describe $CommandName -Tag IntegrationTests {
                 VALUES (1234), (5678), (1357), (2468), (9876), (4321), (8765), (7531), (8642), (6789),
                     (3456), (6543), (1928), (3746), (5162), (7384), (9152), (2635), (4817), (6293);")
 
-        # Synthetic National IDs in text columns that a constraint keeps at their length. Henkilotunnus matches the National
+        # Synthetic National IDs in text columns that a constraint keeps at their length or in their format, such as the
+        # hyphen at position 9 of a Personnummer. Henkilotunnus matches the National
         # ID known name and has a unique index, the others match by their values: Finnish IDs in Reference, French IDs with
         # spaces in Insured and Swiss IDs with dots in Pension. Personnummer matches the known name as an nvarchar column with
         # Swedish IDs. Guardian has Finnish IDs in half of the rows and NULL in the others, with a unique index on the IDs.
+        # The constraint on Henkilotunnus takes every upper case letter as the century sign and as the check character:
+        # the masking keeps the kind of every character, it does not know which letters a Finnish ID can have there.
         # Medborgarskap holds two letter nationality codes. Every Finnish ID has 11 different characters.
         $citizenSql = @"
 CREATE TABLE dbo.Citizen
 (
     Id            INT IDENTITY PRIMARY KEY,
-    Henkilotunnus VARCHAR(11) NOT NULL CONSTRAINT UQ_Citizen_Henkilotunnus UNIQUE CONSTRAINT CK_Citizen_Henkilotunnus CHECK (LEN(Henkilotunnus) = 11),
+    Henkilotunnus VARCHAR(11) NOT NULL CONSTRAINT UQ_Citizen_Henkilotunnus UNIQUE CONSTRAINT CK_Citizen_Henkilotunnus CHECK (Henkilotunnus LIKE '[0-9][0-9][0-9][0-9][0-9][0-9][-A-Z][0-9][0-9][0-9][0-9A-Z]'),
     Reference     VARCHAR(20) NOT NULL CONSTRAINT CK_Citizen_Reference CHECK (LEN(Reference) = 11),
     Insured       VARCHAR(30) NOT NULL CONSTRAINT CK_Citizen_Insured CHECK (LEN(Insured) = 21),
     Pension       VARCHAR(20) NOT NULL CONSTRAINT CK_Citizen_Pension CHECK (LEN(Pension) = 16),
-    Personnummer  NVARCHAR(13) NOT NULL CONSTRAINT CK_Citizen_Personnummer CHECK (LEN(Personnummer) = 13),
+    Personnummer  NVARCHAR(13) NOT NULL CONSTRAINT CK_Citizen_Personnummer CHECK (Personnummer LIKE '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9]'),
     Guardian      VARCHAR(11) NULL CONSTRAINT CK_Citizen_Guardian CHECK (LEN(Guardian) = 11),
     Medborgarskap NVARCHAR(50) NOT NULL
 );
@@ -322,8 +337,20 @@ VALUES ('210475A693F'), (NULL), ('260531-798J'), (NULL), ('091237-854K'), (NULL)
 "@
         $null = $testDatabase.Query($dependantSql)
 
+        # Even numbers that a constraint keeps even, in a bigint column
+        $parcelSql = @"
+CREATE TABLE dbo.Parcel
+(
+    Id   INT IDENTITY PRIMARY KEY,
+    Code BIGINT NOT NULL CONSTRAINT CK_Parcel_Code CHECK (Code % 2 = 0)
+);
+INSERT INTO dbo.Parcel (Code)
+SELECT 1000 + 2 * n FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_objects) AS numbers;
+"@
+        $null = $testDatabase.Query($parcelSql)
+
         # Custom rules that recommend a number for a text column and claim to be built in, which a custom file cannot do.
-        # They carry the name of the built-in National ID rules, the only ones whose recommendation is adjusted.
+        # They carry the name of the built-in National ID rules, whose recommendation is adjusted for a text column.
         $customKnownNameFile = Join-Path -Path $backupPath -ChildPath "custom-knownnames.json"
         $customKnownNameJson = @"
 [{ "Name": "National ID", "Category": "Personal", "Pattern": ["^Henkilotunnus$"], "MaskingType": "Random", "MaskingSubType": "Int", "IsDefaultRule": true }]
@@ -421,10 +448,10 @@ VALUES ('210475A693F'), (NULL), ('260531-798J'), (NULL), ('091237-854K'), (NULL)
             }
             $maskingResults = @(Invoke-DbaDbDataMasking @splatMasking)
 
-            # Only the conversion warnings matter here. A table whose only unique index is on an identity column
-            # also gets "The table does not have any indexes", which does not stop the masking.
-            $WarnVar | Where-Object { "$PSItem" -match "convert" } | Should -BeNullOrEmpty
+            # A table whose only unique index is on its identity column used to get "The table does not have any indexes"
+            $WarnVar | Should -BeNullOrEmpty
             $maskingResults.Count | Should -Be 1
+            $maskingResults[0].Status | Should -Be "Successful"
             $maskingResults[0].Rows | Should -Be 20
 
             # Each of the 20 values stays the same by chance with a probability of 1 in 255
@@ -437,7 +464,7 @@ VALUES ('210475A693F'), (NULL), ('260531-798J'), (NULL), ('091237-854K'), (NULL)
             $changed.Count | Should -BeGreaterThan 0
         }
 
-        It "Generates a configuration that masks bigint columns whether or not their known names fit the bigint bounds" {
+        It "Generates a configuration that masks bigint columns whether or not their known names generate a number" {
             $splatQuery = @{
                 SqlInstance = $TestConfig.InstanceSingle
                 Database    = $maskingDbName
@@ -445,23 +472,21 @@ VALUES ('210475A693F'), (NULL), ('260531-798J'), (NULL), ('091237-854K'), (NULL)
             }
             $before = @(Invoke-DbaQuery @splatQuery)
 
-            # Finance/Amount takes decimal bounds, Random/Int (the National ID rule) takes Int32 bounds and
-            # Phone/PhoneNumber generates a formatted string
+            # Balance matches no built-in rule. Its custom rule is used as configured: Finance/Amount takes decimal bounds.
             $customKnownNameFile = Join-Path -Path $backupPath -ChildPath "bigint-knownnames.json"
-            Set-Content -Path $customKnownNameFile -Value '[
-                { "Name": "Balance", "Category": "Financial", "Pattern": ["^Balance$"], "MaskingType": "Finance", "MaskingSubType": "Amount" },
-                { "Name": "National ID", "Category": "Personal", "Pattern": ["^Personnummer$"], "MaskingType": "Random", "MaskingSubType": "Int" },
-                { "Name": "Phone", "Category": "Communication", "Pattern": ["^Telefon$"], "MaskingType": "Phone", "MaskingSubType": "PhoneNumber" }
-            ]'
+            $customKnownNameJson = @"
+[{ "Name": "Balance", "Category": "Financial", "Pattern": ["^Balance$"], "MaskingType": "Finance", "MaskingSubType": "Amount" }]
+"@
+            Set-Content -Path $customKnownNameFile -Value $customKnownNameJson
 
+            # The built-in known names: Personnummer matches National ID and Telefon matches Phone
             $splatMaskingConfig = @{
-                SqlInstance             = $TestConfig.InstanceSingle
-                Database                = $maskingDbName
-                Table                   = "Account"
-                Path                    = $backupPath
-                KnownNameFilePath       = $customKnownNameFile
-                ExcludeDefaultKnownName = $true
-                ExcludeDefaultPattern   = $true
+                SqlInstance           = $TestConfig.InstanceSingle
+                Database              = $maskingDbName
+                Table                 = "Account"
+                Path                  = $backupPath
+                KnownNameFilePath     = $customKnownNameFile
+                ExcludeDefaultPattern = $true
             }
             $configResults = New-DbaDbMaskingConfig @splatMaskingConfig
             $jsonOutput = Get-Content $configResults.FullName | ConvertFrom-Json
@@ -471,14 +496,20 @@ VALUES ('210475A693F'), (NULL), ('260531-798J'), (NULL), ('091237-854K'), (NULL)
             $balanceColumn.SubType | Should -Be "Amount"
             $balanceColumn.MaxValue | Should -Be 9223372036854775807
 
-            foreach ($columnName in "Personnummer", "Telefon") {
-                $column = $jsonOutput.Tables.Columns | Where-Object Name -eq $columnName
-                $column.MaskingType | Should -Be "Random"
-                $column.SubType | Should -Be "Long"
-                $column.MaxValue | Should -Be 9223372036854775807
-            }
+            # Random/Int generates a number, so the recommendation of the National ID rule stays
+            $personnummerColumn = $jsonOutput.Tables.Columns | Where-Object Name -eq "Personnummer"
+            $personnummerColumn.MaskingType | Should -Be "Random"
+            $personnummerColumn.SubType | Should -Be "Int"
+            $personnummerColumn.MaxValue | Should -Be 9223372036854775807
 
-            # No -MaxValue, so the bigint bound from the configuration reaches the generator
+            # Phone/PhoneNumber generates a formatted string, so the column is masked by its data type
+            $telefonColumn = $jsonOutput.Tables.Columns | Where-Object Name -eq "Telefon"
+            $telefonColumn.MaskingType | Should -Be "Random"
+            $telefonColumn.SubType | Should -Be "Long"
+            $telefonColumn.MaxValue | Should -Be 9223372036854775807
+
+            # No -MaxValue, so the bigint bound from the configuration reaches the generators. Random/Int takes Int32
+            # bounds and used to throw on it, which gave "Failure" and left the column unmasked.
             $splatMasking = @{
                 SqlInstance = $TestConfig.InstanceSingle
                 Database    = $maskingDbName
@@ -486,12 +517,12 @@ VALUES ('210475A693F'), (NULL), ('260531-798J'), (NULL), ('091237-854K'), (NULL)
             }
             $maskingResults = @(Invoke-DbaDbDataMasking @splatMasking)
 
-            # A generator that cannot take the bounds gives "Failure" and leaves the column unmasked
-            $WarnVar | Where-Object { "$PSItem" -match "Failure|convert" } | Should -BeNullOrEmpty
+            $WarnVar | Should -BeNullOrEmpty
             $maskingResults.Count | Should -Be 1
+            $maskingResults[0].Status | Should -Be "Successful"
             $maskingResults[0].Rows | Should -Be 20
 
-            # The originals are negative and both generators start from the MinValue 1, so every value changes
+            # The originals are negative and the generators start from the MinValue 1, so every value changes
             $after = @(Invoke-DbaQuery @splatQuery)
             $after.Count | Should -Be $before.Count
             for ($i = 0; $i -lt $before.Count; $i++) {
@@ -500,7 +531,62 @@ VALUES ('210475A693F'), (NULL), ('260531-798J'), (NULL), ('091237-854K'), (NULL)
                 $after[$i].Telefon | Should -Not -Be $before[$i].Telefon
                 $after[$i].Balance | Should -BeGreaterThan 0
                 $after[$i].Personnummer | Should -BeGreaterThan 0
+                $after[$i].Personnummer | Should -BeLessOrEqual 2147483647
                 $after[$i].Telefon | Should -BeGreaterThan 0
+            }
+        }
+
+        It "Generates a configuration that uses a custom number rule for a bigint column as configured" {
+            # Random/Even takes Int32 bounds, which the MaxValue of a bigint column is outside of. The rule was replaced
+            # by Random/Long for that reason, whose odd numbers the constraint rejects, although the rule works with
+            # -MaxValue.
+            $customKnownNameFile = Join-Path -Path $backupPath -ChildPath "even-knownnames.json"
+            $customKnownNameJson = @"
+[{ "Name": "Code", "Category": "Personal", "Pattern": ["^Code$"], "MaskingType": "Random", "MaskingSubType": "Even" }]
+"@
+            Set-Content -Path $customKnownNameFile -Value $customKnownNameJson
+
+            $splatMaskingConfig = @{
+                SqlInstance             = $TestConfig.InstanceSingle
+                Database                = $maskingDbName
+                Table                   = "Parcel"
+                Path                    = $backupPath
+                KnownNameFilePath       = $customKnownNameFile
+                ExcludeDefaultKnownName = $true
+                ExcludeDefaultPattern   = $true
+            }
+            $configResults = New-DbaDbMaskingConfig @splatMaskingConfig
+            $jsonOutput = Get-Content $configResults.FullName | ConvertFrom-Json
+            $codeColumn = $jsonOutput.Tables.Columns | Where-Object Name -eq "Code"
+
+            $codeColumn.MaskingType | Should -Be "Random"
+            $codeColumn.SubType | Should -Be "Even"
+
+            $splatMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                FilePath    = $configResults.FullName
+                MaxValue    = 100
+            }
+            $maskingResults = @(Invoke-DbaDbDataMasking @splatMasking)
+
+            $WarnVar | Should -BeNullOrEmpty
+            $maskingResults.Count | Should -Be 1
+            $maskingResults[0].Status | Should -Be "Successful"
+            $maskingResults[0].Rows | Should -Be 20
+
+            # The originals are 1002 and up, so every value changed
+            $splatQuery = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                Query       = "SELECT Id, Code FROM dbo.Parcel ORDER BY Id"
+            }
+            $after = @(Invoke-DbaQuery @splatQuery)
+            $after.Count | Should -Be 20
+            foreach ($row in $after) {
+                $row.Code % 2 | Should -Be 0
+                $row.Code | Should -BeGreaterThan 0
+                $row.Code | Should -BeLessOrEqual 100
             }
         }
 
@@ -539,8 +625,9 @@ VALUES ('210475A693F'), (NULL), ('260531-798J'), (NULL), ('091237-854K'), (NULL)
             }
             $maskingResults = @(Invoke-DbaDbDataMasking @splatMasking)
 
-            $WarnVar | Where-Object { "$PSItem" -match "Failure|convert|constraint|Error" } | Should -BeNullOrEmpty
+            $WarnVar | Should -BeNullOrEmpty
             $maskingResults.Count | Should -Be 1
+            $maskingResults[0].Status | Should -Be "Successful"
             $maskingResults[0].Rows | Should -Be 20
 
             # Every value is a shuffle of its own digits. Each one stays the same by chance with a probability of 1 in 24.
@@ -596,11 +683,11 @@ VALUES ('210475A693F'), (NULL), ('260531-798J'), (NULL), ('091237-854K'), (NULL)
             $henkilotunnusColumn.SubType | Should -Be "Int"
         }
 
-        It "Generates a configuration that keeps the length of National IDs in text columns" {
+        It "Generates a configuration that keeps the format of National IDs in text columns" {
             $splatQuery = @{
                 SqlInstance = $TestConfig.InstanceSingle
                 Database    = $maskingDbName
-                Query       = "SELECT Id, Henkilotunnus, Reference, Insured, Pension, Personnummer, Guardian FROM dbo.Citizen ORDER BY Id"
+                Query       = "SELECT Id, Henkilotunnus, Reference, Insured, Pension, Personnummer, Guardian, Medborgarskap FROM dbo.Citizen ORDER BY Id"
             }
             $before = @(Invoke-DbaQuery @splatQuery)
 
@@ -615,17 +702,22 @@ VALUES ('210475A693F'), (NULL), ('260531-798J'), (NULL), ('091237-854K'), (NULL)
             $configResults = New-DbaDbMaskingConfig @splatMaskingConfig
             $jsonOutput = Get-Content $configResults.FullName | ConvertFrom-Json
 
-            # Random/Int would write a number between the length bounds, such as 6 to 11, which the constraint rejects
-            foreach ($columnName in "Henkilotunnus", "Reference", "Insured", "Pension", "Personnummer", "Guardian") {
+            # Random/Int would write a number between the length bounds, such as 6 to 11, and a shuffle of the characters
+            # can move the hyphen of a Personnummer. The constraints reject both, which leaves the IDs unmasked.
+            $maskedColumnNames = @(
+                "Henkilotunnus",
+                "Reference",
+                "Insured",
+                "Pension",
+                "Personnummer",
+                "Guardian",
+                "Medborgarskap"
+            )
+            foreach ($columnName in $maskedColumnNames) {
                 $column = $jsonOutput.Tables.Columns | Where-Object Name -eq $columnName
                 $column.MaskingType | Should -Be "Random"
-                $column.SubType | Should -Be "Shuffle"
+                $column.SubType | Should -Be "KeepFormat"
             }
-
-            # A two letter nationality code has a single other order, so only National IDs are shuffled
-            $nationalityColumn = $jsonOutput.Tables.Columns | Where-Object Name -eq "Medborgarskap"
-            $nationalityColumn.MaskingType | Should -Be "Random"
-            $nationalityColumn.SubType | Should -Be "Int"
 
             $splatMasking = @{
                 SqlInstance = $TestConfig.InstanceSingle
@@ -634,23 +726,27 @@ VALUES ('210475A693F'), (NULL), ('260531-798J'), (NULL), ('091237-854K'), (NULL)
             }
             $maskingResults = @(Invoke-DbaDbDataMasking @splatMasking)
 
-            # The unique indexes on Henkilotunnus and Guardian make the masking prepare their values in advance, which has to
-            # shuffle too. A NULL in Guardian has nothing to shuffle and used to give a warning on every such row.
+            # The unique indexes on Henkilotunnus and Guardian make the masking prepare their values in advance. A NULL in
+            # Guardian has no format to keep and used to give a warning on every such row.
             $WarnVar | Should -BeNullOrEmpty
             $maskingResults.Count | Should -Be 1
+            $maskingResults[0].Status | Should -Be "Successful"
             $maskingResults[0].Rows | Should -Be 10
 
-            # A shuffle returns another order of the characters whenever there is one, so every value changes
+            # Every digit became another digit and every letter another letter, so every value changed. All other
+            # characters are where they were: the hyphens, the spaces and the dots.
             $after = @(Invoke-DbaQuery @splatQuery)
             $after.Count | Should -Be $before.Count
             for ($i = 0; $i -lt $before.Count; $i++) {
-                foreach ($columnName in "Henkilotunnus", "Reference", "Insured", "Pension", "Personnummer", "Guardian") {
+                foreach ($columnName in $maskedColumnNames) {
                     if ($before[$i].$columnName -is [System.DBNull]) {
                         $after[$i].$columnName | Should -BeOfType [System.DBNull]
                         continue
                     }
                     $after[$i].$columnName | Should -Not -BeExactly $before[$i].$columnName
-                    $after[$i].$columnName.Length | Should -Be $before[$i].$columnName.Length
+                    $afterFormat = $after[$i].$columnName -creplace "[0-9]", "9" -creplace "[A-Z]", "A"
+                    $beforeFormat = $before[$i].$columnName -creplace "[0-9]", "9" -creplace "[A-Z]", "A"
+                    $afterFormat | Should -BeExactly $beforeFormat
                 }
                 # The spaces and dots stay where they were, so none of them ends up at the end, where LEN does not count it
                 ($after[$i].Insured -replace "[0-9]", "#") | Should -Be ($before[$i].Insured -replace "[0-9]", "#")
@@ -658,9 +754,9 @@ VALUES ('210475A693F'), (NULL), ('260531-798J'), (NULL), ('091237-854K'), (NULL)
             }
         }
 
-        It "Keeps NULL in a shuffled column with a unique index when the configuration does not keep NULL" {
-            # Without KeepNull a NULL row takes the value prepared for the unique index, which a shuffle leaves empty. That
-            # came back as DBNull and was written as an empty string, which the constraint on the length rejects.
+        It "Keeps NULL in a column with a unique index that keeps its format when the configuration does not keep NULL" {
+            # Without KeepNull a NULL row takes what was prepared for the unique index. A row without a value has no
+            # format to keep, so it stays NULL: an empty string would break the constraint on the length.
             $splatMaskingConfig = @{
                 SqlInstance = $TestConfig.InstanceSingle
                 Database    = $maskingDbName
@@ -670,7 +766,7 @@ VALUES ('210475A693F'), (NULL), ('260531-798J'), (NULL), ('091237-854K'), (NULL)
             $configResults = New-DbaDbMaskingConfig @splatMaskingConfig
             $maskingConfig = Get-Content -Path $configResults.FullName -Raw | ConvertFrom-Json
             $guardianColumn = $maskingConfig.Tables.Columns | Where-Object Name -eq "Guardian"
-            $guardianColumn.SubType | Should -Be "Shuffle"
+            $guardianColumn.SubType | Should -Be "KeepFormat"
             $guardianColumn.KeepNull = $false
             $maskingConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $configResults.FullName
 
@@ -690,6 +786,7 @@ VALUES ('210475A693F'), (NULL), ('260531-798J'), (NULL), ('091237-854K'), (NULL)
 
             $WarnVar | Should -BeNullOrEmpty
             $maskingResults.Count | Should -Be 1
+            $maskingResults[0].Status | Should -Be "Successful"
             $after = @(Invoke-DbaQuery @splatQuery)
             $after.Count | Should -Be $before.Count
             for ($i = 0; $i -lt $before.Count; $i++) {

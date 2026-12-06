@@ -283,36 +283,49 @@ function New-DbaDbMaskingConfig {
             'numeric', 'smallint', 'tinyint'
         )
         $booleanDataTypes = @('bit', 'bool')
-        # Get-DbaRandomizedValue hands MinValue and MaxValue unchanged to the Bogus method of the same name, so a
-        # Random subtype only fits when its parameter type holds the column's MaxValue. Random/Int for a bigint
-        # column throws on the 9223372036854775807 bound and leaves the column unmasked. $null means no column
-        # MaxValue is too large: Decimal, Double, Float and ULong take wider types and SByte is clamped.
-        $numericRandomSubTypeMax = @{
-            Byte    = [decimal][byte]::MaxValue
-            Decimal = $null
-            Double  = $null
-            Even    = [decimal][int]::MaxValue
-            Float   = $null
-            Int     = [decimal][int]::MaxValue
-            Long    = [decimal][long]::MaxValue
-            Number  = [decimal][int]::MaxValue
-            Odd     = [decimal][int]::MaxValue
-            SByte   = $null
-            Short   = [decimal][int16]::MaxValue
-            UInt    = [decimal][uint32]::MaxValue
-            ULong   = $null
-            UShort  = [decimal][uint16]::MaxValue
-        }
+        # The Random subtypes that generate a number. Get-DbaRandomizedValue brings a bound that is outside of the
+        # type of such a subtype into its range, so each of them takes the MinValue and MaxValue of any numeric
+        # column: Random/Int generates a number up to 2147483647 for a bigint column.
+        $numericRandomSubTypes = @(
+            "Byte",
+            "Decimal",
+            "Double",
+            "Even",
+            "Float",
+            "Int",
+            "Long",
+            "Number",
+            "Odd",
+            "SByte",
+            "Short",
+            "UInt",
+            "ULong",
+            "UShort"
+        )
         # For a numeric column Invoke-DbaDbDataMasking turns these subtypes into a shuffle of the digits of the
         # existing value, whatever the masking type, so the value keeps its length and can still meet a constraint
-        $numericShuffleSubTypes = @('Shuffle', 'String', 'String2')
+        $numericShuffleSubTypes = @(
+            "Shuffle",
+            "String",
+            "String2"
+        )
         # These take decimal bounds and generate a number within them
-        $numericBoundedGenerators = @('Finance/Amount', 'Commerce/Price')
+        $numericBoundedGenerators = @(
+            "Finance/Amount",
+            "Commerce/Price"
+        )
         # For these data types MinValue and MaxValue are lengths, so a Random number subtype writes a number between
-        # them, such as 6 to 11 for a varchar(11) National ID, which breaks a constraint on the length of the value.
-        # Invoke-DbaDbDataMasking applies Shuffle to them as a shuffle of the characters of the existing value, which
-        # the built-in National ID rules get instead.
-        $shuffledTextDataTypes = @("char", "nchar", "nvarchar", "varchar")
+        # them, such as 6 to 11 for a varchar(11) National ID, which breaks any constraint on the length or the format
+        # of the value. Invoke-DbaDbDataMasking applies Random/KeepFormat to the existing value instead: every digit
+        # becomes another digit and every letter another letter, and all other characters stay where they are.
+        $keepFormatTextDataTypes = @(
+            "char",
+            "nchar",
+            "ntext",
+            "nvarchar",
+            "text",
+            "varchar"
+        )
 
         $maskingconfig = @()
     }
@@ -594,9 +607,11 @@ function New-DbaDbMaskingConfig {
                         }
                     }
 
-                    # The column still is PII, but its masking follows the data type when the recommendation
-                    # cannot produce a value of that type
-                    if ($result) {
+                    # The column still is PII, but its masking follows the data type when the recommendation of a
+                    # built-in rule cannot produce a value of that type. Only a built-in rule is adjusted to the column.
+                    # A custom rule is used as configured, as it always was: whether its values fit also depends on
+                    # what Invoke-DbaDbDataMasking runs with, such as -MaxValue, which is not known here.
+                    if ($result -and $result.IsDefaultRule) {
                         $isCompatible = $true
                         if ($columnType -in $numericDataTypes) {
                             if ($result.MaskingSubType -in $numericShuffleSubTypes) {
@@ -604,21 +619,17 @@ function New-DbaDbMaskingConfig {
                             } elseif ("$($result.MaskingType)/$($result.MaskingSubType)" -in $numericBoundedGenerators) {
                                 $isCompatible = $true
                             } else {
-                                $isCompatible = $result.MaskingType -eq "Random" -and $numericRandomSubTypeMax.ContainsKey([string]$result.MaskingSubType)
-                                if ($isCompatible -and $null -ne $maxValue) {
-                                    $subTypeMax = $numericRandomSubTypeMax[[string]$result.MaskingSubType]
-                                    $isCompatible = $null -eq $subTypeMax -or [decimal]$maxValue -le $subTypeMax
-                                }
+                                $isCompatible = $result.MaskingType -eq "Random" -and $result.MaskingSubType -in $numericRandomSubTypes
                             }
                         } elseif ($columnType -in $booleanDataTypes) {
                             $isCompatible = $result.MaskingType -eq "Random" -and $result.MaskingSubType -eq "Bool"
-                        } elseif ($columnType -in $shuffledTextDataTypes -and $result.IsDefaultRule -and $result."PII-Name" -eq "National ID" -and $result.MaskingType -eq "Random" -and $numericRandomSubTypeMax.ContainsKey([string]$result.MaskingSubType)) {
-                            # The built-in National ID rules recommend Random/Int for a number, which would land between
-                            # the length bounds of the text column. A national ID has many characters to shuffle, unlike
-                            # a two letter nationality code, which other built-in rules match. A custom rule is used as
-                            # configured.
-                            Write-Message -Level Verbose -Message "Column [$($columnobject.Name)] matches $($result.'PII-Name') ($($result.MaskingType)/$($result.MaskingSubType)), which would write a number between the length bounds of a $columnType column. Shuffling its characters instead, which keeps the length of every value."
-                            $result.MaskingSubType = "Shuffle"
+                        } elseif ($columnType -in $keepFormatTextDataTypes -and $result.MaskingType -eq "Random" -and $result.MaskingSubType -in $numericRandomSubTypes) {
+                            # The built-in rules for National IDs, health service numbers and nationalities recommend
+                            # Random/Int for a number, which would land between the length bounds of the text column.
+                            # Random/KeepFormat keeps the length and the format of every value instead, so 19650921-3384
+                            # stays eight digits, a hyphen and four digits, and no digit or letter keeps its own value.
+                            Write-Message -Level Verbose -Message "Column [$($columnobject.Name)] matches $($result."PII-Name") ($($result.MaskingType)/$($result.MaskingSubType)), which would write a number between the length bounds of a $columnType column. Using Random/KeepFormat instead, which keeps the length and the format of every value."
+                            $result.MaskingSubType = "KeepFormat"
                         }
 
                         if (-not $isCompatible) {
@@ -650,7 +661,7 @@ function New-DbaDbMaskingConfig {
 
                         switch ($columnType) {
                             { $_ -in "bit", "bool" } { $subType = "Bool" }
-                            # Random/Number takes Int32 bounds and throws on the bigint MaxValue
+                            # Random/Number takes Int32 bounds, so it would never generate a larger number
                             "bigint" { $subType = "Long" }
                             { $_ -in "char", "nchar", "nvarchar", "varchar" } { $subType = "String2" }
                             "date" {

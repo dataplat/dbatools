@@ -104,6 +104,188 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "Keeping the format of a value" {
+        BeforeDiscovery {
+            $keepFormatCases = @(
+                @{ KeepFormatSource = "19650921-3384" }
+                @{ KeepFormatSource = "241087A695D" }
+                @{ KeepFormatSource = "2 72 11 53 089 166 41" }
+                @{ KeepFormatSource = "756.3130.5925.22" }
+                @{ KeepFormatSource = "Ab-12/cd 0" }
+            )
+        }
+
+        It "Replaces every digit and every letter of <KeepFormatSource> and leaves the other characters in place" -ForEach $keepFormatCases {
+            $splatKeepFormat = @{
+                RandomizerType    = "Random"
+                RandomizerSubType = "KeepFormat"
+                Value             = $KeepFormatSource
+            }
+            $keptFormat = Get-DbaRandomizedValue @splatKeepFormat
+
+            # A digit stays a digit, an upper case letter an upper case letter and a lower case letter a lower case
+            # letter. Everything else, such as the hyphen of 19650921-3384, is the same character at the same position.
+            $keptFormat.Length | Should -Be $KeepFormatSource.Length
+            $keptFormatShape = $keptFormat -creplace "[0-9]", "9" -creplace "[A-Z]", "A" -creplace "[a-z]", "a"
+            $sourceShape = $KeepFormatSource -creplace "[0-9]", "9" -creplace "[A-Z]", "A" -creplace "[a-z]", "a"
+            $keptFormatShape | Should -BeExactly $sourceShape
+
+            # No digit or letter keeps its own value
+            for ($position = 0; $position -lt $KeepFormatSource.Length; $position++) {
+                if ([char]::IsLetterOrDigit($KeepFormatSource[$position])) {
+                    "$($keptFormat[$position])" | Should -Not -BeExactly "$($KeepFormatSource[$position])"
+                }
+            }
+        }
+
+        It "Never starts a number with a 0, so that it keeps its number of digits" {
+            $splatKeepNumber = @{
+                RandomizerType    = "Random"
+                RandomizerSubType = "KeepFormat"
+                Value             = "1234"
+            }
+            $keptNumbers = foreach ($keepAttempt in 1..200) {
+                Get-DbaRandomizedValue @splatKeepNumber
+            }
+
+            @($keptNumbers | Where-Object { $PSItem -notmatch "^[1-9][0-9]{3}$" }).Count | Should -Be 0
+            @($keptNumbers | Where-Object { $PSItem -eq "1234" }).Count | Should -Be 0
+        }
+
+        It "Replaces the letters of a script without upper and lower case" {
+            # Built from code points, so that the test file itself stays ASCII for Windows PowerShell. Such a letter
+            # is neither upper nor lower case, and a value made of them would come back as it was.
+            $uncasedSource = "$([char]0x65E5)$([char]0x672C) 12"
+            $splatKeepUncased = @{
+                RandomizerType    = "Random"
+                RandomizerSubType = "KeepFormat"
+                Value             = $uncasedSource
+            }
+            $keptUncased = Get-DbaRandomizedValue @splatKeepUncased
+
+            $keptUncased | Should -MatchExactly "^[a-z]{2} [1-9][0-9]$"
+        }
+
+        It "Replaces a letter and a digit outside of the basic plane of Unicode and leaves an emoji as it is" {
+            # U+20BB7 is a Chinese character and U+1D7D7 a mathematical digit 9. Each is two characters for .NET, like
+            # the emoji U+1F600. Looked at one by one, the two halves are neither letters nor digits, and the letter
+            # came back as it was.
+            $rareLetter = [char]::ConvertFromUtf32(0x20BB7)
+            $rareDigit = [char]::ConvertFromUtf32(0x1D7D7)
+            $emoji = [char]::ConvertFromUtf32(0x1F600)
+            $splatKeepRare = @{
+                RandomizerType    = "Random"
+                RandomizerSubType = "KeepFormat"
+                Value             = "$rareLetter-$rareDigit-$emoji-7"
+            }
+            $keptRare = Get-DbaRandomizedValue @splatKeepRare
+
+            # Another letter and another digit from outside of that plane, so the value is as long as it was, counted
+            # in characters of .NET and counted in characters of Unicode
+            $keptRare.Length | Should -Be 10
+            [char]::IsLetter($keptRare, 0) | Should -BeTrue
+            [char]::ConvertToUtf32($keptRare, 0) | Should -BeGreaterThan 0xFFFF
+            $keptRare.Substring(0, 2) | Should -Not -Be $rareLetter
+            [char]::IsDigit($keptRare, 3) | Should -BeTrue
+            [char]::ConvertToUtf32($keptRare, 3) | Should -BeGreaterThan 0xFFFF
+            $keptRare.Substring(3, 2) | Should -Not -Be $rareDigit
+            $keptRare.Substring(2) | Should -MatchExactly "^-..-$([regex]::Escape($emoji))-[1-9]$"
+        }
+
+        It "Warns when there is no value to keep the format of" {
+            $splatNoValue = @{
+                RandomizerType    = "Random"
+                RandomizerSubType = "KeepFormat"
+                WarningAction     = "SilentlyContinue"
+            }
+            $noValueResult = Get-DbaRandomizedValue @splatNoValue
+
+            $noValueResult | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*Value cannot be empty when using sub type KeepFormat*"
+        }
+    }
+
+    Context "Bounds outside of the type of a whole number sub type" {
+        BeforeDiscovery {
+            # Every whole number sub type of Random, with the range of the type that Bogus takes its bounds as
+            $boundCases = @(
+                @{ BoundSubType = "Byte"; TypeMin = 0; TypeMax = 255 }
+                @{ BoundSubType = "Even"; TypeMin = -2147483648; TypeMax = 2147483647 }
+                @{ BoundSubType = "Int"; TypeMin = -2147483648; TypeMax = 2147483647 }
+                @{ BoundSubType = "Long"; TypeMin = -9223372036854775808; TypeMax = 9223372036854775807 }
+                @{ BoundSubType = "Number"; TypeMin = -2147483648; TypeMax = 2147483647 }
+                @{ BoundSubType = "Odd"; TypeMin = -2147483648; TypeMax = 2147483647 }
+                @{ BoundSubType = "SByte"; TypeMin = -128; TypeMax = 127 }
+                @{ BoundSubType = "Short"; TypeMin = -32768; TypeMax = 32767 }
+                @{ BoundSubType = "UInt"; TypeMin = 0; TypeMax = 4294967295 }
+                @{ BoundSubType = "ULong"; TypeMin = 0; TypeMax = 18446744073709551615 }
+                @{ BoundSubType = "UShort"; TypeMin = 0; TypeMax = 65535 }
+            )
+        }
+
+        It "Generates a Random/<BoundSubType> with the bounds of a bigint column" -ForEach $boundCases {
+            # New-DbaDbMaskingConfig writes these bounds for a bigint column. A bound outside of the type of the sub
+            # type used to fail the call with "Value was either too large or too small", which left the column unmasked.
+            $splatBigintBounds = @{
+                RandomizerType    = "Random"
+                RandomizerSubType = $BoundSubType
+                Min               = 1
+                Max               = 9223372036854775807
+            }
+            $boundResult = Get-DbaRandomizedValue @splatBigintBounds
+
+            $WarnVar | Should -BeNullOrEmpty
+            @($boundResult).Count | Should -Be 1
+            [decimal]$boundResult | Should -BeGreaterOrEqual ([decimal]$TypeMin)
+            [decimal]$boundResult | Should -BeLessOrEqual ([decimal]$TypeMax)
+        }
+
+        It "Keeps a bound next to the end of a 64 bit type as it is" {
+            # A comparison as double takes 9223372036854775806 for the maximum of a bigint
+            $splatLongBounds = @{
+                RandomizerType    = "Random"
+                RandomizerSubType = "Long"
+                Min               = 9223372036854775806
+                Max               = 9223372036854775806
+            }
+            Get-DbaRandomizedValue @splatLongBounds | Should -Be 9223372036854775806
+
+            $splatULongBounds = @{
+                RandomizerType    = "Random"
+                RandomizerSubType = "ULong"
+                Min               = 18446744073709551614
+                Max               = 18446744073709551614
+            }
+            [decimal](Get-DbaRandomizedValue @splatULongBounds) | Should -Be 18446744073709551614
+        }
+
+        It "Fails as before when nothing between the bounds is inside the type" {
+            # Both bounds brought into the range of a byte would give 255 for every row, which is not what was asked
+            # for. The call throws, so that Invoke-DbaDbDataMasking leaves the value of the row as it is.
+            $splatOutsideBounds = @{
+                RandomizerType    = "Random"
+                RandomizerSubType = "Byte"
+                Min               = 300
+                Max               = 400
+            }
+            { Get-DbaRandomizedValue @splatOutsideBounds } | Should -Throw
+        }
+
+        It "Keeps a bound that is inside the type" {
+            $splatInsideBounds = @{
+                RandomizerType    = "Random"
+                RandomizerSubType = "Even"
+                Min               = 1
+                Max               = 100
+            }
+            $insideResults = foreach ($insideAttempt in 1..50) {
+                Get-DbaRandomizedValue @splatInsideBounds
+            }
+
+            @($insideResults | Where-Object { $PSItem -lt 1 -or $PSItem -gt 100 -or $PSItem % 2 -ne 0 }).Count | Should -Be 0
+        }
+    }
+
     Context "Resolving the type from the subtype" {
         It "Uses the type of the subtype that was passed in, not the one from the first call" {
             # The type resolved for a subtype used to be cached in the module scope, so the first subtype used

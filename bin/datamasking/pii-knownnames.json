@@ -107,7 +107,7 @@
         "Pattern": [
             "(\\w*)(?i)(email|e-mail|mail)(\\w*)",
             "^(?:(?!invalid).)*email(?!\\w*ID)",
-            "(\\w*)(?i)((?<!r)epost|e_post|sahkoposti|sähköposti)(\\w*)"
+            "(\\w*)(?i)(^e_?post|_e_?post|(?-i:(?<![A-Z])E_?[Pp]ost)|(?-i:(?<![rR])epost(?=$|_|[0-9A-Z]|adress|address))|(?-i:(?<!R)EPOST(?=$|_|[0-9]|ADRESS|ADDRESS))|sahkoposti|sähköposti)(\\w*)"
         ],
         "MaskingType": "Internet",
         "MaskingSubType": "Email"
