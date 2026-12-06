@@ -166,13 +166,32 @@ function New-DbaDbMaskingConfig {
         $knownNames = @()
         $patterns = @()
 
+        # Records on every rule whether it is built in: the recommendation of a built-in rule can be adjusted to the
+        # column, a custom rule is used as configured. Custom rules are marked as well, so that a file cannot claim it.
+        $splatBuiltInRule = @{
+            MemberType = "NoteProperty"
+            Name       = "IsDefaultRule"
+            Value      = $true
+            Force      = $true
+        }
+        $splatCustomRule = @{
+            MemberType = "NoteProperty"
+            Name       = "IsDefaultRule"
+            Value      = $false
+            Force      = $true
+        }
+
         # Get the known names
         if (-not $ExcludeDefaultKnownName) {
             try {
                 # Not $knownNameFilePath: variable names are case insensitive, so that name overwrote -KnownNameFilePath
                 $defaultKnownNameFilePath = Resolve-Path -Path "$script:PSModuleRoot\bin\datamasking\pii-knownnames.json"
                 # The default files are UTF-8 without a BOM, which Windows PowerShell would otherwise read as ANSI
-                $knownNames += Get-Content -Path $defaultKnownNameFilePath -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                $defaultKnownNames = Get-Content -Path $defaultKnownNameFilePath -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                foreach ($defaultKnownName in $defaultKnownNames) {
+                    $defaultKnownName | Add-Member @splatBuiltInRule
+                }
+                $knownNames += $defaultKnownNames
             } catch {
                 Stop-Function -Message "Couldn't parse known names file" -ErrorRecord $_
                 return
@@ -184,6 +203,9 @@ function New-DbaDbMaskingConfig {
             try {
                 $defaultPatternFilePath = Resolve-Path -Path "$script:PSModuleRoot\bin\datamasking\pii-patterns.json"
                 $patterns = Get-Content -Path $defaultPatternFilePath -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                foreach ($defaultPattern in $patterns) {
+                    $defaultPattern | Add-Member @splatBuiltInRule
+                }
             } catch {
                 Stop-Function -Message "Couldn't parse pattern file" -ErrorRecord $_
                 return
@@ -194,7 +216,11 @@ function New-DbaDbMaskingConfig {
         if ($KnownNameFilePath) {
             if (Test-Path -Path $KnownNameFilePath) {
                 try {
-                    $knownNames += Get-Content -Path $KnownNameFilePath -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                    $customKnownNames = Get-Content -Path $KnownNameFilePath -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                    foreach ($customKnownName in $customKnownNames) {
+                        $customKnownName | Add-Member @splatCustomRule
+                    }
+                    $knownNames += $customKnownNames
                 } catch {
                     Stop-Function -Message "Couldn't parse known types file" -ErrorRecord $_ -Target $KnownNameFilePath
                     return
@@ -207,7 +233,11 @@ function New-DbaDbMaskingConfig {
         if ($PatternFilePath ) {
             if (Test-Path -Path $PatternFilePath ) {
                 try {
-                    $patterns += Get-Content -Path $PatternFilePath  -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                    $customPatterns = Get-Content -Path $PatternFilePath  -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                    foreach ($customPattern in $customPatterns) {
+                        $customPattern | Add-Member @splatCustomRule
+                    }
+                    $patterns += $customPatterns
                 } catch {
                     Stop-Function -Message "Couldn't parse patterns file" -ErrorRecord $_ -Target $PatternFilePath
                     return
@@ -278,6 +308,11 @@ function New-DbaDbMaskingConfig {
         $numericShuffleSubTypes = @('Shuffle', 'String', 'String2')
         # These take decimal bounds and generate a number within them
         $numericBoundedGenerators = @('Finance/Amount', 'Commerce/Price')
+        # For these data types MinValue and MaxValue are lengths, so a Random number subtype writes a number between
+        # them, such as 6 to 11 for a varchar(11) National ID, which breaks a constraint on the length of the value.
+        # Invoke-DbaDbDataMasking applies Shuffle to them as a shuffle of the characters of the existing value, which
+        # the built-in National ID rules get instead.
+        $shuffledTextDataTypes = @("char", "nchar", "nvarchar", "varchar")
 
         $maskingconfig = @()
     }
@@ -496,6 +531,7 @@ function New-DbaDbMaskingConfig {
                                                 FoundWith      = "KnownName"
                                                 MaskingType    = $knownName.MaskingType
                                                 MaskingSubType = $knownName.MaskingSubType
+                                                IsDefaultRule  = $knownName.IsDefaultRule -eq $true
                                             }
                                         }
                                     }
@@ -543,6 +579,7 @@ function New-DbaDbMaskingConfig {
                                                     FoundWith      = "Pattern"
                                                     MaskingType    = $patternobject.MaskingType
                                                     MaskingSubType = $patternobject.MaskingSubType
+                                                    IsDefaultRule  = $patternobject.IsDefaultRule -eq $true
                                                 }
                                             }
                                             $patternobject = $null
@@ -575,6 +612,13 @@ function New-DbaDbMaskingConfig {
                             }
                         } elseif ($columnType -in $booleanDataTypes) {
                             $isCompatible = $result.MaskingType -eq "Random" -and $result.MaskingSubType -eq "Bool"
+                        } elseif ($columnType -in $shuffledTextDataTypes -and $result.IsDefaultRule -and $result."PII-Name" -eq "National ID" -and $result.MaskingType -eq "Random" -and $numericRandomSubTypeMax.ContainsKey([string]$result.MaskingSubType)) {
+                            # The built-in National ID rules recommend Random/Int for a number, which would land between
+                            # the length bounds of the text column. A national ID has many characters to shuffle, unlike
+                            # a two letter nationality code, which other built-in rules match. A custom rule is used as
+                            # configured.
+                            Write-Message -Level Verbose -Message "Column [$($columnobject.Name)] matches $($result.'PII-Name') ($($result.MaskingType)/$($result.MaskingSubType)), which would write a number between the length bounds of a $columnType column. Shuffling its characters instead, which keeps the length of every value."
+                            $result.MaskingSubType = "Shuffle"
                         }
 
                         if (-not $isCompatible) {

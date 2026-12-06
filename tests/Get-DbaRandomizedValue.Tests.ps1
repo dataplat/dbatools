@@ -54,6 +54,56 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "Shuffling a value" {
+        BeforeDiscovery {
+            # Only the first comma and dot used to be put back, which shortened values with several of them, and a
+            # space could move to the end, where LEN in SQL Server does not count it
+            $shuffleCases = @(
+                @{ ShuffleSource = "756.3130.5925.22" }
+                @{ ShuffleSource = "2 72 11 53 089 166 41" }
+                @{ ShuffleSource = "1,234,567.89" }
+                @{ ShuffleSource = "131052-308T" }
+            )
+        }
+
+        It "Keeps every comma, dot and white space character of <ShuffleSource> in place and shuffles the others" -ForEach $shuffleCases {
+            $splatShuffle = @{
+                RandomizerType    = "Random"
+                RandomizerSubType = "Shuffle"
+                Value             = $ShuffleSource
+            }
+            $shuffled = Get-DbaRandomizedValue @splatShuffle
+
+            $shuffled | Should -Not -BeExactly $ShuffleSource
+            $shuffled.Length | Should -Be $ShuffleSource.Length
+            ($shuffled -replace "[^,.\s]", "#") | Should -Be ($ShuffleSource -replace "[^,.\s]", "#")
+            $shuffledCharacters = $shuffled.ToCharArray()
+            $sourceCharacters = $ShuffleSource.ToCharArray()
+            [Array]::Sort($shuffledCharacters)
+            [Array]::Sort($sourceCharacters)
+            (-join $shuffledCharacters) | Should -BeExactly (-join $sourceCharacters)
+        }
+
+        It "Returns another order of the characters whenever there is one" {
+            # A two letter code has a single other order, which a plain shuffle returned only half of the time
+            $splatShuffleCode = @{
+                RandomizerType    = "Random"
+                RandomizerSubType = "Shuffle"
+                Value             = "SE"
+            }
+            foreach ($shuffleAttempt in 1..20) {
+                Get-DbaRandomizedValue @splatShuffleCode | Should -BeExactly "ES"
+            }
+
+            $splatShuffleRepeated = @{
+                RandomizerType    = "Random"
+                RandomizerSubType = "Shuffle"
+                Value             = "0000"
+            }
+            Get-DbaRandomizedValue @splatShuffleRepeated | Should -BeExactly "0000"
+        }
+    }
+
     Context "Resolving the type from the subtype" {
         It "Uses the type of the subtype that was passed in, not the one from the first call" {
             # The type resolved for a subtype used to be cached in the module scope, so the first subtype used

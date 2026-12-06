@@ -65,7 +65,7 @@ function Get-DbaRandomizedValue {
     .PARAMETER Value
         Provides the source data for transformation-based randomization methods, particularly when using the "Shuffle" subtype to rearrange existing values.
         Use this when you want to mask data by scrambling rather than replacing it entirely, preserving some characteristics like character count while making it unrecognizable.
-        Required when using RandomizerSubType "Shuffle"; the function will randomize the order of characters while preserving commas and decimal points in their original positions.
+        Required when using RandomizerSubType "Shuffle"; the function will randomize the order of characters while preserving every comma, decimal point and white space character in its original position, so the value keeps its length.
         Also required by RandomizerSubType "ClampString", which shortens the value to between Min and Max characters. Get-DbaRandomizedType reports both in its RequiredParameter column.
 
     .PARAMETER Locale
@@ -665,22 +665,42 @@ function Get-DbaRandomizedValue {
                     } elseif ($randSubType -eq "replacenumbers") {
                         $script:faker.Random.ReplaceNumbers($Format)
                     } elseif ($randSubType -eq "shuffle") {
-                        $commaIndex = $value.IndexOf(",")
-                        $dotIndex = $value.IndexOf(".")
+                        # Every comma, dot and white space character keeps its position and only the others move. Only the
+                        # first comma and dot used to be put back, which shortened 756.1234.5678.97, and a space could end
+                        # up at the end, where LEN in SQL Server does not count it.
+                        $fixedCharacters = [regex]::Matches($Value, "[,.\s]")
+                        $movableCharacters = $Value -replace "[,.\s]", ""
+                        $shuffledCharacters = ($script:faker.Random.Shuffle($movableCharacters) -join "")
 
-                        $Value = (($Value -replace ',', '') -replace '\.', '')
-
-                        $newValue = ($script:faker.Random.Shuffle($Value) -join '')
-
-                        if ($commaIndex -ne -1) {
-                            $newValue = $newValue.Insert($commaIndex, ',')
+                        # A shuffle can return the original order, which leaves the value unmasked: a two letter code half
+                        # of the time. Swapping the first character with one that differs from it gives another order
+                        # whenever there is one.
+                        if ($shuffledCharacters -ceq $movableCharacters) {
+                            $differentIndex = 1
+                            while ($differentIndex -lt $movableCharacters.Length -and $movableCharacters[$differentIndex] -ceq $movableCharacters[0]) {
+                                $differentIndex++
+                            }
+                            if ($differentIndex -lt $movableCharacters.Length) {
+                                $swappedCharacters = $movableCharacters.ToCharArray()
+                                $swappedCharacters[0] = $movableCharacters[$differentIndex]
+                                $swappedCharacters[$differentIndex] = $movableCharacters[0]
+                                $shuffledCharacters = -join $swappedCharacters
+                            }
                         }
 
-                        if ($dotIndex -ne -1) {
-                            $newValue = $newValue.Insert($dotIndex, '.')
+                        # Puts the fixed characters back between the shuffled ones in a single pass
+                        $shuffledValue = New-Object System.Text.StringBuilder -ArgumentList $Value.Length
+                        $shuffledIndex = 0
+                        $sourceIndex = 0
+                        foreach ($fixedCharacter in $fixedCharacters) {
+                            $segmentLength = $fixedCharacter.Index - $sourceIndex
+                            $null = $shuffledValue.Append($shuffledCharacters, $shuffledIndex, $segmentLength).Append($fixedCharacter.Value)
+                            $shuffledIndex += $segmentLength
+                            $sourceIndex = $fixedCharacter.Index + 1
                         }
+                        $null = $shuffledValue.Append($shuffledCharacters, $shuffledIndex, $shuffledCharacters.Length - $shuffledIndex)
 
-                        $newValue
+                        $shuffledValue.ToString()
                     } else {
                         $script:faker.Random.$RandomizerSubType()
                     }

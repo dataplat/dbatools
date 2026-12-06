@@ -592,7 +592,21 @@ function Invoke-DbaDbDataMasking {
 
                                                     try {
                                                         $newValueParams = $null
-                                                        if (-not $columnobject.SubType -and $columnobject.ColumnType -in $supportedDataTypes) {
+                                                        if ("$($columnMaskInfo.SubType)" -eq "Shuffle") {
+                                                            # A shuffle needs the value of this row, as in the masking of the rows below. A row
+                                                            # without a value keeps it there, so there is nothing to shuffle here either. This
+                                                            # comes first because the condition below reads $columnobject, which nothing here
+                                                            # sets: it still holds the last column of the table masked before.
+                                                            $shuffleSourceValue = $data[$i].$indexColumn
+                                                            if ("$shuffleSourceValue".Length -gt 0) {
+                                                                $newValueParams = @{
+                                                                    RandomizerType    = "Random"
+                                                                    RandomizerSubtype = "Shuffle"
+                                                                    Value             = $shuffleSourceValue
+                                                                    Locale            = $Locale
+                                                                }
+                                                            }
+                                                        } elseif (-not $columnobject.SubType -and $columnobject.ColumnType -in $supportedDataTypes) {
                                                             $newValueParams = @{
                                                                 DataType = $columnMaskInfo.SubType
                                                                 Min      = $columnMaskInfo.MinValue
@@ -612,7 +626,9 @@ function Invoke-DbaDbDataMasking {
                                                             }
                                                         }
 
-                                                        $newValue = Get-DbaRandomizedValue @newValueParams
+                                                        if ($newValueParams) {
+                                                            $newValue = Get-DbaRandomizedValue @newValueParams
+                                                        }
                                                     } catch {
                                                         Stop-Function -Message "Failure" -Target $columnMaskInfo -Continue -ErrorRecord $_
                                                     }
@@ -717,7 +733,18 @@ function Invoke-DbaDbDataMasking {
 
                                                         try {
                                                             $newValueParams = $null
-                                                            if (-not $columnobject.SubType -and $columnobject.ColumnType -in $supportedDataTypes) {
+                                                            if ("$($columnMaskInfo.SubType)" -eq "Shuffle") {
+                                                                # Shuffles the value of this row again, as in the first attempt above
+                                                                $shuffleSourceValue = $data[$i].$indexColumn
+                                                                if ("$shuffleSourceValue".Length -gt 0) {
+                                                                    $newValueParams = @{
+                                                                        RandomizerType    = "Random"
+                                                                        RandomizerSubtype = "Shuffle"
+                                                                        Value             = $shuffleSourceValue
+                                                                        Locale            = $Locale
+                                                                    }
+                                                                }
+                                                            } elseif (-not $columnobject.SubType -and $columnobject.ColumnType -in $supportedDataTypes) {
                                                                 $newValueParams = @{
                                                                     DataType = $columnMaskInfo.SubType
                                                                     Min      = $columnMaskInfo.MinValue
@@ -737,7 +764,9 @@ function Invoke-DbaDbDataMasking {
                                                                 }
                                                             }
 
-                                                            $newValue = Get-DbaRandomizedValue @newValueParams
+                                                            if ($newValueParams) {
+                                                                $newValue = Get-DbaRandomizedValue @newValueParams
+                                                            }
                                                         } catch {
                                                             Stop-Function -Message "Failure" -Target $columnMaskInfo -Continue -ErrorRecord $_
                                                         }
@@ -902,6 +931,14 @@ function Invoke-DbaDbDataMasking {
                                                 }
 
                                                 $newValue = $uniqueData.$($columnobject.Name)
+
+                                                # A shuffle prepares no value for a row without one, which comes back as DBNull. The
+                                                # conversion below would write that as an empty string, so the row is handled below
+                                                # like any other row without a value, which a shuffle leaves NULL. The value another
+                                                # generator prepared stays, even when it was converted to NULL, such as a 0.
+                                                if ($newValue -is [System.DBNull] -and "$($columnobject.SubType)" -eq "Shuffle" -and "$($row.$($columnobject.Name))".Length -eq 0) {
+                                                    $newValue = $null
+                                                }
                                             } elseif ($columnobject.Deterministic) {
                                                 # Check for deterministic value
                                                 if (($null -ne $row.($columnobject.Name)) -and ($row.($columnobject.Name) -ne '')) {
@@ -977,6 +1014,10 @@ function Invoke-DbaDbDataMasking {
                                                 # Setup the new value parameters
                                                 $newValueParams = $null
 
+                                                # A row without a value has nothing to shuffle and keeps no value. It ended up
+                                                # the same way before, after a warning about every such row.
+                                                $shuffleWithoutValue = ("$($columnobject.SubType)" -in "Shuffle", "String", "String2") -and ("$($row.$($columnobject.Name))".Length -eq 0)
+
                                                 if ($null -eq $columnobject.SubType) {
                                                     $newValueParams = @{
                                                         DataType        = $columnobject.ColumnType
@@ -1016,11 +1057,13 @@ function Invoke-DbaDbDataMasking {
                                                 }
 
                                                 # Generate the new value
-                                                try {
-                                                    $newValue = Get-DbaRandomizedValue @newValueParams
-                                                } catch {
-                                                    $maskingErrorFlag = $true
-                                                    Stop-Function -Message "Failure" -Target $columnobject -Continue -ErrorRecord $_
+                                                if (-not $shuffleWithoutValue) {
+                                                    try {
+                                                        $newValue = Get-DbaRandomizedValue @newValueParams
+                                                    } catch {
+                                                        $maskingErrorFlag = $true
+                                                        Stop-Function -Message "Failure" -Target $columnobject -Continue -ErrorRecord $_
+                                                    }
                                                 }
                                             }
 

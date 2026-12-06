@@ -233,6 +233,9 @@ Describe $CommandName -Tag UnitTests {
                 @{ CountryCode = "US"; Name = "National ID"; Value = "123456789"; Expected = $false }
                 @{ CountryCode = "FR"; Name = "National ID"; Value = "1 85 05 78 006 084 36"; Expected = $true }
                 @{ CountryCode = "FR"; Name = "National ID"; Value = "185057800608436"; Expected = $true }
+                # Month 20 is one of the codes INSEE gives when the month of birth is unknown, with a valid key
+                @{ CountryCode = "FR"; Name = "National ID"; Value = "185209910908469"; Expected = $true }
+                @{ CountryCode = "FR"; Name = "National ID"; Value = "1 85 20 99 109 084 69"; Expected = $true }
                 @{ CountryCode = "FR"; Name = "National ID"; Value = "123456789012345678"; Expected = $false }
                 @{ CountryCode = "FR"; Name = "National ID"; Value = "123004567890123"; Expected = $false }
                 @{ CountryCode = "FR"; Name = "National ID"; Value = "123134567890123"; Expected = $false }
@@ -600,6 +603,7 @@ SELECT * INTO dbo.Person3 FROM dbo.Person1;
 
 # Scans with the French and Finnish data patterns only and without known names, so that the result depends on nothing
 # else. The invalid columns hold values with an impossible month or day, which the patterns matched before.
+# FrUnknownMonth holds French numbers with month 20, a code INSEE gives when the month of birth is unknown.
 Describe $CommandName -Tag IntegrationTests {
     BeforeAll {
         # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
@@ -608,9 +612,9 @@ Describe $CommandName -Tag IntegrationTests {
         $nationalIdDb = "dbatoolsci_piinatid_$(Get-Random)"
         $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $nationalIdDb
         $nationalIdSql = @"
-CREATE TABLE dbo.NationalId (Id INT IDENTITY(1,1) NOT NULL, FrValid NVARCHAR(30) NOT NULL, FrInvalidMonth NVARCHAR(30) NOT NULL, FiValid NVARCHAR(20) NOT NULL, FiInvalidDate NVARCHAR(20) NOT NULL);
-INSERT dbo.NationalId (FrValid, FrInvalidMonth, FiValid, FiInvalidDate) VALUES (N'185057800608436', N'123004567890123', N'131052-308T', N'131352-308T');
-INSERT dbo.NationalId (FrValid, FrInvalidMonth, FiValid, FiInvalidDate) VALUES (N'1 85 05 78 006 084 36', N'123134567890123', N'010594Y9032', N'321052-308T');
+CREATE TABLE dbo.NationalId (Id INT IDENTITY(1,1) NOT NULL, FrValid NVARCHAR(30) NOT NULL, FrUnknownMonth NVARCHAR(30) NOT NULL, FrInvalidMonth NVARCHAR(30) NOT NULL, FiValid NVARCHAR(20) NOT NULL, FiInvalidDate NVARCHAR(20) NOT NULL);
+INSERT dbo.NationalId (FrValid, FrUnknownMonth, FrInvalidMonth, FiValid, FiInvalidDate) VALUES (N'185057800608436', N'185209910908469', N'123004567890123', N'131052-308T', N'131352-308T');
+INSERT dbo.NationalId (FrValid, FrUnknownMonth, FrInvalidMonth, FiValid, FiInvalidDate) VALUES (N'1 85 05 78 006 084 36', N'1 85 20 99 109 084 69', N'123134567890123', N'010594Y9032', N'321052-308T');
 "@
         $splatNationalIdTable = @{
             SqlInstance = $TestConfig.InstanceSingle
@@ -659,6 +663,14 @@ INSERT dbo.NationalId (FrValid, FrInvalidMonth, FiValid, FiInvalidDate) VALUES (
             $frResults[0].FoundWith | Should -Be "Pattern"
         }
 
+        It "Finds the French National ID with an unknown month of birth" {
+            $frUnknownResults = @($nationalIdResults | Where-Object Column -eq "FrUnknownMonth")
+            $frUnknownResults.Count | Should -Be 1
+            $frUnknownResults[0].CountryCode | Should -Be "FR"
+            $frUnknownResults[0]."PII-Name" | Should -Be "National ID"
+            $frUnknownResults[0].FoundWith | Should -Be "Pattern"
+        }
+
         It "Finds the Finnish National ID" {
             $fiResults = @($nationalIdResults | Where-Object Column -eq "FiValid")
             $fiResults.Count | Should -Be 1
@@ -675,9 +687,9 @@ INSERT dbo.NationalId (FrValid, FrInvalidMonth, FiValid, FiInvalidDate) VALUES (
             $nationalIdResults | Where-Object Column -eq "FiInvalidDate" | Should -BeNullOrEmpty
         }
 
-        It "Reports only the two valid columns" {
+        It "Reports only the three valid columns" {
             @($nationalIdResults | Where-Object { $null -eq $PSItem }).Count | Should -Be 0
-            $nationalIdResults.Count | Should -Be 2
+            $nationalIdResults.Count | Should -Be 3
         }
     }
 }
