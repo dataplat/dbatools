@@ -555,4 +555,68 @@ Describe $CommandName -Tag IntegrationTests {
             $stripedCopyLeft | Should -BeNullOrEmpty
         }
     }
+
+    Context "Backup files of the same name of two databases with -CopyFile" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The last full backups of two databases are files of the same name in two folders. -CopyFile copies both into
+            # one folder before the first restore.
+            $sameNameDbs = "dbatoolsci_samenamea$random", "dbatoolsci_samenameb$random"
+            $server = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            foreach ($sameNameDb in $sameNameDbs) {
+                $server.Query("CREATE DATABASE [$sameNameDb]")
+                $sameNameFolder = "$backupPath\$sameNameDb"
+                $null = New-Item -Path $sameNameFolder -ItemType Directory
+                $splatSameNameBackup = @{
+                    SqlInstance = $TestConfig.InstanceSingle
+                    Database    = $sameNameDb
+                    Path        = $sameNameFolder
+                    FilePath    = "full.bak"
+                }
+                $null = Backup-DbaDatabase @splatSameNameBackup
+            }
+            $sameNameCopyPath = "$backupPath\samenamecopy$random"
+            $null = New-Item -Path $sameNameCopyPath -ItemType Directory
+            $splatSameNameTest = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $sameNameDbs
+                CopyFile    = $true
+                CopyPath    = $sameNameCopyPath
+            }
+            $sameNameExistingTestDb = "dbatools-testrestore-$($sameNameDbs[0])"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $sameNameTestDbs = $sameNameDbs | ForEach-Object { "dbatools-testrestore-$PSItem" }
+            Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database ($sameNameDbs + $sameNameTestDbs) | Remove-DbaDatabase
+            Remove-Item -Path $sameNameCopyPath -Recurse -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Should restore each database from its own backup" {
+            $sameNameResults = Test-DbaLastBackup @splatSameNameTest
+            $WarnVar | Should -BeNullOrEmpty
+            @($sameNameResults).Count | Should -Be 2
+            ($sameNameResults | Sort-Object Database).RestoreResult | Should -Be @("Success", "Success")
+            ($sameNameResults | Sort-Object Database).DbccResult | Should -Be @("Success", "Success")
+            @(Get-ChildItem -Path $sameNameCopyPath -File) | Should -BeNullOrEmpty
+        }
+
+        It "Should restore the second database when the test database of the first is there already" {
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $sameNameExistingTestDb -EnableException
+            $sameNameSkipResults = Test-DbaLastBackup @splatSameNameTest -WarningAction SilentlyContinue
+            @($WarnVar) | Should -HaveCount 1
+            "$WarnVar" | Should -BeLike "*$sameNameExistingTestDb already exists*"
+            @($sameNameSkipResults).Count | Should -Be 1
+            $sameNameSkipResults.Database | Should -Be $sameNameDbs[1]
+            $sameNameSkipResults.RestoreResult | Should -Be "Success"
+            @(Get-ChildItem -Path $sameNameCopyPath -File) | Should -BeNullOrEmpty
+        }
+    }
 }

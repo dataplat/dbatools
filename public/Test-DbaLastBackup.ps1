@@ -335,6 +335,9 @@ function Test-DbaLastBackup {
         }
 
         $workItems = New-Object System.Collections.Generic.List[hashtable]
+        # Every file that -CopyFile copies gets a name of its own, see the copy below.
+        $copyToken = Get-Random
+        $copyNumber = 0
         $databaseFilters = @()
         $excludeDatabaseFilters = @()
         $hasExactDatabaseFiltersOnly = $true
@@ -697,8 +700,15 @@ function Test-DbaLastBackup {
                                 $remotedestdirectory = $copyPath
                             }
 
-                            $remotedestfile = "$remotedestdirectory\$filename"
-                            $localdestfile = "$copyPath\$filename"
+                            # The files of all databases go to the same folder, and the restores only start when all of them
+                            # are there. Backup files of two databases, or of one database in two folders, can have the same
+                            # name, and the second copy replaced the first: a database was restored from the backup of another,
+                            # or the removal of one copy took the file of another database. So every copy gets a name of its
+                            # own.
+                            $copyNumber++
+                            $stagedFilename = "$copyToken-$copyNumber-$filename"
+                            $remotedestfile = "$remotedestdirectory\$stagedFilename"
+                            $localdestfile = "$copyPath\$stagedFilename"
                             Write-Message -Level Verbose -Message "Destination directory is $destdirectory."
                             Write-Message -Level Verbose -Message "Destination filename is $remotedestfile."
 
