@@ -1,9 +1,7 @@
 name: Check repo size
 on: [pull_request]
 
-permissions:
-  contents: read
-  pull-requests: read
+permissions: {}
 
 concurrency:
   group: reposize-${{ github.ref }}
@@ -13,35 +11,28 @@ jobs:
   clone:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
-
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v1
-      - uses: jwalton/gh-find-current-pr@f3d61b485d2801773f7a07b2aaa3306bd8f8e653 # v1
-        id: findpr
-        with:
-          state: all
-
       - name: Repository size should be less than 125480 KiB
         env:
-          PR: ${{ steps.findpr.outputs.pr }}
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         shell: pwsh
         run: |
-          cd /tmp
-          # Only development: a clone of every branch also counts branches that have nothing to do with this pull request
-          gh repo clone dataplat/dbatools -- --single-branch --branch development
-          cd /tmp/dbatools
-          # gh pr checkout fetches only the branch of the pull request, but it can track that branch only when the fetch
-          # refspec of the clone covers it, which the clone of one branch narrowed to development
-          git config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
-          Write-Output "Checking out $env:PR"
-          gh pr checkout $env:PR
-          # Without the pull request the step would measure development alone and pass
-          if ($LASTEXITCODE -ne 0) {
-            throw "Could not check out pull request $env:PR"
+          if (-not $env:PR_HEAD_SHA) {
+            throw "The pull_request event did not provide a head commit."
           }
-          $objects = git count-objects -v
+          cd $env:RUNNER_TEMP
+          # Only development: a clone of every branch also counts branches that have nothing to do with this pull request
+          git clone --no-checkout --single-branch --branch development "$env:REPOSITORY_URL" dbatools
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not clone development."
+          }
+          # Without the pull request the step would measure development alone and pass
+          git -C dbatools fetch --no-tags origin "$env:PR_HEAD_SHA"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not fetch pull request commit $env:PR_HEAD_SHA."
+          }
+          $objects = git -C dbatools count-objects -v
           $sizepack = $objects | Where-Object { $PSItem -match "size-pack" }
           $size = [int]($sizepack -split " " | Select-Object -Last 1)
           Write-Output "Repo size is $size"
