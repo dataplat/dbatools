@@ -250,4 +250,65 @@ Describe $CommandName -Tag IntegrationTests {
             Test-GroupInFile -Path $storeFiles[2] -GroupName "dbatoolsci-ops" | Should -BeFalse
         }
     }
+
+    Context "Local stores in two files whose names differ only in case" {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Prod.xml and prod.xml are two files only in a case sensitive folder, so the folder is a local one that fsutil
+            # makes case sensitive. Where it cannot, the folder keeps one file and the test is skipped.
+            $caseFolder = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath "RegServerGroupCase-$(Get-Random)"
+            $null = New-Item -Path $caseFolder -ItemType Directory
+            $null = fsutil.exe file setCaseSensitiveInfo $caseFolder enable 2>&1
+            $caseStoreTemplate = Join-Path -Path (Get-Module -Name dbatools | Where-Object ModuleType -eq "Script").ModuleBase -ChildPath "bin\RegSrvr.xml"
+            $caseStoreFiles = foreach ($caseStoreName in "Prod", "prod") {
+                $caseStoreFile = "$caseFolder\$caseStoreName.xml"
+                Copy-Item -Path $caseStoreTemplate -Destination $caseStoreFile
+                $caseStoreFile
+            }
+            $caseSensitiveFolder = @(Get-ChildItem -Path $caseFolder -File).Count -eq 2
+            if ($caseSensitiveFolder) {
+                # One store per file with a group of the same name, so the two groups have the same URN.
+                $caseStoreClass = [Microsoft.SqlServer.Management.RegisteredServers.RegisteredServersStore]
+                $caseGroups = foreach ($caseStoreFile in $caseStoreFiles) {
+                    $caseStore = $caseStoreClass::InitializeLocalRegisteredServersStore($caseStoreFile)
+                    $caseGroup = New-Object -TypeName Microsoft.SqlServer.Management.RegisteredServers.ServerGroup -ArgumentList $caseStore.DatabaseEngineServerGroup, "dbatoolsci-ops"
+                    $caseGroup.Create()
+                    $caseGroup
+                }
+            }
+
+            function Test-GroupInCaseFile {
+                param (
+                    [string]$Path,
+                    [string]$GroupName
+                )
+                (Get-Content -Path $Path -Raw) -cmatch ">$([regex]::Escape($GroupName))</RegisteredServers:Name>"
+            }
+
+            # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            Remove-Item -Path $caseFolder -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        It "Drops the group of the same name in both files" {
+            if (-not $caseSensitiveFolder) {
+                Set-ItResult -Skipped -Because "the temp folder cannot be made case sensitive on this computer"
+                return
+            }
+            Test-GroupInCaseFile -Path $caseStoreFiles[0] -GroupName "dbatoolsci-ops" | Should -BeTrue
+            Test-GroupInCaseFile -Path $caseStoreFiles[1] -GroupName "dbatoolsci-ops" | Should -BeTrue
+
+            $caseFileResults = Remove-DbaRegServerGroup -InputObject $caseGroups
+            $WarnVar | Should -BeNullOrEmpty
+            @($caseFileResults).Count | Should -Be 2
+            $caseFileResults.Status | Should -Be @("Dropped", "Dropped")
+            Test-GroupInCaseFile -Path $caseStoreFiles[0] -GroupName "dbatoolsci-ops" | Should -BeFalse
+            Test-GroupInCaseFile -Path $caseStoreFiles[1] -GroupName "dbatoolsci-ops" | Should -BeFalse
+        }
+    }
 }

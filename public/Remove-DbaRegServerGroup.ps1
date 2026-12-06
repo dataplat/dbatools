@@ -122,17 +122,19 @@ function Remove-DbaRegServerGroup {
                 # told apart by their store as well: the instance, or the file that the store of a local group reads. And
                 # by the exact name, because a case sensitive server and a local store keep groups whose names differ only
                 # in case.
+                # The keys are compared exactly. The name of an instance ignores case, so it goes in lower case. The path of
+                # a file keeps its case: on a case sensitive file system Prod.xml and prod.xml are two files.
                 if ($regservergroup.ID) {
-                    $storeKey = $target
+                    $storeKey = "instance:" + "$target".ToLowerInvariant()
                 } else {
                     $groupStore = $regservergroup
                     while ($groupStore -and $groupStore -isnot [Microsoft.SqlServer.Management.RegisteredServers.RegisteredServersStore]) {
                         $groupStore = $groupStore.Parent
                     }
-                    $storeKey = "$($groupStore.DomainInstanceName)"
+                    $storeKey = "file:" + "$($groupStore.DomainInstanceName)"
                 }
                 $groupUrn = "$($regservergroup.Urn)"
-                $droppedWith = @($droppedGroups | Where-Object { $PSItem.StoreKey -eq $storeKey -and ($groupUrn -ceq $PSItem.Urn -or $groupUrn.StartsWith("$($PSItem.Urn)/", [System.StringComparison]::Ordinal)) })[0]
+                $droppedWith = @($droppedGroups | Where-Object { $PSItem.StoreKey -ceq $storeKey -and ($groupUrn -ceq $PSItem.Urn -or $groupUrn.StartsWith("$($PSItem.Urn)/", [System.StringComparison]::Ordinal)) })[0]
 
                 if ($droppedWith) {
                     Write-Message -Level Verbose -Message "Group $($regservergroup.Name) on $target was dropped together with group $($droppedWith.Name)."
