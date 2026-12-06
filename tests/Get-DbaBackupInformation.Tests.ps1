@@ -398,5 +398,29 @@ Describe $CommandName -Tag IntegrationTests {
         It "Throws for that subfolder with -EnableException" {
             { Get-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -Path $subfolderRoot -EnableException } | Should -Throw
         }
+
+        It "Reads the backups of the folder and of the other subfolder with -MaintenanceSolution as well" {
+            $splatMaintenance = @{
+                SqlInstance         = $TestConfig.InstanceSingle
+                Path                = $subfolderRoot
+                MaintenanceSolution = $true
+                WarningAction       = "SilentlyContinue"
+            }
+            $results = Get-DbaBackupInformation @splatMaintenance
+            ($results.FullName -join " ") | Should -BeLike "*root.bak*"
+            ($results.FullName -join " ") | Should -BeLike "*subfolder.bak*"
+            @($WarnVar) | Should -HaveCount 1
+            "$WarnVar" | Should -BeLike "*cannot access*a_gone*"
+        }
+
+        It "Throws for that subfolder with -MaintenanceSolution and -EnableException" {
+            $splatMaintenanceStrict = @{
+                SqlInstance         = $TestConfig.InstanceSingle
+                Path                = $subfolderRoot
+                MaintenanceSolution = $true
+                EnableException     = $true
+            }
+            { Get-DbaBackupInformation @splatMaintenanceStrict } | Should -Throw
+        }
     }
 }

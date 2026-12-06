@@ -283,7 +283,15 @@ function Get-DbaBackupInformation {
                         } else {
                             Write-Message -Level Verbose -Message "OLA - Getting folder contents"
                             try {
-                                $Files += Get-XpDirTreeRestoreFile -Path $f -SqlInstance $server -NoRecurse:$NoXpDirRecurse
+                                # The -EnableException of the caller, as for any other folder below: a subfolder that
+                                # cannot be listed throws with it and warns without it, while the others are read.
+                                $splatMaintenanceXpDirTree = @{
+                                    Path            = $f
+                                    SqlInstance     = $server
+                                    NoRecurse       = $NoXpDirRecurse
+                                    EnableException = $EnableException
+                                }
+                                $Files += Get-XpDirTreeRestoreFile @splatMaintenanceXpDirTree
                             } catch {
                                 Stop-Function -Message "Failure on $($server.Name)" -ErrorRecord $PSItem -Target $server.Name -Continue
                             }
