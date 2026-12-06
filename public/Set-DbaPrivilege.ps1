@@ -136,23 +136,6 @@ function Test-PrivilegeLineHasSid ([string] $Line, [string] $Sid) {
                         $remotingTestResult = Test-PSRemoting -ComputerName $Computer
                     }
                     if ($remotingTestResult) {
-                        Write-Message -Level Verbose -Message "Exporting Privileges on $Computer"
-                        # A random token keeps this invocation's secedit cfg/db/jfm files from colliding with
-                        # (or being deleted by) another concurrent Set-DbaPrivilege run against the same computer.
-                        $seceditRunToken = Get-Random
-                        $exportPrivilegesScriptBlock = {
-                            param ($ExportRunToken)
-                            $temp = ([System.IO.Path]::GetTempPath()).TrimEnd(""); secedit /export /cfg $temp\secpolByDbatools-$ExportRunToken.cfg > $NULL;
-                        }
-                        $splatExportPrivileges = @{
-                            Raw          = $true
-                            ComputerName = $computer
-                            Credential   = $Credential
-                            ArgumentList = $seceditRunToken
-                            ScriptBlock  = $exportPrivilegesScriptBlock
-                        }
-                        Invoke-Command2 @splatExportPrivileges
-
                         $SQLServiceAccounts = @()
                         $SQLPerServiceSIDs = @()
                         if (Test-Bound 'User') {
@@ -176,6 +159,25 @@ function Test-PrivilegeLineHasSid ([string] $Line, [string] $Sid) {
                         $SQLServiceAccounts = @($SQLServiceAccounts | Select-Object -Unique)
                         $SQLPerServiceSIDs = @($SQLPerServiceSIDs | Select-Object -Unique)
                         if ($SQLServiceAccounts.count -ge 1) {
+                            # The export comes after the accounts are known, because the policy file is removed only below,
+                            # after the privileges are set: an export for a computer without accounts would stay in temp.
+                            Write-Message -Level Verbose -Message "Exporting Privileges on $Computer"
+                            # A random token keeps this invocation's secedit cfg/db/jfm files from colliding with
+                            # (or being deleted by) another concurrent Set-DbaPrivilege run against the same computer.
+                            $seceditRunToken = Get-Random
+                            $exportPrivilegesScriptBlock = {
+                                param ($ExportRunToken)
+                                $temp = ([System.IO.Path]::GetTempPath()).TrimEnd(""); secedit /export /cfg $temp\secpolByDbatools-$ExportRunToken.cfg > $NULL;
+                            }
+                            $splatExportPrivileges = @{
+                                Raw          = $true
+                                ComputerName = $computer
+                                Credential   = $Credential
+                                ArgumentList = $seceditRunToken
+                                ScriptBlock  = $exportPrivilegesScriptBlock
+                            }
+                            Invoke-Command2 @splatExportPrivileges
+
                             Write-Message -Level Verbose -Message "Setting Privileges on $Computer"
                             $setPrivilegesScriptBlock = {
                                 [CmdletBinding()]
@@ -384,13 +386,15 @@ function Test-PrivilegeLineHasSid ([string] $Line, [string] $Sid) {
                             }
                             Invoke-Command2 @splatRemoveSecpolFile
                         } else {
-                            Write-Message -Level Warning -Message "No SQL Service Accounts found on $Computer"
+                            Stop-Function -Message "No SQL Service Accounts found on $Computer" -Target $computer -Continue
                         }
                     } else {
+                        # Stop-Function, not a warning, so that -EnableException throws: nothing was set on this computer.
+                        # Under -EnableException the catch below passes the message on.
                         if ($Credential) {
-                            Write-Message -Level Warning -Message "Failed to connect to $Computer"
+                            Stop-Function -Message "Failed to connect to $Computer" -Target $computer -Continue
                         } else {
-                            Write-Message -Level Warning -Message "Failed to connect to $Computer. If this session itself runs in a remote session (for example via WinRM or Ansible), its network logon cannot authenticate to $Computer (double hop). Pass -Credential or connect with an authentication that supports delegation, like CredSSP."
+                            Stop-Function -Message "Failed to connect to $Computer. If this session itself runs in a remote session (for example via WinRM or Ansible), its network logon cannot authenticate to $Computer (double hop). Pass -Credential or connect with an authentication that supports delegation, like CredSSP." -Target $computer -Continue
                         }
                     }
                 } catch {
