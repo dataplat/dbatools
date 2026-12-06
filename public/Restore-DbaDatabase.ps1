@@ -959,6 +959,15 @@ function Restore-DbaDatabase {
                         Stop-Function -Message "The pages to restore belong to $foreignDatabases, but the backups are of $DatabaseName. Pass the suspect pages and the backups of one database" -Target $DatabaseName
                         return
                     }
+                    # The pages of Get-DbaSuspectPage name their instance as well. A database of the same name on another
+                    # instance, a copy on a staging instance for example, has its damage on other pages. Both sides are the
+                    # name SMO gives the server itself, so they agree however the instance was named on the way in.
+                    $foreignInstancePages = @($PageRestore | Where-Object { $PSItem.SqlInstance -and "$($PSItem.SqlInstance)" -ne $RestoreInstance.DomainInstanceName })
+                    if ($foreignInstancePages) {
+                        $foreignInstances = ($foreignInstancePages | ForEach-Object { "$($PSItem.SqlInstance)" } | Sort-Object -Unique) -join ", "
+                        Stop-Function -Message "The pages to restore were listed on $foreignInstances, but the restore goes to $($RestoreInstance.DomainInstanceName). Pass the suspect pages of the instance that is restored" -Target $DatabaseName
+                        return
+                    }
                 }
             }
             Write-Message -Message "Passing in to restore" -Level Verbose

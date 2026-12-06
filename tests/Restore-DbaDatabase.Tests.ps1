@@ -1026,6 +1026,29 @@ INSERT dbo.Customers (Name) SELECT TOP (1000) REPLICATE(N'x', 100) FROM sys.all_
             (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $otherDbName).Status | Should -Be "Normal"
         }
 
+        It "Refuses the pages of a database of the same name on another instance before it takes a tail-log backup" {
+            # The suspect pages of a database of the same name on a staging instance, piped with the backups of this one.
+            # The database name matches, only the instance does not.
+            $stagingPages = @($suspectPage | Select-Object -Property *)
+            foreach ($stagingPage in $stagingPages) {
+                $stagingPage.SqlInstance = "dbatoolsci-staging\STAGING"
+            }
+            $filesBefore = @((Get-ChildItem -Path $pageBackupPath -File).Name)
+            $splatStagingPages = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                PageRestore           = $stagingPages
+                PageRestoreTailFolder = $pageBackupPath
+                TrustDbBackupHistory  = $true
+                WarningAction         = "SilentlyContinue"
+            }
+            $stagingResult = Get-DbaDbBackupHistory -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Last | Restore-DbaDatabase @splatStagingPages
+
+            $stagingResult | Should -BeNullOrEmpty
+            @($WarnVar | Where-Object { "$PSItem" -like "*were listed on dbatoolsci-staging\STAGING, but the restore goes to*" }) | Should -HaveCount 1
+            @(Get-ChildItem -Path $pageBackupPath -File | Where-Object Name -notin $filesBefore) | Should -BeNullOrEmpty
+            (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName).Status | Should -Be "Normal"
+        }
+
         Context "Backup history that an earlier test verified, with a backup file gone since" {
             BeforeAll {
                 $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
