@@ -2790,7 +2790,8 @@ SELECT CONVERT(VARCHAR(514), CAST(LOGINPROPERTY(N'$cu12LoginName', 'PasswordHash
             $saNameQuery = "SELECT name FROM sys.server_principals WHERE principal_id = 1"
             $sourceSaName = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query $saNameQuery).name
             $destSaName = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $saNameQuery).name
-            $renamedSaName = "dbatoolsci_sa_$(Get-Random)"
+            # An apostrophe and a closing bracket, so the renames below have to quote the name to get it through.
+            $renamedSaName = "dbatoolsci_sa_O'Brien]_$(Get-Random)"
 
             # The login exists on both instances, so without -Force the copy skips it.
             $skippedLoginName = "dbatoolsci_saskip_$(Get-Random)"
@@ -2799,18 +2800,31 @@ CREATE LOGIN [$skippedLoginName] WITH PASSWORD = N'dbatools.IO_$(Get-Random)', C
 "@
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Query $createSkippedLogin
 
+            # Gives sa (principal 1) the name @NewName, whatever its name is now. The new name is a parameter and both names
+            # go through QUOTENAME, so a name with an apostrophe or a bracket gets through, also the one sa had before.
+            $renameSaQuery = @"
+DECLARE @saName sysname = (SELECT name FROM sys.server_principals WHERE principal_id = 1);
+DECLARE @renameSa nvarchar(max) = N'ALTER LOGIN ' + QUOTENAME(@saName) + N' WITH NAME = ' + QUOTENAME(@NewName);
+IF @saName <> @NewName EXEC (@renameSa);
+"@
             # Puts the sa of the destination back under its name.
-            $restoreSaQuery = @"
-DECLARE @saName sysname = (SELECT name FROM sys.server_principals WHERE principal_id = 1);
-DECLARE @renameSa nvarchar(max) = N'ALTER LOGIN ' + QUOTENAME(@saName) + N' WITH NAME = [$destSaName]';
-IF @saName <> N'$destSaName' EXEC (@renameSa);
-"@
+            $splatRestoreSa = @{
+                SqlInstance     = $TestConfig.InstanceCopy2
+                Query           = $renameSaQuery
+                SqlParameter    = @{
+                    NewName = $destSaName
+                }
+                EnableException = $true
+            }
             # Puts the sa of the source back under its name.
-            $restoreSourceSaQuery = @"
-DECLARE @saName sysname = (SELECT name FROM sys.server_principals WHERE principal_id = 1);
-DECLARE @renameSa nvarchar(max) = N'ALTER LOGIN ' + QUOTENAME(@saName) + N' WITH NAME = [$sourceSaName]';
-IF @saName <> N'$sourceSaName' EXEC (@renameSa);
-"@
+            $splatRestoreSourceSa = @{
+                SqlInstance     = $TestConfig.InstanceCopy1
+                Query           = $renameSaQuery
+                SqlParameter    = @{
+                    NewName = $sourceSaName
+                }
+                EnableException = $true
+            }
             $splatSaSync = @{
                 Source      = $TestConfig.InstanceCopy1
                 Destination = $TestConfig.InstanceCopy2
@@ -2824,7 +2838,7 @@ IF @saName <> N'$sourceSaName' EXEC (@renameSa);
         AfterAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
-            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $restoreSaQuery
+            $null = Invoke-DbaQuery @splatRestoreSa
             $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Login $skippedLoginName -Force
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
@@ -2832,14 +2846,23 @@ IF @saName <> N'$sourceSaName' EXEC (@renameSa);
 
         It "renames sa on the destination also when every login is skipped" {
             try {
-                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query "ALTER LOGIN [$destSaName] WITH NAME = [$renamedSaName]" -EnableException
+                $splatRenameDestSa = @{
+                    SqlInstance     = $TestConfig.InstanceCopy2
+                    Query           = $renameSaQuery
+                    SqlParameter    = @{
+                        NewName = $renamedSaName
+                    }
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatRenameDestSa
+                (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $saNameQuery).name | Should -Be $renamedSaName
 
                 $resultsSaSync = Copy-DbaLogin @splatSaSync
                 $resultsSaSync.Status | Should -Be "Skipped"
                 $WarnVar | Should -BeNullOrEmpty
                 (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $saNameQuery).name | Should -Be $sourceSaName
             } finally {
-                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $restoreSaQuery -EnableException
+                $null = Invoke-DbaQuery @splatRestoreSa
             }
         }
 
@@ -2852,7 +2875,10 @@ IF @saName <> N'$sourceSaName' EXEC (@renameSa);
             try {
                 $splatRenameSourceSa = @{
                     SqlInstance     = $TestConfig.InstanceCopy1
-                    Query           = "ALTER LOGIN [$sourceSaName] WITH NAME = [$blockedSourceSaName]"
+                    Query           = $renameSaQuery
+                    SqlParameter    = @{
+                        NewName = $blockedSourceSaName
+                    }
                     EnableException = $true
                 }
                 $null = Invoke-DbaQuery @splatRenameSourceSa
@@ -2868,11 +2894,6 @@ IF @saName <> N'$sourceSaName' EXEC (@renameSa);
                 $resultsSaBlocked.Status | Should -Be "Skipped"
                 $WarnVar | Should -Match "Could not change sa username to match source"
             } finally {
-                $splatRestoreSourceSa = @{
-                    SqlInstance     = $TestConfig.InstanceCopy1
-                    Query           = $restoreSourceSaQuery
-                    EnableException = $true
-                }
                 $null = Invoke-DbaQuery @splatRestoreSourceSa
                 if ($blockerCreated) {
                     $splatDropBlocker = @{
@@ -2882,7 +2903,7 @@ IF @saName <> N'$sourceSaName' EXEC (@renameSa);
                     }
                     $null = Invoke-DbaQuery @splatDropBlocker
                 }
-                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $restoreSaQuery -EnableException
+                $null = Invoke-DbaQuery @splatRestoreSa
             }
         }
 
@@ -2896,7 +2917,10 @@ IF @saName <> N'$sourceSaName' EXEC (@renameSa);
             try {
                 $splatRenameSourceSa = @{
                     SqlInstance     = $TestConfig.InstanceCopy1
-                    Query           = "ALTER LOGIN [$sourceSaName] WITH NAME = [$renamedSourceSaName]"
+                    Query           = $renameSaQuery
+                    SqlParameter    = @{
+                        NewName = $renamedSourceSaName
+                    }
                     EnableException = $true
                 }
                 $null = Invoke-DbaQuery @splatRenameSourceSa
@@ -2939,18 +2963,8 @@ IF @saName <> N'$sourceSaName' EXEC (@renameSa);
                 (Get-DbaDatabase -SqlInstance $TestConfig.InstanceCopy2 -Database $ownerObjectName).Owner | Should -Be $renamedSourceSaName
                 (Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $ownerObjectName).OwnerLoginName | Should -Be $renamedSourceSaName
             } finally {
-                $splatRestoreSourceSa = @{
-                    SqlInstance     = $TestConfig.InstanceCopy1
-                    Query           = $restoreSourceSaQuery
-                    EnableException = $true
-                }
                 $null = Invoke-DbaQuery @splatRestoreSourceSa
-                $splatRestoreDestSa = @{
-                    SqlInstance     = $TestConfig.InstanceCopy2
-                    Query           = $restoreSaQuery
-                    EnableException = $true
-                }
-                $null = Invoke-DbaQuery @splatRestoreDestSa
+                $null = Invoke-DbaQuery @splatRestoreSa
                 $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $ownerObjectName | Remove-DbaAgentJob -EnableException
                 $null = Get-DbaDatabase -SqlInstance $TestConfig.InstanceCopy2 -Database $ownerObjectName | Remove-DbaDatabase -EnableException
                 $null = Get-DbaLogin -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Login $ownerLoginName | Remove-DbaLogin -Force -EnableException
