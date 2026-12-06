@@ -28,7 +28,7 @@ jobs:
             throw "Could not clone development."
           }
           # Without the pull request the step would measure development alone and pass
-          git -C dbatools fetch --no-tags origin "$env:PR_HEAD_SHA"
+          git -C dbatools -c fetch.unpackLimit=1 fetch --no-tags origin "$env:PR_HEAD_SHA"
           if ($LASTEXITCODE -ne 0) {
             throw "Could not fetch pull request commit $env:PR_HEAD_SHA."
           }
