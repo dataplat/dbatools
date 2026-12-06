@@ -114,12 +114,16 @@ Describe $CommandName -Tag UnitTests {
         }
 
         Context "Reading the default known names" {
-            It "finds the column name <ColumnName> with a non-ASCII letter as <Expected>" -ForEach @(
-                # Built from code points, so that the test file itself stays ASCII for Windows PowerShell
-                @{ ColumnName = "K$([char]0x00F6)n"; Expected = "Gender" }
-                @{ ColumnName = "F$([char]0x00F6)rnamn"; Expected = "First name" }
-                @{ ColumnName = "F$([char]0x00F8)dselsnummer"; Expected = "National ID" }
-            ) {
+            BeforeDiscovery {
+                $nonAsciiKnownNameCases = @(
+                    # Built from code points, so that the test file itself stays ASCII for Windows PowerShell
+                    @{ ColumnName = "K$([char]0x00F6)n"; Expected = "Gender" }
+                    @{ ColumnName = "F$([char]0x00F6)rnamn"; Expected = "First name" }
+                    @{ ColumnName = "F$([char]0x00F8)dselsnummer"; Expected = "National ID" }
+                )
+            }
+
+            It "finds the column name <ColumnName> with a non-ASCII letter as <Expected>" -ForEach $nonAsciiKnownNameCases {
                 $mockServer = [PSCustomObject]@{
                     ComputerName       = "sql1"
                     ServiceName        = "MSSQLSERVER"
@@ -163,6 +167,90 @@ Describe $CommandName -Tag UnitTests {
     Context "Default rule files" {
         # The scan matches column names with -match against every known-name pattern, and sampled values against
         # every data pattern. These tests do the same on synthetic values only.
+        BeforeDiscovery {
+            $nordicKnownNameCases = @(
+                @{ ColumnName = "Personnummer"; Expected = "National ID" }
+                @{ ColumnName = "Samordningsnummer"; Expected = "National ID" }
+                @{ ColumnName = "Fodselsnummer"; Expected = "National ID" }
+                @{ ColumnName = "CprNr"; Expected = "National ID" }
+                @{ ColumnName = "Henkilotunnus"; Expected = "National ID" }
+                @{ ColumnName = "Fornamn"; Expected = "First name" }
+                @{ ColumnName = "Fornavn"; Expected = "First name" }
+                @{ ColumnName = "Etunimi"; Expected = "First name" }
+                @{ ColumnName = "Efternamn"; Expected = "Last name" }
+                @{ ColumnName = "Etternavn"; Expected = "Last name" }
+                @{ ColumnName = "Sukunimi"; Expected = "Last name" }
+                @{ ColumnName = "Fodelsedatum"; Expected = "Date" }
+                @{ ColumnName = "Fodselsdato"; Expected = "Date" }
+                @{ ColumnName = "Syntymaaika"; Expected = "Date" }
+                @{ ColumnName = "KundEpost"; Expected = "E-mail" }
+                @{ ColumnName = "Sahkoposti"; Expected = "E-mail" }
+                @{ ColumnName = "Telefon"; Expected = "Phone" }
+                @{ ColumnName = "Puhelin"; Expected = "Phone" }
+                @{ ColumnName = "Postnummer"; Expected = "Zipcode" }
+                @{ ColumnName = "Postinumero"; Expected = "Zipcode" }
+                @{ ColumnName = "Osoite"; Expected = "Address" }
+                @{ ColumnName = "Postort"; Expected = "City" }
+                @{ ColumnName = "Medborgarskap"; Expected = "Nationality" }
+                @{ ColumnName = "Sukupuoli"; Expected = "Gender" }
+                @{ ColumnName = "Kon"; Expected = "Gender" }
+                @{ ColumnName = "Koen"; Expected = "Gender" }
+                @{ ColumnName = "Kjonn"; Expected = "Gender" }
+                # Built from code points, so that the test file itself stays ASCII for Windows PowerShell
+                @{ ColumnName = "K$([char]0x00F6)n"; Expected = "Gender" }
+                @{ ColumnName = "K$([char]0x00F8)n"; Expected = "Gender" }
+                @{ ColumnName = "F$([char]0x00F6)rnamn"; Expected = "First name" }
+                @{ ColumnName = "F$([char]0x00F8)dselsnummer"; Expected = "National ID" }
+                @{ ColumnName = "Henkil$([char]0x00F6)tunnus"; Expected = "National ID" }
+                @{ ColumnName = "S$([char]0x00E4)hk$([char]0x00F6)posti"; Expected = "E-mail" }
+            )
+
+            $notKnownNameCases = @(
+                @{ ColumnName = "Reposted"; NotExpected = "E-mail" }
+                @{ ColumnName = "Konto"; NotExpected = "Gender" }
+                @{ ColumnName = "Ikon"; NotExpected = "Gender" }
+                @{ ColumnName = "CprStatus"; NotExpected = "National ID" }
+                @{ ColumnName = "Hetupdate"; NotExpected = "National ID" }
+                @{ ColumnName = "Kontakt"; NotExpected = "Gender" }
+                @{ ColumnName = "KonId"; NotExpected = "Gender" }
+            )
+
+            $patternCases = @(
+                @{ CountryCode = "SE"; Name = "National ID"; Value = "121212-1212"; Expected = $true }
+                @{ CountryCode = "SE"; Name = "National ID"; Value = "19121212-1212"; Expected = $true }
+                @{ CountryCode = "SE"; Name = "National ID"; Value = "191212121212"; Expected = $true }
+                @{ CountryCode = "SE"; Name = "National ID"; Value = "121272-1219"; Expected = $true }
+                @{ CountryCode = "SE"; Name = "National ID"; Value = "0701234567"; Expected = $false }
+                @{ CountryCode = "SE"; Name = "National ID"; Value = "20231301-1234"; Expected = $false }
+                @{ CountryCode = "FI"; Name = "National ID"; Value = "131052-308T"; Expected = $true }
+                @{ CountryCode = "FI"; Name = "National ID"; Value = "010594Y9032"; Expected = $true }
+                @{ CountryCode = "FI"; Name = "National ID"; Value = "01,594-9032"; Expected = $false }
+                @{ CountryCode = "FI"; Name = "National ID"; Value = "131352-308T"; Expected = $false }
+                @{ CountryCode = "FI"; Name = "National ID"; Value = "321052-308T"; Expected = $false }
+                @{ CountryCode = "FI"; Name = "National ID"; Value = "001052-308T"; Expected = $false }
+                @{ CountryCode = "FI"; Name = "National ID"; Value = "130052-308T"; Expected = $false }
+                @{ CountryCode = "US"; Name = "National ID"; Value = "123-45-6789"; Expected = $true }
+                @{ CountryCode = "US"; Name = "National ID"; Value = "123456789"; Expected = $false }
+                @{ CountryCode = "FR"; Name = "National ID"; Value = "1 85 05 78 006 084 36"; Expected = $true }
+                @{ CountryCode = "FR"; Name = "National ID"; Value = "185057800608436"; Expected = $true }
+                @{ CountryCode = "FR"; Name = "National ID"; Value = "123456789012345678"; Expected = $false }
+                @{ CountryCode = "FR"; Name = "National ID"; Value = "123004567890123"; Expected = $false }
+                @{ CountryCode = "FR"; Name = "National ID"; Value = "123134567890123"; Expected = $false }
+                @{ CountryCode = "FR"; Name = "National ID"; Value = "1 23 13 45 678 901 23"; Expected = $false }
+                @{ CountryCode = "PL"; Name = "National ID"; Value = "44051401359"; Expected = $true }
+                @{ CountryCode = "PL"; Name = "National ID"; Value = "02270803628"; Expected = $true }
+                @{ CountryCode = "PL"; Name = "National ID"; Value = "44135401359"; Expected = $false }
+                @{ CountryCode = "PL"; Name = "National ID"; Value = "12340567890123"; Expected = $false }
+                @{ CountryCode = "DE"; Name = "Zipcode"; Value = "10115"; Expected = $true }
+                @{ CountryCode = "DE"; Name = "Zipcode"; Value = "Order 12345 shipped"; Expected = $false }
+                @{ CountryCode = "All"; Name = "Creditcard"; Value = "4111111111111111"; Expected = $true }
+                @{ CountryCode = "All"; Name = "Creditcard"; Value = "5555555555554444"; Expected = $true }
+                @{ CountryCode = "All"; Name = "Creditcard"; Value = "30569309025904"; Expected = $true }
+                @{ CountryCode = "All"; Name = "IBAN Number"; Value = "SE45 5000 0000 0583 9825 7466"; Expected = $true }
+                @{ CountryCode = "All"; Name = "Website"; Value = "https://example.com/page"; Expected = $true }
+            )
+        }
+
         BeforeAll {
             $moduleBase = (Get-Module -Name $ModuleName | Where-Object ModuleType -eq "Script" | Select-Object -First 1).ModuleBase
             $dataMaskingPath = Join-Path -Path $moduleBase -ChildPath "bin\datamasking"
@@ -210,84 +298,15 @@ Describe $CommandName -Tag UnitTests {
             $patterns | Where-Object { $PSItem.CountryCode -cnotmatch "^([A-Z]{2}|All)$" -and $PSItem.CountryCode -ne "UK" } | Should -BeNullOrEmpty
         }
 
-        It "finds the Nordic column name <ColumnName> as <Expected>" -ForEach @(
-            @{ ColumnName = "Personnummer"; Expected = "National ID" }
-            @{ ColumnName = "Samordningsnummer"; Expected = "National ID" }
-            @{ ColumnName = "Fodselsnummer"; Expected = "National ID" }
-            @{ ColumnName = "CprNr"; Expected = "National ID" }
-            @{ ColumnName = "Henkilotunnus"; Expected = "National ID" }
-            @{ ColumnName = "Fornamn"; Expected = "First name" }
-            @{ ColumnName = "Fornavn"; Expected = "First name" }
-            @{ ColumnName = "Etunimi"; Expected = "First name" }
-            @{ ColumnName = "Efternamn"; Expected = "Last name" }
-            @{ ColumnName = "Etternavn"; Expected = "Last name" }
-            @{ ColumnName = "Sukunimi"; Expected = "Last name" }
-            @{ ColumnName = "Fodelsedatum"; Expected = "Date" }
-            @{ ColumnName = "Fodselsdato"; Expected = "Date" }
-            @{ ColumnName = "Syntymaaika"; Expected = "Date" }
-            @{ ColumnName = "KundEpost"; Expected = "E-mail" }
-            @{ ColumnName = "Sahkoposti"; Expected = "E-mail" }
-            @{ ColumnName = "Telefon"; Expected = "Phone" }
-            @{ ColumnName = "Puhelin"; Expected = "Phone" }
-            @{ ColumnName = "Postnummer"; Expected = "Zipcode" }
-            @{ ColumnName = "Postinumero"; Expected = "Zipcode" }
-            @{ ColumnName = "Osoite"; Expected = "Address" }
-            @{ ColumnName = "Postort"; Expected = "City" }
-            @{ ColumnName = "Medborgarskap"; Expected = "Nationality" }
-            @{ ColumnName = "Sukupuoli"; Expected = "Gender" }
-            @{ ColumnName = "Kon"; Expected = "Gender" }
-            @{ ColumnName = "Koen"; Expected = "Gender" }
-            @{ ColumnName = "Kjonn"; Expected = "Gender" }
-            # Built from code points, so that the test file itself stays ASCII for Windows PowerShell
-            @{ ColumnName = "K$([char]0x00F6)n"; Expected = "Gender" }
-            @{ ColumnName = "K$([char]0x00F8)n"; Expected = "Gender" }
-            @{ ColumnName = "F$([char]0x00F6)rnamn"; Expected = "First name" }
-            @{ ColumnName = "F$([char]0x00F8)dselsnummer"; Expected = "National ID" }
-            @{ ColumnName = "Henkil$([char]0x00F6)tunnus"; Expected = "National ID" }
-            @{ ColumnName = "S$([char]0x00E4)hk$([char]0x00F6)posti"; Expected = "E-mail" }
-        ) {
+        It "finds the Nordic column name <ColumnName> as <Expected>" -ForEach $nordicKnownNameCases {
             Get-KnownNameMatch -ColumnName $ColumnName | Should -Contain $Expected
         }
 
-        It "does not find <ColumnName> as <NotExpected>" -ForEach @(
-            @{ ColumnName = "Reposted"; NotExpected = "E-mail" }
-            @{ ColumnName = "Konto"; NotExpected = "Gender" }
-            @{ ColumnName = "Ikon"; NotExpected = "Gender" }
-            @{ ColumnName = "CprStatus"; NotExpected = "National ID" }
-            @{ ColumnName = "Hetupdate"; NotExpected = "National ID" }
-            @{ ColumnName = "Kontakt"; NotExpected = "Gender" }
-            @{ ColumnName = "KonId"; NotExpected = "Gender" }
-        ) {
+        It "does not find <ColumnName> as <NotExpected>" -ForEach $notKnownNameCases {
             Get-KnownNameMatch -ColumnName $ColumnName | Should -Not -Contain $NotExpected
         }
 
-        It "matches <Value> with the <CountryCode> <Name> pattern: <Expected>" -ForEach @(
-            @{ CountryCode = "SE"; Name = "National ID"; Value = "121212-1212"; Expected = $true }
-            @{ CountryCode = "SE"; Name = "National ID"; Value = "19121212-1212"; Expected = $true }
-            @{ CountryCode = "SE"; Name = "National ID"; Value = "191212121212"; Expected = $true }
-            @{ CountryCode = "SE"; Name = "National ID"; Value = "121272-1219"; Expected = $true }
-            @{ CountryCode = "SE"; Name = "National ID"; Value = "0701234567"; Expected = $false }
-            @{ CountryCode = "SE"; Name = "National ID"; Value = "20231301-1234"; Expected = $false }
-            @{ CountryCode = "FI"; Name = "National ID"; Value = "131052-308T"; Expected = $true }
-            @{ CountryCode = "FI"; Name = "National ID"; Value = "010594Y9032"; Expected = $true }
-            @{ CountryCode = "FI"; Name = "National ID"; Value = "01,594-9032"; Expected = $false }
-            @{ CountryCode = "US"; Name = "National ID"; Value = "123-45-6789"; Expected = $true }
-            @{ CountryCode = "US"; Name = "National ID"; Value = "123456789"; Expected = $false }
-            @{ CountryCode = "FR"; Name = "National ID"; Value = "1 85 05 78 006 084 36"; Expected = $true }
-            @{ CountryCode = "FR"; Name = "National ID"; Value = "185057800608436"; Expected = $true }
-            @{ CountryCode = "FR"; Name = "National ID"; Value = "123456789012345678"; Expected = $false }
-            @{ CountryCode = "PL"; Name = "National ID"; Value = "44051401359"; Expected = $true }
-            @{ CountryCode = "PL"; Name = "National ID"; Value = "02270803628"; Expected = $true }
-            @{ CountryCode = "PL"; Name = "National ID"; Value = "44135401359"; Expected = $false }
-            @{ CountryCode = "PL"; Name = "National ID"; Value = "12340567890123"; Expected = $false }
-            @{ CountryCode = "DE"; Name = "Zipcode"; Value = "10115"; Expected = $true }
-            @{ CountryCode = "DE"; Name = "Zipcode"; Value = "Order 12345 shipped"; Expected = $false }
-            @{ CountryCode = "All"; Name = "Creditcard"; Value = "4111111111111111"; Expected = $true }
-            @{ CountryCode = "All"; Name = "Creditcard"; Value = "5555555555554444"; Expected = $true }
-            @{ CountryCode = "All"; Name = "Creditcard"; Value = "30569309025904"; Expected = $true }
-            @{ CountryCode = "All"; Name = "IBAN Number"; Value = "SE45 5000 0000 0583 9825 7466"; Expected = $true }
-            @{ CountryCode = "All"; Name = "Website"; Value = "https://example.com/page"; Expected = $true }
-        ) {
+        It "matches <Value> with the <CountryCode> <Name> pattern: <Expected>" -ForEach $patternCases {
             Test-PatternMatch -CountryCode $CountryCode -Name $Name -Value $Value | Should -Be $Expected
         }
     }
@@ -575,6 +594,90 @@ SELECT * INTO dbo.Person3 FROM dbo.Person1;
             $openIds = $stopRecords | Group-Object -Property ActivityId | Where-Object { @($PSItem.Group)[-1].RecordType -ne "Completed" } | Select-Object -ExpandProperty Name
             $stopRecords | Where-Object Activity -eq "Scanning databases for PII" | Should -Not -BeNullOrEmpty
             $openIds | Should -BeNullOrEmpty
+        }
+    }
+}
+
+# Scans with the French and Finnish data patterns only and without known names, so that the result depends on nothing
+# else. The invalid columns hold values with an impossible month or day, which the patterns matched before.
+Describe $CommandName -Tag IntegrationTests {
+    BeforeAll {
+        # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+        $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+        $nationalIdDb = "dbatoolsci_piinatid_$(Get-Random)"
+        $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $nationalIdDb
+        $nationalIdSql = @"
+CREATE TABLE dbo.NationalId (Id INT IDENTITY(1,1) NOT NULL, FrValid NVARCHAR(30) NOT NULL, FrInvalidMonth NVARCHAR(30) NOT NULL, FiValid NVARCHAR(20) NOT NULL, FiInvalidDate NVARCHAR(20) NOT NULL);
+INSERT dbo.NationalId (FrValid, FrInvalidMonth, FiValid, FiInvalidDate) VALUES (N'185057800608436', N'123004567890123', N'131052-308T', N'131352-308T');
+INSERT dbo.NationalId (FrValid, FrInvalidMonth, FiValid, FiInvalidDate) VALUES (N'1 85 05 78 006 084 36', N'123134567890123', N'010594Y9032', N'321052-308T');
+"@
+        $splatNationalIdTable = @{
+            SqlInstance = $TestConfig.InstanceSingle
+            Database    = $nationalIdDb
+            Query       = $nationalIdSql
+        }
+        $null = Invoke-DbaQuery @splatNationalIdTable
+
+        # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
+        $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+        $splatNationalIdScan = @{
+            SqlInstance             = $TestConfig.InstanceSingle
+            Database                = $nationalIdDb
+            CountryCode             = "FR", "FI"
+            ExcludeDefaultKnownName = $true
+        }
+        $nationalIdResults = @(Invoke-DbaDbPiiScan @splatNationalIdScan)
+        $nationalIdWarnings = @($WarnVar)
+    }
+
+    AfterAll {
+        # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+        $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+        $splatNationalIdCleanup = @{
+            SqlInstance = $TestConfig.InstanceSingle
+            Database    = $nationalIdDb
+            ErrorAction = "SilentlyContinue"
+        }
+        $null = Remove-DbaDatabase @splatNationalIdCleanup
+
+        $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+    }
+
+    Context "When scanning values with the French and Finnish National ID patterns" {
+        It "Does not warn" {
+            $nationalIdWarnings | Should -BeNullOrEmpty
+        }
+
+        It "Finds the French National ID" {
+            $frResults = @($nationalIdResults | Where-Object Column -eq "FrValid")
+            $frResults.Count | Should -Be 1
+            $frResults[0].CountryCode | Should -Be "FR"
+            $frResults[0]."PII-Name" | Should -Be "National ID"
+            $frResults[0].FoundWith | Should -Be "Pattern"
+        }
+
+        It "Finds the Finnish National ID" {
+            $fiResults = @($nationalIdResults | Where-Object Column -eq "FiValid")
+            $fiResults.Count | Should -Be 1
+            $fiResults[0].CountryCode | Should -Be "FI"
+            $fiResults[0]."PII-Name" | Should -Be "National ID"
+            $fiResults[0].FoundWith | Should -Be "Pattern"
+        }
+
+        It "Does not report French values with month 00 or 13" {
+            $nationalIdResults | Where-Object Column -eq "FrInvalidMonth" | Should -BeNullOrEmpty
+        }
+
+        It "Does not report Finnish values with month 13 or day 32" {
+            $nationalIdResults | Where-Object Column -eq "FiInvalidDate" | Should -BeNullOrEmpty
+        }
+
+        It "Reports only the two valid columns" {
+            @($nationalIdResults | Where-Object { $null -eq $PSItem }).Count | Should -Be 0
+            $nationalIdResults.Count | Should -Be 2
         }
     }
 }
