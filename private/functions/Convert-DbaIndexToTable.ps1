@@ -1,11 +1,15 @@
 function Convert-DbaIndexToTable {
     <#
     .SYNOPSIS
-        Describes the table in tempdb that Invoke-DbaDbDataMasking checks new values against
+        Describes the temporary table that Invoke-DbaDbDataMasking checks new values against
 
     .DESCRIPTION
-        Returns the statements for a table in tempdb that holds a copy of the key columns of the unique indexes of
+        Returns the statements for a temporary table that holds a copy of the key columns of the unique indexes of
         a table, with the same unique indexes on it.
+
+        The copy holds values of the table as they are before the masking, so it is a temporary table of one
+        session: no other session can read it, and SQL Server drops it when that session ends, also when the
+        process that runs the masking is stopped before it can clean up.
 
         Invoke-DbaDbDataMasking writes every new value of such a column to that copy first. SQL Server then rejects
         there what it would reject in the table itself, under the same collation and the same filter: a value that
@@ -15,13 +19,14 @@ function Convert-DbaIndexToTable {
         - Schema
         - Table
         - Columns: the columns of the table that the copy holds
-        - TempTableName: named after the ids of the database and the table
+        - TempTableName: a temporary table of the session, named after the ids of the database and the table
         - RowNumberColumn: the column of the copy that holds the identity value of a row. It is RowNr, with an
           underscore in front for as long as the table has a column of that name.
-        - CreateStatement: copies those columns, and the identity column as RowNumberColumn, into the table in
-          tempdb. It has to run in the database of the table.
+        - CreateStatement: copies those columns, and the identity column as RowNumberColumn, into the temporary
+          table. It has to run in the database of the table.
         - UniqueIndexName
-        - UniqueIndexStatement: creates the indexes on the table in tempdb. It has to run in tempdb.
+        - UniqueIndexStatement: creates the indexes on the temporary table. It has to run on the connection that
+          ran CreateStatement, which is the only one that sees the table.
 
         A table without a unique index that could reject a new value returns nothing.
 
@@ -30,7 +35,7 @@ function Convert-DbaIndexToTable {
         failed table.
         - An index with a computed column in its key: the copy would not compute it again.
         - An index with a filter that has a character outside of ASCII: tempdb reads text that is not Unicode with
-          its own code page, also in the filter of an index on one of its tables.
+          its own code page, also in the filter of an index on a temporary table.
         - An index with a filter that reads a column of -Column which is not in its key: such a column gets its new
           value when the rows are updated, so the rows that the index looks at afterwards are not known before.
 
@@ -117,10 +122,13 @@ function Convert-DbaIndexToTable {
             # Only a unique index that is enabled rejects a value
             [array]$indexes = $tableObject.Indexes | Where-Object { $_.IsUnique -and -not $_.IsDisabled }
 
-            # Named after the ids of the database and the table, so that no other table gets the name, whatever
-            # characters the names of the schema and the table have. A copy that a run could not drop is replaced
-            # by the next run for the same table. Every other name is escaped below.
-            $tempTableName = "dbatools_masking_$($tableObject.Parent.ID)_$($tableObject.ID)"
+            # A temporary table of the session that creates it: the copy holds values of the table as they are before
+            # the masking, and only that session can read it. SQL Server drops it when the session ends, also when
+            # the process is stopped before it can clean up. Named after the ids of the database and the table, so
+            # that no other table of the session gets the name, whatever characters the names of the schema and the
+            # table have. Every other name is escaped below.
+            $copyName = "dbatools_masking_$($tableObject.Parent.ID)_$($tableObject.ID)"
+            $tempTableName = "#$copyName"
 
             # The copy gets the identity value of a row in a column of its own. A table can have a column RowNr, and
             # a unique index on it, so the name gets an underscore in front until no column of the table has it.
@@ -182,9 +190,9 @@ function Convert-DbaIndexToTable {
                     }
                 }
 
-                $indexName = "UIX_$($tempTableName)_$($indexNames.Count + 1)"
+                $indexName = "UIX_$($copyName)_$($indexNames.Count + 1)"
                 $keyColumnList = ($keyColumnNames | ForEach-Object { $_.Replace("]", "]]") }) -join "],["
-                $indexStatement = "CREATE UNIQUE NONCLUSTERED INDEX [$indexName] ON [dbo].[$tempTableName]([$keyColumnList])"
+                $indexStatement = "CREATE UNIQUE NONCLUSTERED INDEX [$indexName] ON [$tempTableName]([$keyColumnList])"
                 if ($filterDefinition) {
                     $indexStatement += " WHERE $filterDefinition"
                 }
@@ -229,7 +237,7 @@ function Convert-DbaIndexToTable {
                     Columns              = $columnNames
                     TempTableName        = $tempTableName
                     RowNumberColumn      = $rowNumberColumnName
-                    CreateStatement      = "SELECT $columnList INTO [tempdb].[dbo].[$tempTableName] FROM $quotedTableName;"
+                    CreateStatement      = "SELECT $columnList INTO [$tempTableName] FROM $quotedTableName;"
                     UniqueIndexName      = $indexNames
                     UniqueIndexStatement = $indexStatements -join "`n"
                 }

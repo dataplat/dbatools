@@ -84,12 +84,13 @@ function Invoke-DbaDbDataMasking {
     .PARAMETER Retry
         Maximum number of attempts to generate unique values for a row when tables have unique constraints. Default is 1000 retries.
         Increase this when masking tables with many unique indexes or when the range of possible values is limited, preventing failure due to constraint violations.
-        A new value for a column in the key of a unique index is checked against that index before any row is updated. When no value fits a row after this number of attempts, the command stops without updating the table.
+        A new value for a column in the key of a unique index is checked against that index before any row is updated. When no value fits a row after this number of attempts, the command stops without updating the table. A row that only has static values and values from the dictionary is tried once, because another attempt would not change them.
         SQL Server alone checks a unique index with a computed column in its key, with a filter that reads another column that is masked, or with a filter that has characters outside of ASCII. It does so when the rows are updated, and a table with a row that it rejects is reported as failed.
 
     .PARAMETER DictionaryFilePath
         Path to CSV files containing deterministic value mappings for consistent masking across multiple runs or environments.
         Use this when you need the same original values to always map to the same masked values, maintaining referential integrity across related systems.
+        A mapping also applies to a deterministic column in the key of a unique index. When the mapped value is one that the index does not accept, the command stops without updating the table.
 
     .PARAMETER DictionaryExportPath
         Directory path where deterministic value mapping files will be exported after masking. Files are named [computername]_[instancename]_[database]_Dictionary.csv.
@@ -346,6 +347,12 @@ function Invoke-DbaDbDataMasking {
                         $uniqueRowValues = $null
                         # Stands for the value that a row has: nothing is written for the column in that row
                         $uniqueKeptValue = New-Object System.Object
+                        # The connection that holds the copy of the unique indexes of this table, and what runs a statement on it
+                        $uniqueStagingServer = $null
+                        $uniqueStagingIsNew = $false
+                        $uniqueStagingContext = $null
+                        # The new values of deterministic columns that wait for the dictionary, see the unique indexes below
+                        $uniquePendingValues = @{ }
                         $stringBuilder = [System.Text.StringBuilder]''
 
                         if ($tableobject.Name -in $ExcludeTable) {
@@ -521,17 +528,56 @@ function Invoke-DbaDbDataMasking {
                                     # Check if there is any need to generate unique values
                                     if ($maskingColumnIndexCount -ge 1) {
 
-                                        # Check if the temporary table already exists
-                                        $server.Databases['tempdb'].Tables.Refresh()
-
-                                        if ($server.Databases['tempdb'].Tables.Name -contains $indexToTable.TempTableName) {
-                                            Write-Message -Level Verbose -Message "Table '$($indexToTable.TempTableName)' already exists. Dropping it.."
-                                            try {
-                                                $query = "DROP TABLE [dbo].[$($indexToTable.TempTableName)]"
-                                                Invoke-DbaQuery -SqlInstance $server -SqlCredential $SqlCredential -Database 'tempdb' -Query $query
-                                            } catch {
-                                                Stop-Function -Message "Could not drop temporary table"
+                                        # The copy holds values of the table as they are before the masking, also of the rows that a
+                                        # FilterQuery leaves out. So it is a temporary table on a connection that stays open until
+                                        # the rows of this table are updated: no other session can read it, and SQL Server drops it
+                                        # when the connection ends, also when this process is stopped before it can clean up. A
+                                        # table in tempdb.dbo, as it was before, would stay behind then.
+                                        try {
+                                            $splatStagingConnection = @{
+                                                SqlInstance              = $server
+                                                SqlCredential            = $SqlCredential
+                                                Database                 = $db.Name
+                                                NonPooledConnection      = $true
+                                                StatementTimeout         = $CommandTimeout
+                                                IsNewConnectionReference = [ref]$uniqueStagingIsNew
                                             }
+                                            $uniqueStagingServer = Connect-DbaInstance @splatStagingConnection
+                                        } catch {
+                                            $splatStopStaging = @{
+                                                Message     = "Could not open the connection for the unique values of [$($tableobject.Schema)].[$($tableobject.Name)]"
+                                                ErrorRecord = $_
+                                                Target      = $tableobject
+                                                Continue    = $true
+                                            }
+                                            Stop-Function @splatStopStaging
+                                        }
+
+                                        # A connection that was opened here is in the database of the table, and nothing else uses
+                                        # it. Connect-DbaInstance can also hand back the connection of the caller, when that one is
+                                        # not pooled and has the same settings. The rest of this command works with it as well and
+                                        # can leave it in another database, so its statements go through the database object, which
+                                        # puts the connection into the database of the table first.
+                                        if ($uniqueStagingIsNew) {
+                                            $uniqueStagingContext = $uniqueStagingServer.ConnectionContext
+                                        } else {
+                                            $uniqueStagingContext = $uniqueStagingServer.Databases[$db.Name]
+                                        }
+
+                                        # Check if the temporary table already exists
+                                        # It can only be there on a connection that the caller keeps open and that was used for this
+                                        # table before. A connection that was opened here is new and has no temporary table.
+                                        try {
+                                            $query = "IF OBJECT_ID(N'tempdb..[$($indexToTable.TempTableName)]') IS NOT NULL DROP TABLE [$($indexToTable.TempTableName)];"
+                                            $null = $uniqueStagingContext.ExecuteWithResults($query)
+                                        } catch {
+                                            $splatStopDropTable = @{
+                                                Message     = "Could not drop temporary table"
+                                                ErrorRecord = $_
+                                                Target      = $tableobject
+                                                Continue    = $true
+                                            }
+                                            Stop-Function @splatStopDropTable
                                         }
 
                                         # Create the temporary table
@@ -547,15 +593,7 @@ function Invoke-DbaDbDataMasking {
                                             # Set before the table is created: a copy that fails half way can leave the table
                                             # behind, and the cleanup below drops what has this name
                                             $uniqueDataTableName = $indexToTable.TempTableName
-                                            $splatCreateTable = @{
-                                                SqlInstance     = $server
-                                                SqlCredential   = $SqlCredential
-                                                Database        = $db.Name
-                                                Query           = $indexToTable.CreateStatement
-                                                QueryTimeout    = $CommandTimeout
-                                                EnableException = $true
-                                            }
-                                            Invoke-DbaQuery @splatCreateTable
+                                            $null = $uniqueStagingContext.ExecuteWithResults($indexToTable.CreateStatement)
                                         } catch {
                                             $splatStopCreateTable = @{
                                                 Message     = "Could not create temporary table #[$($tableobject.Schema)].[$($tableobject.Name)]"
@@ -569,15 +607,7 @@ function Invoke-DbaDbDataMasking {
                                         # Create the unique index table
                                         try {
                                             Write-Message -Level Verbose -Message "Creating the unique index for temporary table '$($indexToTable.TempTableName)'"
-                                            $splatCreateIndex = @{
-                                                SqlInstance     = $server
-                                                SqlCredential   = $SqlCredential
-                                                Database        = "tempdb"
-                                                Query           = $indexToTable.UniqueIndexStatement
-                                                QueryTimeout    = $CommandTimeout
-                                                EnableException = $true
-                                            }
-                                            Invoke-DbaQuery @splatCreateIndex
+                                            $null = $uniqueStagingContext.ExecuteWithResults($indexToTable.UniqueIndexStatement)
                                         } catch {
                                             $splatStopCreateIndex = @{
                                                 Message     = "Could not create the unique index for temporary table #[$($tableobject.Schema)].[$($tableobject.Name)]"
@@ -590,8 +620,8 @@ function Invoke-DbaDbDataMasking {
 
                                         try {
                                             Write-Message -Level Verbose -Message "Creating masking index for [$($indexToTable.TempTableName)]"
-                                            $query = "CREATE NONCLUSTERED INDEX [NIX_$($indexToTable.TempTableName)_MaskID] ON [dbo].[$($indexToTable.TempTableName)]([$($indexToTable.RowNumberColumn)])"
-                                            $null = $server.Databases["tempdb"].Query($query)
+                                            $query = "CREATE NONCLUSTERED INDEX [NIX_dbatools_masking_MaskID] ON [$($indexToTable.TempTableName)]([$($indexToTable.RowNumberColumn)])"
+                                            $null = $uniqueStagingContext.ExecuteWithResults($query)
                                         } catch {
                                             Stop-Function -Message "Could not add masking index for [$($indexToTable.TempTableName)]" -ErrorRecord $_
                                         }
@@ -602,6 +632,18 @@ function Invoke-DbaDbDataMasking {
                                         $uniqueMaskColumns = @($uniqueMaskColumns | Where-Object { $_.Name -in $indexToTable.Columns })
                                         $uniqueValueColumns = @($uniqueMaskColumns.Name)
                                         $uniqueRowValues = New-Object object[] $data.Count
+
+                                        # The new values of the deterministic columns that the dictionary does not have yet, by the
+                                        # value that they replace, each with the statement that adds it to the dictionary. A row
+                                        # further down with the same value gets the same new value from here. The dictionary gets
+                                        # them when the masking of the table is confirmed, see below. It compares its keys with the
+                                        # collation of tempdb, so the keys here tell upper and lower case apart when tempdb does.
+                                        $uniqueKeysCaseSensitive = [bool]$server.Databases["tempdb"].CaseSensitive
+                                        if ($uniqueKeysCaseSensitive) {
+                                            $uniquePendingValues = New-Object System.Collections.Hashtable
+                                        } else {
+                                            $uniquePendingValues = @{ }
+                                        }
 
                                         # Create a unique row
                                         for ($i = 0; $i -lt $data.Count; $i++) {
@@ -614,6 +656,14 @@ function Invoke-DbaDbDataMasking {
                                                 $insertFailed = $false
                                                 $insertValues = @()
                                                 $uniqueRowValue = @{ }
+                                                # Only a generated value is another one in the next try
+                                                $insertCanChange = $false
+                                                # What this try adds to the values that wait for the dictionary
+                                                if ($uniqueKeysCaseSensitive) {
+                                                    $uniqueRowPending = New-Object System.Collections.Hashtable
+                                                } else {
+                                                    $uniqueRowPending = @{ }
+                                                }
 
                                                 foreach ($columnMaskInfo in $uniqueMaskColumns) {
                                                     $indexColumn = $columnMaskInfo.Name
@@ -665,6 +715,45 @@ function Invoke-DbaDbDataMasking {
 
                                                     $newValueParams = $null
 
+                                                    # A deterministic column takes the value that the dictionary has for the value of the
+                                                    # row, as in the masking of the rows below. This used to be skipped for a column of a
+                                                    # unique index: the row got a generated value, whatever the dictionary said. The value
+                                                    # from the dictionary is checked against the unique indexes like any other one. Without
+                                                    # one, a value that waits for the dictionary counts: from another column of this row or
+                                                    # from a row above. As in the masking of the rows below, a row without a value and a 0
+                                                    # are not looked up.
+                                                    $uniqueLookupKey = $null
+                                                    $uniqueMappedValue = $null
+                                                    $uniqueHasLookupValue = $uniqueSourceValue -isnot [System.DBNull] -and $null -ne $uniqueSourceValue -and $uniqueSourceValue -ne ""
+                                                    if ($columnMaskInfo.Deterministic -and $null -eq $columnMaskInfo.StaticValue -and $uniqueHasLookupValue) {
+                                                        try {
+                                                            $splatLookupValue = @{
+                                                                Value           = $uniqueSourceValue
+                                                                DataType        = "varchar"
+                                                                Nullable        = [bool]$columnMaskInfo.Nullable
+                                                                EnableException = $true
+                                                            }
+                                                            $uniqueLookupKey = (Convert-DbaMaskingValue @splatLookupValue).NewValue
+                                                            $query = "SELECT [NewValue] FROM dbo.DeterministicValues WHERE [ValueKey] = $uniqueLookupKey"
+                                                            $uniqueLookupResult = $server.Databases["tempdb"].Query($query)
+                                                            if ($uniqueLookupResult.NewValue) {
+                                                                $uniqueMappedValue = $uniqueLookupResult.NewValue
+                                                            } elseif ($uniqueRowPending.ContainsKey($uniqueLookupKey)) {
+                                                                $uniqueMappedValue = $uniqueRowPending[$uniqueLookupKey].Value
+                                                            } elseif ($uniquePendingValues.ContainsKey($uniqueLookupKey)) {
+                                                                $uniqueMappedValue = $uniquePendingValues[$uniqueLookupKey].Value
+                                                            }
+                                                        } catch {
+                                                            $splatStopLookup = @{
+                                                                Message     = "Something went wrong retrieving the deterministic values"
+                                                                ErrorRecord = $_
+                                                                Target      = $columnMaskInfo
+                                                                Continue    = $true
+                                                            }
+                                                            Stop-Function @splatStopLookup
+                                                        }
+                                                    }
+
                                                     if ($null -ne $columnMaskInfo.StaticValue) {
                                                         # A static value is written as it is. The unique indexes see it like any other value.
                                                         $newValue = $columnMaskInfo.StaticValue
@@ -674,6 +763,8 @@ function Invoke-DbaDbDataMasking {
                                                         # this column, to the copy and to the table.
                                                         $uniqueRowValue[$indexColumn] = $uniqueKeptValue
                                                         continue
+                                                    } elseif ($null -ne $uniqueMappedValue) {
+                                                        $newValue = $uniqueMappedValue
                                                     } elseif ("$($columnMaskInfo.SubType)" -in "Shuffle", "KeepFormat") {
                                                         # These rearrange or replace the characters of the value of this row, as in the masking
                                                         # of the rows below. A row without a value has nothing to work on and keeps what it
@@ -712,6 +803,7 @@ function Invoke-DbaDbDataMasking {
                                                     }
 
                                                     if ($newValueParams) {
+                                                        $insertCanChange = $true
                                                         try {
                                                             $newValue = Get-DbaRandomizedValue @newValueParams
                                                         } catch {
@@ -748,20 +840,46 @@ function Invoke-DbaDbDataMasking {
 
                                                     $insertValues += "[$($indexColumn.Replace("]", "]]"))] = $($insertValue.NewValue)"
                                                     $uniqueRowValue[$indexColumn] = $newValue
+
+                                                    # A new value of a deterministic column waits for the dictionary once the copy has
+                                                    # accepted the row, with the same key and value as in the masking of the rows below
+                                                    if ($null -ne $uniqueLookupKey -and $null -eq $uniqueMappedValue) {
+                                                        try {
+                                                            $splatPreviousValue = @{
+                                                                Value           = $uniqueSourceValue
+                                                                DataType        = $columnMaskInfo.ColumnType
+                                                                Nullable        = [bool]$columnMaskInfo.Nullable
+                                                                EnableException = $true
+                                                            }
+                                                            $uniquePreviousValue = Convert-DbaMaskingValue @splatPreviousValue
+                                                            $uniqueRowPending[$uniqueLookupKey] = @{
+                                                                Value = $newValue
+                                                                Query = "INSERT INTO dbo.DeterministicValues (ValueKey, NewValue) VALUES ($($uniquePreviousValue.NewValue), $($insertValue.NewValue));"
+                                                            }
+                                                        } catch {
+                                                            $splatStopPrevious = @{
+                                                                Message     = "Could not convert value"
+                                                                ErrorRecord = $_
+                                                                Target      = $columnMaskInfo
+                                                                Continue    = $true
+                                                            }
+                                                            Stop-Function @splatStopPrevious
+                                                        }
+                                                    }
                                                 }
 
                                                 if ($insertValues.Count -ge 1) {
                                                     # Join all the values to the insert query
                                                     $insertValueList = $insertValues -join ", "
-                                                    $insertQuery = "UPDATE [tempdb].[dbo].[$($indexToTable.TempTableName)] SET $insertValueList WHERE [$($indexToTable.RowNumberColumn)] = $($data[$i].$identityColumn);"
+                                                    $insertQuery = "UPDATE [$($indexToTable.TempTableName)] SET $insertValueList WHERE [$($indexToTable.RowNumberColumn)] = $($data[$i].$identityColumn);"
 
                                                     # Try inserting the value
-                                                    # From the database of the table, like the update of the table itself: SQL Server
-                                                    # reads text that is not Unicode with the code page of the database that the
-                                                    # statement runs in, and tempdb can have another one. A value would then be
-                                                    # another one in the copy than in the table.
+                                                    # On the connection of the copy, which is in the database of the table, like the
+                                                    # update of the table itself: SQL Server reads text that is not Unicode with the
+                                                    # code page of the database that the statement runs in, and tempdb can have another
+                                                    # one. A value would then be another one in the copy than in the table.
                                                     try {
-                                                        $null = $db.Query($insertQuery)
+                                                        $null = $uniqueStagingContext.ExecuteWithResults($insertQuery)
                                                     } catch {
                                                         Write-Message -Level Verbose -Message "Could not insert value"
                                                         $insertFailed = $true
@@ -769,7 +887,9 @@ function Invoke-DbaDbDataMasking {
                                                         $retryCount++
                                                     }
                                                 }
-                                            } while ($insertFailed -and $retryCount -lt $Retry)
+                                                # A row that only has static values and values from the dictionary is the same in every
+                                                # try, so it is not tried again
+                                            } while ($insertFailed -and $insertCanChange -and $retryCount -lt $Retry)
 
                                             if ($insertFailed) {
                                                 # The message of SQL Server is not passed on: for a duplicate it names the value, which can
@@ -779,8 +899,17 @@ function Invoke-DbaDbDataMasking {
                                                 if ($insertErrorNumber) {
                                                     $stopMessage = "$stopMessage The last try failed with SQL Server error $insertErrorNumber."
                                                 }
+                                                if (-not $insertCanChange) {
+                                                    $stopMessage = "$stopMessage The row only has static values and values from the dictionary, which another try does not change."
+                                                }
                                                 Stop-Function -Message $stopMessage -Target $tableobject
                                                 return
+                                            }
+
+                                            # The copy has accepted the row, so the new values of its deterministic columns wait for the
+                                            # dictionary from here on
+                                            foreach ($uniquePendingKey in $uniqueRowPending.Keys) {
+                                                $uniquePendingValues[$uniquePendingKey] = $uniqueRowPending[$uniquePendingKey]
                                             }
 
                                             # A column that is missing here got no value, which was warned about above. Its row keeps
@@ -840,6 +969,22 @@ function Invoke-DbaDbDataMasking {
                             if ($Pscmdlet.ShouldProcess($instance, "Masking $($data.Count) row(s) for column [$($tablecolumns.Name -join ', ')] in $($dbName).$($tableobject.Schema).$($tableobject.Name)")) {
                                 $totalBatches = [System.Math]::Ceiling($data.Count / $BatchSize)
                                 [bool]$maskingErrorFlag = $false
+
+                                # The masking of the table is confirmed, so the dictionary takes the new values that were prepared
+                                # for the deterministic columns of its unique indexes. The loop over the rows does this for every
+                                # other column. Only the number of an error is passed on: its message can name the value of a row.
+                                foreach ($uniquePendingValue in $uniquePendingValues.Values) {
+                                    try {
+                                        $null = $server.Databases["tempdb"].Query($uniquePendingValue.Query)
+                                    } catch {
+                                        $splatStopStore = @{
+                                            Message  = "Could not save a deterministic value of [$($tableobject.Schema)].[$($tableobject.Name)]. SQL Server error $($_.Exception.GetBaseException().Number)."
+                                            Target   = $tableobject
+                                            Continue = $true
+                                        }
+                                        Stop-Function @splatStopStore
+                                    }
+                                }
 
                                 # OPTIMIZED SECTION: Process rows in batches, updating all columns for each row at once
                                 $batchNr = 0
@@ -1069,7 +1214,9 @@ function Invoke-DbaDbDataMasking {
                                             $updates += "[$($columnobject.Name)] = $($convertedValue.NewValue)"
 
                                             # Handle deterministic values storage
-                                            if ($columnobject.Deterministic -and ($null -ne $row.($columnobject.Name)) -and
+                                            # Not for a value that was checked against a unique index: the dictionary was read and
+                                            # written for it when it was prepared
+                                            if ($columnobject.Deterministic -and -not $valueIsPrepared -and ($null -ne $row.($columnobject.Name)) -and
                                                 ($row.($columnobject.Name) -ne '') -and ($null -eq $lookupResult.NewValue)) {
                                                 try {
                                                     $previous = Convert-DbaMaskingValue -Value $row.($columnobject.Name) -DataType $columnobject.ColumnType -Nullable:$columnobject.Nullable -EnableException
@@ -1380,11 +1527,17 @@ function Invoke-DbaDbDataMasking {
                             }
 
                             # Cleanup
-                            if ($uniqueDataTableName) {
+                            if ($uniqueStagingServer) {
                                 Write-Message -Message "Cleaning up unique temporary table '$uniqueDataTableName'" -Level verbose
-                                $query = "IF OBJECT_ID(N'[dbo].[$($uniqueDataTableName)]', N'U') IS NOT NULL DROP TABLE [dbo].[$($uniqueDataTableName)];"
                                 try {
-                                    $null = Invoke-DbaQuery -SqlInstance $server -SqlCredential $SqlCredential -Database 'tempdb' -Query $query -EnableException
+                                    if ($uniqueStagingIsNew) {
+                                        # The connection was opened for this table. SQL Server drops the temporary table with it.
+                                        $null = $uniqueStagingServer | Disconnect-DbaInstance -WhatIf:$false
+                                    } elseif ($uniqueDataTableName) {
+                                        # The connection is one of the caller and stays open
+                                        $query = "IF OBJECT_ID(N'tempdb..[$uniqueDataTableName]') IS NOT NULL DROP TABLE [$uniqueDataTableName];"
+                                        $null = $uniqueStagingContext.ExecuteWithResults($query)
+                                    }
                                 } catch {
                                     Write-Message -Level Warning -Message "Could not clean up unique values table '$uniqueDataTableName'" -Target $uniqueDataTableName -ErrorRecord $_
                                 }

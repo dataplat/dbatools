@@ -260,6 +260,17 @@ Describe $CommandName -Tag UnitTests {
                 # Month 20 is one of the codes INSEE gives when the month of birth is unknown, with a valid key
                 @{ CountryCode = "FR"; Name = "National ID"; Value = "185209910908469"; Expected = $true }
                 @{ CountryCode = "FR"; Name = "National ID"; Value = "1 85 20 99 109 084 69"; Expected = $true }
+                # 30 to 42 and 50 to 99 are the other codes for a month that the record of the birth does not give
+                @{ CountryCode = "FR"; Name = "National ID"; Value = "185309910908469"; Expected = $true }
+                @{ CountryCode = "FR"; Name = "National ID"; Value = "185429910908469"; Expected = $true }
+                @{ CountryCode = "FR"; Name = "National ID"; Value = "185509910908469"; Expected = $true }
+                @{ CountryCode = "FR"; Name = "National ID"; Value = "1 85 99 99 109 084 69"; Expected = $true }
+                # 13 to 19, 21 to 29 and 43 to 49 are no codes for a month
+                @{ CountryCode = "FR"; Name = "National ID"; Value = "185199910908469"; Expected = $false }
+                @{ CountryCode = "FR"; Name = "National ID"; Value = "185219910908485"; Expected = $false }
+                @{ CountryCode = "FR"; Name = "National ID"; Value = "185299910908469"; Expected = $false }
+                @{ CountryCode = "FR"; Name = "National ID"; Value = "185439910908449"; Expected = $false }
+                @{ CountryCode = "FR"; Name = "National ID"; Value = "1 85 49 99 109 084 69"; Expected = $false }
                 @{ CountryCode = "FR"; Name = "National ID"; Value = "123456789012345678"; Expected = $false }
                 @{ CountryCode = "FR"; Name = "National ID"; Value = "123004567890123"; Expected = $false }
                 @{ CountryCode = "FR"; Name = "National ID"; Value = "123134567890123"; Expected = $false }
@@ -634,7 +645,8 @@ SELECT * INTO dbo.Person3 FROM dbo.Person1;
 
 # Scans with the French and Finnish data patterns only and without known names, so that the result depends on nothing
 # else. The invalid columns hold values with an impossible month or day, which the patterns matched before.
-# FrUnknownMonth holds French numbers with month 20, a code INSEE gives when the month of birth is unknown.
+# FrUnknownMonth holds French numbers with month 20, a code INSEE gives when the month of birth is unknown, and with
+# the codes 35 and 62 from the two other ranges for such a month. FrInvalidMonth holds the months 00, 13, 21 and 43.
 Describe $CommandName -Tag IntegrationTests {
     BeforeAll {
         # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
@@ -646,6 +658,8 @@ Describe $CommandName -Tag IntegrationTests {
 CREATE TABLE dbo.NationalId (Id INT IDENTITY(1,1) NOT NULL, FrValid NVARCHAR(30) NOT NULL, FrUnknownMonth NVARCHAR(30) NOT NULL, FrInvalidMonth NVARCHAR(30) NOT NULL, FiValid NVARCHAR(20) NOT NULL, FiInvalidDate NVARCHAR(20) NOT NULL);
 INSERT dbo.NationalId (FrValid, FrUnknownMonth, FrInvalidMonth, FiValid, FiInvalidDate) VALUES (N'185057800608436', N'185209910908469', N'123004567890123', N'131052-308T', N'131352-308T');
 INSERT dbo.NationalId (FrValid, FrUnknownMonth, FrInvalidMonth, FiValid, FiInvalidDate) VALUES (N'1 85 05 78 006 084 36', N'1 85 20 99 109 084 69', N'123134567890123', N'010594Y9032', N'321052-308T');
+INSERT dbo.NationalId (FrValid, FrUnknownMonth, FrInvalidMonth, FiValid, FiInvalidDate) VALUES (N'185057800608436', N'185359910908469', N'185219910908485', N'131052-308T', N'131352-308T');
+INSERT dbo.NationalId (FrValid, FrUnknownMonth, FrInvalidMonth, FiValid, FiInvalidDate) VALUES (N'1 85 05 78 006 084 36', N'1 85 62 99 109 084 69', N'185439910908449', N'010594Y9032', N'321052-308T');
 "@
         $splatNationalIdTable = @{
             SqlInstance = $TestConfig.InstanceSingle
@@ -710,7 +724,7 @@ INSERT dbo.NationalId (FrValid, FrUnknownMonth, FrInvalidMonth, FiValid, FiInval
             $fiResults[0].FoundWith | Should -Be "Pattern"
         }
 
-        It "Does not report French values with month 00 or 13" {
+        It "Does not report French values with month 00, 13, 21 or 43" {
             $nationalIdResults | Where-Object Column -eq "FrInvalidMonth" | Should -BeNullOrEmpty
         }
 

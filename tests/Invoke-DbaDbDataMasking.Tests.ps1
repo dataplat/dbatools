@@ -670,6 +670,12 @@ CREATE TABLE dbo.Badge
 );
 INSERT INTO dbo.Badge (Region, Code)
 VALUES ('A', '1'), ('A', '2'), ('A', '3'), ('A', '4'), ('A', '5'), ('A', '6'), ('A', '7'), ('A', '8'), ('B', '1');
+CREATE TABLE dbo.BadgeWatch
+(
+    PermanentCopies INT NOT NULL,
+    TemporaryCopies INT NOT NULL,
+    VisibleCopies   INT NOT NULL
+);
 "@
             $splatUniqueSetup = @{
                 SqlInstance = $TestConfig.InstanceSingle
@@ -677,6 +683,25 @@ VALUES ('A', '1'), ('A', '2'), ('A', '3'), ('A', '4'), ('A', '5'), ('A', '6'), (
                 Query       = $uniqueSql
             }
             $null = Invoke-DbaQuery @splatUniqueSetup
+
+            # The trigger runs in the session that updates a row. For every update it notes what is there of the copy of
+            # the unique index, which holds the codes as they were: a table in tempdb.dbo, a temporary table of some
+            # session, and whether its own session can see that temporary table.
+            $uniqueWatchSql = @"
+CREATE TRIGGER dbo.TR_Badge_Watch ON dbo.Badge AFTER UPDATE
+AS
+INSERT INTO dbo.BadgeWatch (PermanentCopies, TemporaryCopies, VisibleCopies)
+SELECT
+    (SELECT COUNT(*) FROM tempdb.sys.tables WHERE name LIKE N'dbatools[_]masking[_]' + CONVERT(NVARCHAR(20), DB_ID()) + N'[_]%'),
+    (SELECT COUNT(*) FROM tempdb.sys.tables WHERE name LIKE N'#dbatools[_]masking[_]' + CONVERT(NVARCHAR(20), DB_ID()) + N'[_]' + CONVERT(NVARCHAR(20), OBJECT_ID(N'dbo.Badge')) + N'[_]%'),
+    CASE WHEN OBJECT_ID(N'tempdb..#dbatools_masking_' + CONVERT(NVARCHAR(20), DB_ID()) + N'_' + CONVERT(NVARCHAR(20), OBJECT_ID(N'dbo.Badge'))) IS NULL THEN 0 ELSE 1 END;
+"@
+            $splatUniqueWatchSetup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = $uniqueWatchSql
+            }
+            $null = Invoke-DbaQuery @splatUniqueWatchSetup
 
             $splatUniqueConfig = @{
                 SqlInstance = $TestConfig.InstanceSingle
@@ -736,11 +761,26 @@ VALUES ('A', '1'), ('A', '2'), ('A', '3'), ('A', '4'), ('A', '5'), ('A', '6'), (
             ($uniqueData | Where-Object Region -eq "B").Code | Should -Match "^[2-9]$"
         }
 
+        It "Keeps the copy of the unique index in a temporary table that only its own connection sees" {
+            # The copy was a table in tempdb.dbo, which other sessions could read and which stayed there when the
+            # process was stopped before it could drop the table. SQL Server drops a temporary table with its session.
+            $splatUniqueWatch = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT COUNT(*) AS Updates, MAX(PermanentCopies) AS PermanentCopies, MIN(TemporaryCopies) AS TemporaryCopies, MAX(VisibleCopies) AS VisibleCopies FROM dbo.BadgeWatch"
+            }
+            $uniqueWatch = Invoke-DbaQuery @splatUniqueWatch
+            $uniqueWatch.Updates | Should -Be 9
+            $uniqueWatch.PermanentCopies | Should -Be 0
+            $uniqueWatch.TemporaryCopies | Should -Be 1
+            $uniqueWatch.VisibleCopies | Should -Be 0
+        }
+
         It "Drops its table of unique values" {
             $splatUniqueTable = @{
                 SqlInstance = $TestConfig.InstanceSingle
                 Database    = "tempdb"
-                Query       = "SELECT COUNT(*) AS UniqueTables FROM sys.tables WHERE name LIKE N'dbatools[_]masking[_]' + CONVERT(NVARCHAR(20), DB_ID(N'$dbName')) + N'[_]%'"
+                Query       = "SELECT COUNT(*) AS UniqueTables FROM sys.tables WHERE name LIKE N'%dbatools[_]masking[_]' + CONVERT(NVARCHAR(20), DB_ID(N'$dbName')) + N'[_]%'"
             }
             (Invoke-DbaQuery @splatUniqueTable).UniqueTables | Should -Be 0
         }
@@ -1072,6 +1112,202 @@ VALUES ('1', 'Open'), ('2', 'Open'), ('1', 'Closed');
         }
     }
 
+    Context "When a deterministic column is part of a unique index" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $mappedPath = "$tempPath\mapped"
+            $null = New-Item -Path $mappedPath -ItemType Directory
+
+            # Ticket: the dictionary has a new code for AB and none for CD, which two rows have. Seal: the dictionary gives
+            # AB the code that the other row has and keeps. Gauge: a 0 is no key of the dictionary.
+            $mappedSql = @"
+CREATE TABLE dbo.Ticket
+(
+    Id   INT IDENTITY PRIMARY KEY,
+    Code CHAR(2) NOT NULL,
+    Slot INT NOT NULL,
+    CONSTRAINT UQ_Ticket_Code_Slot UNIQUE (Code, Slot)
+);
+INSERT INTO dbo.Ticket (Code, Slot)
+VALUES ('AB', 1), ('CD', 1), ('CD', 2), ('EF', 1);
+CREATE TABLE dbo.Seal
+(
+    Id   INT IDENTITY PRIMARY KEY,
+    Code CHAR(2) NOT NULL CONSTRAINT UQ_Seal_Code UNIQUE
+);
+INSERT INTO dbo.Seal (Code)
+VALUES ('AB'), ('XY');
+CREATE TABLE dbo.Gauge
+(
+    Id    INT IDENTITY PRIMARY KEY,
+    Level INT NOT NULL CONSTRAINT UQ_Gauge_Level UNIQUE
+);
+INSERT INTO dbo.Gauge (Level)
+VALUES (0), (5);
+"@
+            $splatMappedSetup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = $mappedSql
+            }
+            $null = Invoke-DbaQuery @splatMappedSetup
+
+            $splatMappedConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "Ticket"
+                Column      = "Code"
+                Path        = $mappedPath
+            }
+            $mappedConfigFile = New-DbaDbMaskingConfig @splatMappedConfig
+            $mappedConfig = Get-Content -Path $mappedConfigFile.FullName -Raw | ConvertFrom-Json
+            $mappedColumn = $mappedConfig.Tables[0].Columns | Where-Object Name -eq "Code"
+            $mappedColumn.MaskingType = "Random"
+            $mappedColumn.SubType = "KeepFormat"
+            $mappedColumn.Deterministic = $true
+            $mappedConfigPath = "$mappedPath\ticket.json"
+            $mappedConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $mappedConfigPath
+            $mappedDictionaryPath = "$mappedPath\ticket.csv"
+            $mappedDictionary = @(
+                "ValueKey,NewValue",
+                "AB,XY"
+            )
+            Set-Content -Path $mappedDictionaryPath -Value $mappedDictionary
+
+            $splatSealConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "Seal"
+                Column      = "Code"
+                Path        = $mappedPath
+            }
+            $sealConfigFile = New-DbaDbMaskingConfig @splatSealConfig
+            $sealConfig = Get-Content -Path $sealConfigFile.FullName -Raw | ConvertFrom-Json
+            $sealColumn = $sealConfig.Tables[0].Columns | Where-Object Name -eq "Code"
+            $sealColumn.MaskingType = "Random"
+            $sealColumn.SubType = "Shuffle"
+            $sealColumn.Deterministic = $true
+            $sealConfigPath = "$mappedPath\seal.json"
+            $sealConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $sealConfigPath
+            # Whichever row comes first: XY stays XY, and AB becomes the XY that the other row has
+            $sealDictionaryPath = "$mappedPath\seal.csv"
+            $sealDictionary = @(
+                "ValueKey,NewValue",
+                "AB,XY",
+                "XY,XY"
+            )
+            Set-Content -Path $sealDictionaryPath -Value $sealDictionary
+
+            $splatGaugeConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "Gauge"
+                Column      = "Level"
+                Path        = $mappedPath
+            }
+            $gaugeConfigFile = New-DbaDbMaskingConfig @splatGaugeConfig
+            $gaugeConfig = Get-Content -Path $gaugeConfigFile.FullName -Raw | ConvertFrom-Json
+            $gaugeColumn = $gaugeConfig.Tables[0].Columns | Where-Object Name -eq "Level"
+            $gaugeColumn.Deterministic = $true
+            $gaugeConfigPath = "$mappedPath\gauge.json"
+            $gaugeConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $gaugeConfigPath
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            # A column of a unique index got a generated value without a look at the dictionary: AB did not become XY,
+            # the two rows with CD got two different codes, and the dictionary was given a second value for AB.
+            $mappedExportPath = "$mappedPath\export"
+            $splatMappedMasking = @{
+                SqlInstance          = $TestConfig.InstanceSingle
+                Database             = $dbName
+                FilePath             = $mappedConfigPath
+                DictionaryFilePath   = $mappedDictionaryPath
+                DictionaryExportPath = $mappedExportPath
+            }
+            $mappedResults = @(Invoke-DbaDbDataMasking @splatMappedMasking)
+            $mappedWarning = $WarnVar
+            $mappedExportFile = Get-ChildItem -Path $mappedExportPath -Filter "*.Dictionary.csv"
+            $mappedExport = @(Import-Csv -Path $mappedExportFile.FullName)
+            $splatMappedData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT Id, Code, Slot FROM dbo.Ticket ORDER BY Id"
+            }
+            $mappedData = @(Invoke-DbaQuery @splatMappedData)
+
+            $splatSealMasking = @{
+                SqlInstance        = $TestConfig.InstanceSingle
+                Database           = $dbName
+                FilePath           = $sealConfigPath
+                DictionaryFilePath = $sealDictionaryPath
+                WarningAction      = "SilentlyContinue"
+            }
+            $sealResults = @(Invoke-DbaDbDataMasking @splatSealMasking)
+            $sealWarning = $WarnVar
+            $splatSealData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT Id, Code FROM dbo.Seal ORDER BY Id"
+            }
+            $sealData = @(Invoke-DbaQuery @splatSealData)
+
+            $splatGaugeMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                FilePath    = $gaugeConfigPath
+            }
+            $gaugeResults = @(Invoke-DbaDbDataMasking @splatGaugeMasking)
+            $gaugeWarning = $WarnVar
+            $splatGaugeData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT Id, Level FROM dbo.Gauge ORDER BY Id"
+            }
+            $gaugeData = @(Invoke-DbaQuery @splatGaugeData)
+        }
+
+        It "Masks the table without a warning" {
+            $mappedWarning | Should -BeNullOrEmpty
+            @($mappedResults | Where-Object Table -eq "Ticket").Status | Should -Be "Successful"
+        }
+
+        It "Takes the new value from the dictionary" {
+            $mappedData[0].Code | Should -BeExactly "XY"
+        }
+
+        It "Gives the rows with the same value the same new value" {
+            $mappedData[1].Code | Should -MatchExactly "^[A-Z]{2}$"
+            $mappedData[1].Code | Should -Not -Be "CD"
+            $mappedData[2].Code | Should -BeExactly $mappedData[1].Code
+            $mappedData[3].Code | Should -Not -Be "EF"
+        }
+
+        It "Adds the new values to the dictionary once" {
+            $mappedExport.Count | Should -Be 3
+            ($mappedExport | Where-Object ValueKey -eq "AB").NewValue | Should -BeExactly "XY"
+            ($mappedExport | Where-Object ValueKey -eq "CD").NewValue | Should -BeExactly $mappedData[1].Code
+            ($mappedExport | Where-Object ValueKey -eq "EF").NewValue | Should -BeExactly $mappedData[3].Code
+        }
+
+        It "Stops after one try when the unique index does not accept the value from the dictionary" {
+            ($sealWarning -join " ") | Should -BeLike "*Could not create a unique row after 1 tries*"
+            ($sealWarning -join " ") | Should -BeLike "*SQL Server error 2601*"
+            ($sealWarning -join " ") | Should -BeLike "*values from the dictionary*"
+            $sealResults | Where-Object Table -eq "Seal" | Should -BeNullOrEmpty
+        }
+
+        It "Leaves the table as it was when the value from the dictionary is not accepted" {
+            ($sealData.Code -join ",") | Should -BeExactly "AB,XY"
+        }
+
+        It "Gives a row with 0 a new value without a look at the dictionary" {
+            # The masking of the rows takes a 0 for no value and does not look it up. The look at the dictionary for
+            # the unique index failed on it for a column that takes no NULL, and the row kept its 0.
+            $gaugeWarning | Should -BeNullOrEmpty
+            @($gaugeResults | Where-Object Table -eq "Gauge").Status | Should -Be "Successful"
+            $gaugeData[0].Level | Should -Not -Be 0
+        }
+    }
+
     Context "When a row has no value for a generator that works on the value" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
@@ -1329,7 +1565,7 @@ VALUES ('1'), ('2'), ('3'), ('4'), ('5'), ('6'), ('7'), ('8'), ('9');
             $splatDigitTable = @{
                 SqlInstance = $TestConfig.InstanceSingle
                 Database    = "tempdb"
-                Query       = "SELECT COUNT(*) AS UniqueTables FROM sys.tables WHERE name LIKE N'dbatools[_]masking[_]' + CONVERT(NVARCHAR(20), DB_ID(N'$dbName')) + N'[_]%'"
+                Query       = "SELECT COUNT(*) AS UniqueTables FROM sys.tables WHERE name LIKE N'%dbatools[_]masking[_]' + CONVERT(NVARCHAR(20), DB_ID(N'$dbName')) + N'[_]%'"
             }
             (Invoke-DbaQuery @splatDigitTable).UniqueTables | Should -Be 0
 
