@@ -61,7 +61,7 @@ function Invoke-DbaXEReplay {
 
         When -Raw is specified, the output of sqlcmd is returned unmodified, including headers and formatting lines. The error output of sqlcmd is not part of it, see below.
 
-        When -Raw is not specified, output is filtered to remove sqlcmd formatting lines and column headers (lines containing only dashes), but query results and messages remain intact.
+        When -Raw is not specified, every line is trimmed, and empty lines and lines with a run of 84 or more dashes, which sqlcmd writes under the header of a wide column, are left out. Every other line stays, also the underline of a narrower column: in the output of sqlcmd it cannot be told apart from a result row or a message made of dashes.
 
         If a replayed batch fails, the error message from sqlcmd is returned as a string. If no output is produced by the queries, nothing is returned.
 
@@ -273,12 +273,10 @@ function Invoke-DbaXEReplay {
                         # The last lines of the output, for the warning below. The array is cut back to ten lines whenever
                         # it reaches twenty.
                         $outputTail = @()
-                        # sqlcmd underlines every column header with dashes as wide as the column, and several columns give
-                        # one line of dash runs with spaces in between. Only the line right after a header is such an
-                        # underline: the rows that follow it can be dashes as well, up to the empty line that ends the
-                        # result set.
-                        $inRows = $false
-                        $previousLine = ""
+                        # sqlcmd underlines every column header with dashes as wide as the column. A result row or a message
+                        # can be made of dashes as well, and the text of sqlcmd cannot tell them apart from an underline,
+                        # after an empty cell or a message not even by its position. So only empty lines and lines with a
+                        # run of 84 dashes, the underline of a wide column, are left out, as always.
                         while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
                             $newline = $line.Trim()
                             if ($newline) {
@@ -291,14 +289,9 @@ function Invoke-DbaXEReplay {
                                 $line
                                 continue
                             }
-                            if (-not $newline) {
-                                $inRows = $false
-                            } elseif (-not $inRows -and $previousLine -and $newline -match "^[-\s]+$") {
-                                $inRows = $true
-                            } else {
+                            if ($newline -and $newline -notmatch "-{84}") {
                                 "$newline"
                             }
-                            $previousLine = $newline
                         }
                         $process.WaitForExit()
                         $replayFinished = $true

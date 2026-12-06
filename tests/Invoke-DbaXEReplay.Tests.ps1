@@ -123,26 +123,58 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             }
             $results = $batch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle
 
-            # Rows can be dashes as well. Only the line under the header is the underline of sqlcmd.
+            # Rows can be dashes as well, and they stay.
             $dashBatch = [PSCustomObject]@{
                 Name       = "sql_batch_completed"
                 batch_text = "SELECT dbatoolsci_value FROM (VALUES ('a'), ('-'), ('- -')) AS t (dbatoolsci_value)"
             }
             $dashResults = $dashBatch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle
+
+            # The underline of a column wider than 84 characters is left out.
+            $wideBatch = [PSCustomObject]@{
+                Name       = "sql_batch_completed"
+                batch_text = "SELECT CAST(REPLICATE('x', 100) AS varchar(100)) AS dbatoolsci_wide"
+            }
+            $wideResults = $wideBatch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle
+
+            # An empty cell gives an empty line as well, which does not end the result set.
+            $emptyCellBatch = [PSCustomObject]@{
+                Name       = "sql_batch_completed"
+                batch_text = "SELECT v AS dbatoolsci_cell FROM (VALUES (1, 'a'), (2, ''), (3, 'b'), (4, '-')) AS t (n, v) ORDER BY n"
+            }
+            $emptyCellResults = $emptyCellBatch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle
+
+            # A message of dashes right after another message.
+            $messageBatch = [PSCustomObject]@{
+                Name       = "sql_batch_completed"
+                batch_text = "PRINT 'dbatoolsci_message'; PRINT '---';"
+            }
+            $messageResults = $messageBatch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle
         }
 
         It "keeps the column headers" {
             ($results -join " ") | Should -BeLike "*dbatoolsci_first*dbatoolsci_second*"
         }
 
-        It "leaves out the dashes that underline the column headers" {
-            $results | Where-Object { $PSItem -match "^[-\s]+$" } | Should -BeNullOrEmpty
-            $dashResults | Where-Object { $PSItem -match "^-{16}$" } | Should -BeNullOrEmpty
+        It "leaves out the underline of a wide column" {
+            ($wideResults -join " ") | Should -BeLike "*dbatoolsci_wide*"
+            @($wideResults | Where-Object { $PSItem -eq ("x" * 100) }) | Should -HaveCount 1
+            $wideResults | Where-Object { $PSItem -match "-{84}" } | Should -BeNullOrEmpty
         }
 
         It "keeps the rows that are dashes" {
             @($dashResults | Where-Object { $PSItem -eq "-" }) | Should -HaveCount 1
             @($dashResults | Where-Object { $PSItem -eq "- -" }) | Should -HaveCount 1
+        }
+
+        It "keeps a row of dashes after an empty cell" {
+            @($emptyCellResults | Where-Object { $PSItem -eq "b" }) | Should -HaveCount 1
+            @($emptyCellResults | Where-Object { $PSItem -eq "-" }) | Should -HaveCount 1
+        }
+
+        It "keeps a message of dashes after another message" {
+            @($messageResults | Where-Object { $PSItem -eq "dbatoolsci_message" }) | Should -HaveCount 1
+            @($messageResults | Where-Object { $PSItem -eq "---" }) | Should -HaveCount 1
         }
     }
 
