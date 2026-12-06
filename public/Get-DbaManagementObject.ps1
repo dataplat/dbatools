@@ -81,6 +81,9 @@ function Get-DbaManagementObject {
         $scriptBlock = {
             $VersionNumber = [int]$args[0]
             $remote = $args[1]
+            # The load templates put a path in single quotes. PowerShell takes the typographic single quotes for quotes as
+            # well, so every one of the five is doubled, as EscapeSingleQuotedStringContent of PowerShell does.
+            $singleQuoteChars = "[" + [char]0x27 + [char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B + "]"
             <# DO NOT use Write-Message as this is inside of a script block #>
             Write-Verbose -Message "Checking currently loaded SMO, SqlClient, and related assemblies"
             $loadedassemblies = [AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.Fullname -like "Microsoft.SqlServer.SMO,*" -or $_.Fullname -like "*.smo.*" -or $_.Fullname -like "*SqlClient*" -or $_.Fullname -like "*sqlclient*sni*" }
@@ -147,7 +150,7 @@ function Get-DbaManagementObject {
                             Path         = [string]$loadedversionPath
                             # In single quotes, with an apostrophe of the path doubled: a path with a space, as under
                             # C:\Program Files, was split into several arguments.
-                            LoadTemplate = [string]("Add-Type -Path '" + ([string]$loadedversionPath).Replace("'", "''") + "'")
+                            LoadTemplate = [string]("Add-Type -Path '" + (([string]$loadedversionPath) -replace $singleQuoteChars, "`$0`$0") + "'")
                         }
                     } else {
                         <# DO NOT use Write-Message as this is inside of a script block #>
@@ -169,7 +172,7 @@ function Get-DbaManagementObject {
                                 Version      = [string]$localversion
                                 Loaded       = [bool]$isLoaded
                                 Path         = [string]$loadedversionPath
-                                LoadTemplate = [string]("Add-Type -Path '" + ([string]$loadedversionPath).Replace("'", "''") + "'")
+                                LoadTemplate = [string]("Add-Type -Path '" + (([string]$loadedversionPath) -replace $singleQuoteChars, "`$0`$0") + "'")
                             }
                         }
                     }
@@ -198,7 +201,7 @@ function Get-DbaManagementObject {
                             Version      = [string]$assemblyVersion
                             Loaded       = $true
                             Path         = [string]$assembly.Location
-                            LoadTemplate = [string]("Add-Type -Path '" + ([string]$assembly.Location).Replace("'", "''") + "'")
+                            LoadTemplate = [string]("Add-Type -Path '" + (([string]$assembly.Location) -replace $singleQuoteChars, "`$0`$0") + "'")
                         }
                     }
                 }
@@ -284,6 +287,10 @@ function Get-DbaManagementObject {
                     $sniDir = [System.IO.Path]::GetDirectoryName($sniPath)
                     while ($sniDir -and -not $sqlClientAssembly) {
                         $sniDir = [System.IO.Path]::GetDirectoryName($sniDir)
+                        # Above the root of the drive there is no folder left, and Join-Path refuses $null.
+                        if (-not $sniDir) {
+                            break
+                        }
                         $potentialSqlClientPath = Join-Path $sniDir "Microsoft.Data.SqlClient.dll"
                         $sqlClientAssembly = $loadedassemblies | Where-Object { $_.Location -eq $potentialSqlClientPath }
                     }
@@ -299,7 +306,7 @@ function Get-DbaManagementObject {
                         Version      = [string]$moduleVersion
                         Loaded       = $true
                         Path         = [string]$sniModule.FileName
-                        LoadTemplate = if ($sqlClientPath) { [string]("Add-Type -Path '" + ([string]$sqlClientPath).Replace("'", "''") + "' -ReferencedAssemblies '" + ([string]$sniModule.FileName).Replace("'", "''") + "'") } else { "" }
+                        LoadTemplate = if ($sqlClientPath) { [string]("Add-Type -Path '" + (([string]$sqlClientPath) -replace $singleQuoteChars, "`$0`$0") + "' -ReferencedAssemblies '" + (([string]$sniModule.FileName) -replace $singleQuoteChars, "`$0`$0") + "'") } else { "" }
                     }
                 }
             }

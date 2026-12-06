@@ -82,4 +82,97 @@ Describe $CommandName -Tag IntegrationTests {
             }
         }
     }
+
+    Context "A path with a typographic apostrophe and an SNI module without SqlClient" {
+        BeforeAll {
+            # Both need modules loaded from folders of the test, and a loaded module keeps its file locked as long as the
+            # process lives. So a child process of the same edition loads them, runs the command and ends, and the folders
+            # can be removed afterwards.
+            $probeRoot = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath "ManagementObjectProbe-$(Get-Random)"
+            # A typographic apostrophe, which PowerShell takes for a single quote as well.
+            $quoteFolder = Join-Path -Path $probeRoot -ChildPath "a\b\O$([char]0x2019)Connor"
+            # No folder above this one holds a SqlClient assembly.
+            $sniFolder = Join-Path -Path $probeRoot -ChildPath "sni"
+            $buildFolder = Join-Path -Path $probeRoot -ChildPath "build"
+            $null = New-Item -Path $quoteFolder, $sniFolder, $buildFolder -ItemType Directory
+
+            # An assembly whose name contains SqlClient, which the command reports with a load template. Windows PowerShell
+            # builds it, because it names the assembly after its file, while PowerShell 7 gives it a random name. It is
+            # built in a plain folder and copied, so the compiler never sees the apostrophe.
+            $buildPath = Join-Path -Path $buildFolder -ChildPath "dbatoolsci.SqlClient.Probe.dll"
+            $buildScript = {
+                param (
+                    $OutputPath
+                )
+                Add-Type -TypeDefinition "namespace DbatoolsCiProbe { public class SqlClientProbe { } }" -OutputAssembly $OutputPath -OutputType Library
+            }
+            $null = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command $buildScript -args $buildPath
+
+            $probeScript = {
+                param (
+                    $ModuleManifest,
+                    $BuildPath,
+                    $QuoteFolder,
+                    $SniFolder
+                )
+                try {
+                    $probeAssemblyPath = Join-Path -Path $QuoteFolder -ChildPath "dbatoolsci.SqlClient.Probe.dll"
+                    Copy-Item -Path $BuildPath -Destination $probeAssemblyPath
+                    Copy-Item -Path $buildPath -Destination $probeAssemblyPath
+                    $null = [System.Reflection.Assembly]::LoadFrom($probeAssemblyPath)
+
+                    # A native module whose name contains SNI: a copy of a small system library.
+                    $probeSniPath = Join-Path -Path $SniFolder -ChildPath "dbatoolsciSNIprobe.dll"
+                    Copy-Item -Path "$env:SystemRoot\System32\version.dll" -Destination $probeSniPath
+                    $loaderDefinition = @"
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+public static extern System.IntPtr LoadLibrary(string lpFileName);
+"@
+                    Add-Type -Name ProbeLoader -Namespace DbatoolsCiProbe -MemberDefinition $loaderDefinition
+                    $null = [DbatoolsCiProbe.ProbeLoader]::LoadLibrary($probeSniPath)
+
+                    Import-Module $ModuleManifest
+                    $probeObjects = Get-DbaManagementObject -ComputerName $env:COMPUTERNAME -WarningVariable probeWarnings -WarningAction SilentlyContinue
+                    $probeObjects | Where-Object Path -like "*dbatoolsci*probe*"
+                    foreach ($probeWarning in $probeWarnings) {
+                        [PSCustomObject]@{
+                            Warning = "$probeWarning"
+                        }
+                    }
+                } catch {
+                    [PSCustomObject]@{
+                        Warning = "The probe failed: $($PSItem.Exception.Message)"
+                    }
+                }
+            }
+            $moduleManifest = Join-Path -Path (Get-Module -Name dbatools | Where-Object ModuleType -eq "Script").ModuleBase -ChildPath "dbatools.psd1"
+            $probeOutput = & (Get-Process -Id $PID).Path -NoProfile -Command $probeScript -args $moduleManifest, $buildPath, $quoteFolder, $sniFolder
+            $probeRows = @($probeOutput | Where-Object Path)
+            $probeWarningTexts = @($probeOutput | Where-Object Warning | ForEach-Object Warning)
+        }
+
+        AfterAll {
+            Remove-Item -Path $probeRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        It "passes the path with the typographic apostrophe as one argument" {
+            $probeWarningTexts | Should -BeNullOrEmpty
+            $quoteRow = @($probeRows | Where-Object { (Split-Path -Path $PSItem.Path -Leaf) -eq "dbatoolsci.SqlClient.Probe.dll" })
+            $quoteRow | Should -HaveCount 1
+            $quoteRow[0].Path | Should -BeLike "*O$([char]0x2019)Connor*"
+            $quoteParseErrors = $null
+            $quoteAst = [System.Management.Automation.Language.Parser]::ParseInput($quoteRow[0].LoadTemplate, [ref]$null, [ref]$quoteParseErrors)
+            $quoteParseErrors | Should -BeNullOrEmpty
+            $quoteCommand = $quoteAst.Find({ param ($ast) $ast -is [System.Management.Automation.Language.CommandAst] }, $true)
+            $quoteCommand.CommandElements | Should -HaveCount 3
+            $quoteCommand.CommandElements[2].Value | Should -Be $quoteRow[0].Path
+        }
+
+        It "reports the SNI module without SqlClient above it, with an empty load template" {
+            $probeWarningTexts | Should -BeNullOrEmpty
+            $sniRow = @($probeRows | Where-Object { (Split-Path -Path $PSItem.Path -Leaf) -eq "dbatoolsciSNIprobe.dll" })
+            $sniRow | Should -HaveCount 1
+            $sniRow[0].LoadTemplate | Should -BeNullOrEmpty
+        }
+    }
 }
