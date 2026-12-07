@@ -115,6 +115,7 @@ function Remove-DbaDatabase {
         $InputObject = $InputObject | Where-Object { $_.Name -notin $system_dbs }
 
         foreach ($db in $InputObject) {
+            $userAccessBefore = "$($db.UserAccess)"
             try {
                 $server = $db.Parent
                 if ($Pscmdlet.ShouldProcess("$db on $server", "KillDatabase")) {
@@ -159,15 +160,32 @@ function Remove-DbaDatabase {
                             }
                         }
                     } catch {
+                        $dropError = $_
                         Write-Message -Level Verbose -Message "Could not drop database $db on $server"
+
+                        # The second attempt sets the database to SINGLE_USER before it drops it. When the drop fails, give the database back the user access it had.
+                        $userAccessModes = @{
+                            Multiple   = "MULTI_USER"
+                            Single     = "SINGLE_USER"
+                            Restricted = "RESTRICTED_USER"
+                        }
+                        if ($userAccessModes.ContainsKey($userAccessBefore)) {
+                            try {
+                                $null = $server.Query("IF EXISTS (SELECT * FROM sys.databases WHERE name = N'$($db.name.Replace("'", "''"))' AND state = 0 AND user_access_desc <> '$($userAccessModes[$userAccessBefore])') ALTER DATABASE $db SET $($userAccessModes[$userAccessBefore])")
+                            } catch {
+                                Write-Message -Level Verbose -Message "Could not restore the user access of database $db on $server"
+                            }
+                        }
 
                         [PSCustomObject]@{
                             ComputerName = $server.ComputerName
                             InstanceName = $server.ServiceName
                             SqlInstance  = $server.DomainInstanceName
                             Database     = $db.name
-                            Status       = (Get-ErrorMessage -Record $_)
+                            Status       = (Get-ErrorMessage -Record $dropError)
                         }
+
+                        Stop-Function -Message "Failed to drop database $db on $server" -ErrorRecord $dropError -Target $db -Continue
                     }
                 }
             }
