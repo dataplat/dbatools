@@ -1112,6 +1112,91 @@ VALUES ('1', 'Open'), ('2', 'Open'), ('1', 'Closed');
         }
     }
 
+    Context "When the filter of a unique index spells a column name in another case" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $casePath = "$tempPath\case"
+            $null = New-Item -Path $casePath -ItemType Directory
+
+            # SQL Server stores the filter with the names as the CREATE INDEX spells them, so the filters below read
+            # [category] and [code], not [Category] and [Code]. UX_Pass_Code reads a column that is not masked, which
+            # the copy of the index needs. UX_Pass_Ref reads Code, which is masked and not in its key, so the index is
+            # left to SQL Server. The copy did not find either column, and its index could not be created.
+            $caseSql = @"
+CREATE TABLE dbo.Pass
+(
+    Id       INT IDENTITY PRIMARY KEY,
+    Code     INT NOT NULL,
+    Ref      INT NOT NULL,
+    Category VARCHAR(10) NOT NULL
+);
+CREATE UNIQUE INDEX UX_Pass_Code ON dbo.Pass (Code) WHERE category = 'Open';
+CREATE UNIQUE INDEX UX_Pass_Ref ON dbo.Pass (Ref) WHERE code > 0;
+INSERT INTO dbo.Pass (Code, Ref, Category)
+VALUES (1, 1, 'Open'), (2, 2, 'Open'), (1, 3, 'Closed');
+"@
+            $splatCaseSetup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = $caseSql
+            }
+            $null = Invoke-DbaQuery @splatCaseSetup
+
+            $splatCaseConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "Pass"
+                Column      = "Code", "Ref"
+                Path        = $casePath
+            }
+            $caseConfigFile = New-DbaDbMaskingConfig @splatCaseConfig
+            $caseConfig = Get-Content -Path $caseConfigFile.FullName -Raw | ConvertFrom-Json
+            # Numbers from 1000 on, so every new value differs from the value that the row had
+            foreach ($caseColumn in $caseConfig.Tables[0].Columns) {
+                $caseColumn.MaskingType = "Random"
+                $caseColumn.SubType = "Number"
+                $caseColumn.MinValue = 1000
+                $caseColumn.MaxValue = 100000
+            }
+            $caseConfigPath = "$casePath\case.json"
+            $caseConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $caseConfigPath
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatCaseMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                FilePath    = $caseConfigPath
+            }
+            $caseResults = @(Invoke-DbaDbDataMasking @splatCaseMasking)
+            $caseWarning = $WarnVar
+
+            $splatCaseData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT Id, Code, Ref, Category FROM dbo.Pass ORDER BY Id"
+            }
+            $caseData = @(Invoke-DbaQuery @splatCaseData)
+        }
+
+        It "Masks the table without a warning" {
+            $caseWarning | Should -BeNullOrEmpty
+            $caseResults.Count | Should -Be 1
+            $caseResults[0].Status | Should -Be "Successful"
+            $caseResults[0].Rows | Should -Be 3
+        }
+
+        It "Gives every row a new value that the unique indexes accept" {
+            $caseData.Count | Should -Be 3
+            foreach ($caseRow in $caseData) {
+                $caseRow.Code | Should -BeGreaterOrEqual 1000
+                $caseRow.Ref | Should -BeGreaterOrEqual 1000
+            }
+            @($caseData | Where-Object Category -eq "Open" | Select-Object -ExpandProperty Code -Unique).Count | Should -Be 2
+            @($caseData.Ref | Select-Object -Unique).Count | Should -Be 3
+            $caseData.Category | Should -Be @("Open", "Open", "Closed")
+        }
+    }
+
     Context "When a deterministic column is part of a unique index" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true

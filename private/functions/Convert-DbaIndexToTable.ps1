@@ -174,7 +174,11 @@ function Convert-DbaIndexToTable {
                         Write-Message -Message "The filter of index [$($indexObject.Name)] has a character outside of ASCII. SQL Server checks its values when the table is updated." -Level Verbose
                         continue
                     }
-                    [array]$filterColumnNames = $tableObject.Columns | Where-Object { $filterDefinition.Contains("[$($_.Name.Replace("]", "]]"))]") } | Select-Object -ExpandProperty Name
+                    # The names in the filter are spelled as in the CREATE INDEX, not as the columns are named: WHERE
+                    # kon IS NOT NULL is stored as ([kon] IS NOT NULL) for a column Kon. So the names are compared
+                    # without regard to case. A column that a case sensitive database tells apart from another one
+                    # only by case is then copied as well, which changes nothing about what the copy rejects.
+                    [array]$filterColumnNames = $tableObject.Columns | Where-Object { $filterDefinition.IndexOf("[$($_.Name.Replace("]", "]]"))]", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | Select-Object -ExpandProperty Name
                 }
 
                 if ($Column) {
