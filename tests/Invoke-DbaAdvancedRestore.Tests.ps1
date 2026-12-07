@@ -186,6 +186,13 @@ Describe $CommandName -Tag UnitTests {
 }
 
 Describe $CommandName -Tag IntegrationTests {
+    BeforeDiscovery {
+        # An online page restore needs the Enterprise features, which Developer and Evaluation editions have as well.
+        # Everything else cannot do one, so the tests for it are skipped there.
+        $pageRestoreServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+        $canRestorePageOnline = $pageRestoreServer.EngineEdition -eq "EnterpriseOrDeveloper"
+    }
+
     BeforeAll {
         # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
         $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
@@ -479,6 +486,100 @@ Describe $CommandName -Tag IntegrationTests {
             $openIds = $restoreRecords | Group-Object -Property ActivityId | Where-Object { @($PSItem.Group)[-1].RecordType -ne "Completed" } | Select-Object -ExpandProperty Name
             $restoreRecords | Where-Object Activity -like "Restoring $restoreDbName*" | Should -Not -BeNullOrEmpty
             $openIds | Should -BeNullOrEmpty
+        }
+    }
+
+    Context "A page restore leaves the database as it is (#10898)" -Skip:(-not $canRestorePageOnline) {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $pageDbName = "dbatoolsci_advpage_$(Get-Random)"
+            $pageBackupPath = "$backupPath\page"
+            $null = New-Item -Path $pageBackupPath -ItemType Directory
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $pageDbName -RecoveryModel Full
+            $splatCreateTable = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $pageDbName
+                Query       = "CREATE TABLE dbo.testpage (filler char(8000)); INSERT dbo.testpage VALUES (REPLICATE('a', 8000)); INSERT dbo.testpage VALUES (REPLICATE('b', 8000))"
+            }
+            $null = Invoke-DbaQuery @splatCreateTable
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -BackupDirectory $pageBackupPath -Type Full
+            $splatFindPage = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $pageDbName
+                Query       = "SELECT TOP 1 allocated_page_file_id AS FileId, allocated_page_page_id AS PageId FROM sys.dm_db_database_page_allocations(DB_ID(), OBJECT_ID('dbo.testpage'), 0, NULL, 'DETAILED') WHERE page_type = 1"
+            }
+            $testPage = Invoke-DbaQuery @splatFindPage
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Query "INSERT dbo.testpage VALUES (REPLICATE('c', 8000))"
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -BackupDirectory $pageBackupPath -Type Log
+
+            $pageHistory = Get-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -Path $pageBackupPath |
+                Select-DbaBackupInformation |
+                Format-DbaBackupInformation |
+                Test-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -WithReplace
+
+            $splatPageRestore = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                PageRestore = @([PSCustomObject]@{ FileId = $testPage.FileId; PageID = $testPage.PageId })
+            }
+            $null = $pageHistory | Invoke-DbaAdvancedRestore @splatPageRestore
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "does not leave the database in RESTRICTED_USER" {
+            $splatAccess = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Query       = "SELECT user_access_desc, state_desc FROM sys.databases WHERE name = N'$pageDbName'"
+            }
+            $databaseState = Invoke-DbaQuery @splatAccess
+            $databaseState.user_access_desc | Should -Be "MULTI_USER"
+            $databaseState.state_desc | Should -Be "ONLINE"
+        }
+    }
+
+    Context "A restore over an existing database with a name that needs quoting" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $quotedDbName = "dbatoolsci adv]quote $(Get-Random)"
+            $quotedBackupPath = "$backupPath\quoted"
+            $null = New-Item -Path $quotedBackupPath -ItemType Directory
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $quotedDbName
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $quotedDbName -BackupDirectory $quotedBackupPath -Type Full
+            $quotedHistory = Get-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -Path $quotedBackupPath |
+                Select-DbaBackupInformation |
+                Format-DbaBackupInformation |
+                Test-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -WithReplace
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $quotedDbName -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "takes the sessions off the database without a failing ALTER DATABASE" {
+            $splatQuotedRestore = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                WithReplace     = $true
+                EnableException = $true
+            }
+            $restoreOutput = $quotedHistory | Invoke-DbaAdvancedRestore @splatQuotedRestore -Verbose 4>&1
+            $restoreOutput | Where-Object { $PSItem -is [System.Management.Automation.VerboseRecord] -and $PSItem.Message -like "*No processes to kill*" } | Should -BeNullOrEmpty
+            (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "SELECT user_access_desc FROM sys.databases WHERE name = N'$($quotedDbName.Replace("'", "''"))'").user_access_desc | Should -Be "MULTI_USER"
         }
     }
 }

@@ -337,11 +337,18 @@ function Invoke-DbaAdvancedRestore {
             $databaseRestoreStartTime = Get-Date
             if ($database -in $server.Databases.Name) {
                 if (-not $OutputScriptOnly -and -not $VerifyOnly -and $server.DatabaseEngineEdition -ne "SqlManagedInstance") {
-                    if ($Pscmdlet.ShouldProcess("Killing processes in $database on $SqlInstance as it exists and WithReplace specified  `n", "Cannot proceed if processes exist, ", "Database Exists and WithReplace specified, need to kill processes to restore")) {
+                    # A page restore leaves the database as it is: an online page restore keeps it online and for the offline
+                    # one it is already restoring. Taking it offline and putting it in RESTRICTED_USER would only leave the
+                    # database restricted for good after the restore (#10898).
+                    if ($null -eq $Pages -and $Pscmdlet.ShouldProcess("Killing processes in $database on $SqlInstance as it exists and WithReplace specified  `n", "Cannot proceed if processes exist, ", "Database Exists and WithReplace specified, need to kill processes to restore")) {
                         try {
                             Write-Message -Level Verbose -Message "Killing processes on $database"
                             $null = Stop-DbaProcess -SqlInstance $server -Database $database -WarningAction Silentlycontinue
-                            $null = $server.Query("ALTER DATABASE $database SET OFFLINE WITH ROLLBACK IMMEDIATE; ALTER DATABASE $database SET RESTRICTED_USER; ALTER DATABASE $database SET ONLINE WITH ROLLBACK IMMEDIATE", 'master')
+                            # With -Continue the database is restoring or in standby, where the ALTER DATABASE statements fail.
+                            if ($true -ne $Continue) {
+                                $quotedDatabase = "[" + $database.Replace("]", "]]") + "]"
+                                $null = $server.Query("ALTER DATABASE $quotedDatabase SET OFFLINE WITH ROLLBACK IMMEDIATE; ALTER DATABASE $quotedDatabase SET RESTRICTED_USER; ALTER DATABASE $quotedDatabase SET ONLINE WITH ROLLBACK IMMEDIATE", 'master')
+                            }
                             $server.ConnectionContext.Connect()
                         } catch {
                             Write-Message -Level Verbose -Message "No processes to kill in $database"
