@@ -59,6 +59,7 @@ function Remove-DbaDatabase {
         - Status: Either "Dropped" when the database was successfully removed, or the error message if removal failed
 
         The command returns results for each database processed even if some fail. Failed databases will have the error message in the Status property instead of "Dropped".
+        A failed drop also writes a warning, or throws an exception when -EnableException is used. The database keeps the user access it had before the attempt.
 
     .EXAMPLE
         PS C:\> Remove-DbaDatabase -SqlInstance sql2016 -Database containeddb
