@@ -151,7 +151,10 @@ function Dismount-DbaDatabase {
                 Stop-Function -Message "$db on $server is part of an Availability Group ($ag). Use -Force to drop from $ag availability group to detach. Alternatively, you can use the safer backup/restore method." -Target $db -Continue
             }
 
-            $sessions = Get-DbaProcess -SqlInstance $db.Parent -Database $db.Name
+            # Only user sessions count. Some background sessions of the engine carry the ID of a database: the offline
+            # checkpoint of a database with memory-optimized tables, or a DB MIRROR session that database mirroring
+            # leaves behind until the instance restarts. They do not prevent the detach and cannot be killed.
+            $sessions = Get-DbaProcess -SqlInstance $db.Parent -Database $db.Name | Where-Object IsSystem -eq $false
 
             if ($sessions -and !$Force) {
                 Stop-Function -Message "$db on $server currently has connected users and cannot be dropped. Use -Force to kill all connections and detach the database." -Target $db -Continue
