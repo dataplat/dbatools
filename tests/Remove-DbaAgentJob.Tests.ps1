@@ -187,6 +187,46 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "Command removes a job whose name has characters outside the code page (#10871)" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # U+02BC (modifier letter apostrophe) becomes a plain apostrophe in a varchar literal,
+            # so a job that only differs by it is created as well, to show that it is left alone.
+            $unicodeSuffix = Get-Random
+            $unicodeJobName = "dbatoolsci_testjob_$unicodeSuffix$([char]0x02BC)s"
+            $asciiJobName = "dbatoolsci_testjob_$unicodeSuffix's"
+            $null = New-DbaAgentJob -SqlInstance $TestConfig.InstanceSingle -Job $unicodeJobName
+            $null = New-DbaAgentJob -SqlInstance $TestConfig.InstanceSingle -Job $asciiJobName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $results = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceSingle -Job $unicodeJobName | Remove-DbaAgentJob
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceSingle -Job $unicodeJobName, $asciiJobName | Remove-DbaAgentJob -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "reports the job as dropped" {
+            @($results).Count | Should -Be 1
+            $results.Name | Should -Be $unicodeJobName
+            $results.Status | Should -Be "Dropped"
+        }
+
+        It "removes the job" {
+            Get-DbaAgentJob -SqlInstance $TestConfig.InstanceSingle -Job $unicodeJobName | Should -BeNullOrEmpty
+        }
+
+        It "does not remove the job whose name only differs by the apostrophe" {
+            Get-DbaAgentJob -SqlInstance $TestConfig.InstanceSingle -Job $asciiJobName | Should -Not -BeNullOrEmpty
+        }
+    }
+
     Context "The connection of the caller keeps its database (#10555)" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true

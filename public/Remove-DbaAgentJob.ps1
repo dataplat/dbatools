@@ -138,7 +138,7 @@ function Remove-DbaAgentJob {
                     Write-Message -Level SomewhatVerbose -Message "Removing job"
                     # The procedure is named in full so that it does not need the connection to be in msdb.
                     # Going through the msdb database would leave the connection of the caller there. See #10555.
-                    $dropJobQuery = ("EXEC msdb.dbo.sp_delete_job @job_name = '{0}', @delete_history = {1}, @delete_unused_schedule = {2}" -f $currentJob.Name.Replace("'", "''"), $dropHistory, $dropSchedule)
+                    $dropJobQuery = ("EXEC msdb.dbo.sp_delete_job @job_name = N'{0}', @delete_history = {1}, @delete_unused_schedule = {2}" -f $currentJob.Name.Replace("'", "''"), $dropHistory, $dropSchedule)
                     $null = $server.ConnectionContext.ExecuteNonQuery($dropJobQuery)
                     $server.JobServer.Jobs.Refresh()
                     Remove-TeppCacheItem -SqlInstance $server -Type job -Name $currentJob.Name
