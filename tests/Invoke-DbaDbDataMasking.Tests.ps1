@@ -786,6 +786,423 @@ SELECT
         }
     }
 
+    BeforeDiscovery {
+        # For a number, both sub types are a shuffle of its digits, like Random/Shuffle
+        $pinCases = @(
+            @{ PinSubType = "String" }
+            @{ PinSubType = "String2" }
+        )
+    }
+
+    Context "When Random/<PinSubType> masks an integer PIN" -ForEach $pinCases {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $pinPath = "$tempPath\pin$PinSubType"
+            $null = New-Item -Path $pinPath -ItemType Directory
+
+            # The masking of the rows shuffles the digits of a number for both sub types. The preparation for a unique
+            # index did not: it gave the indexed PIN four letters, which an int column does not take, and the PIN
+            # stayed as it was. A text in the key of a unique index is not shuffled: it gets a new text from the
+            # characters of its CharacterString, as it always did. A shuffle of AAAAAAAA is AAAAAAAA.
+            $pinTable = "Pin$PinSubType"
+            $pinSql = @"
+CREATE TABLE dbo.$pinTable
+(
+    Id       INT IDENTITY PRIMARY KEY,
+    Pin      INT NOT NULL UNIQUE CHECK (Pin BETWEEN 1000 AND 9999),
+    OtherPin INT NOT NULL CHECK (OtherPin BETWEEN 1000 AND 9999),
+    Label    VARCHAR(8) NOT NULL UNIQUE
+);
+INSERT INTO dbo.$pinTable (Pin, OtherPin, Label)
+VALUES (1234, 1234, 'AAAAAAAA'), (5678, 5678, 'BBBBBBBB');
+"@
+            $splatPinSetup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = $pinSql
+            }
+            $null = Invoke-DbaQuery @splatPinSetup
+
+            $splatPinConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = $pinTable
+                Path        = $pinPath
+            }
+            $pinConfigFile = New-DbaDbMaskingConfig @splatPinConfig
+            $pinConfig = Get-Content -Path $pinConfigFile.FullName -Raw | ConvertFrom-Json
+            foreach ($pinColumn in $pinConfig.Tables[0].Columns) {
+                $pinColumn.MaskingType = "Random"
+                $pinColumn.SubType = $PinSubType
+                $pinColumn.CharacterString = "X"
+                $pinColumn.MinValue = 4
+                $pinColumn.MaxValue = 4
+                if ($pinColumn.Name -eq "Label") {
+                    $pinColumn.CharacterString = "xyz"
+                    $pinColumn.MinValue = 6
+                    $pinColumn.MaxValue = 8
+                }
+            }
+            $pinConfigPath = "$pinPath\pin.json"
+            $pinConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $pinConfigPath
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatPinMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                FilePath    = $pinConfigPath
+            }
+            $pinResults = @(Invoke-DbaDbDataMasking @splatPinMasking)
+            $pinWarning = $WarnVar
+
+            $splatPinData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT Id, Pin, OtherPin, Label FROM dbo.$pinTable ORDER BY Id"
+            }
+            $pinData = @(Invoke-DbaQuery @splatPinData)
+        }
+
+        It "Masks the table without a warning" {
+            $pinWarning | Should -BeNullOrEmpty
+            $pinResults.Count | Should -Be 1
+            $pinResults[0].Status | Should -Be "Successful"
+        }
+
+        It "Shuffles the digits of the indexed column and of the other column" {
+            $pinData.Count | Should -Be 2
+            $pinBefore = @("1234", "5678")
+            for ($pinRow = 0; $pinRow -lt $pinData.Count; $pinRow++) {
+                foreach ($pinName in "Pin", "OtherPin") {
+                    $pinDigits = [string]$pinData[$pinRow].$pinName
+                    $pinDigits | Should -Not -Be $pinBefore[$pinRow]
+                    (($pinDigits.ToCharArray() | Sort-Object) -join "") | Should -Be $pinBefore[$pinRow]
+                }
+            }
+        }
+
+        It "Gives the indexed text column a new text from its character string" {
+            foreach ($pinRow in $pinData) {
+                $pinRow.Label | Should -MatchExactly "^[xyz]{6,8}$"
+            }
+            @($pinData.Label | Sort-Object -Unique).Count | Should -Be 2
+        }
+    }
+
+    Context "When indexed and other columns get the NULLs of -ModulusFactor" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $periodicPath = "$tempPath\periodic"
+            $null = New-Item -Path $periodicPath -ItemType Directory
+
+            # Code is in the key of a unique index, OtherCode and ThirdCode are in none. All three are nullable and do
+            # not keep NULL. Every third value of OtherCode and ThirdCode becomes NULL, counted over these two columns
+            # row by row: OtherCode in the rows 1 and 4, ThirdCode in the rows 2 and 5. Code gets no NULL, because its
+            # unique index takes a NULL only once in a region.
+            $periodicSql = @"
+CREATE TABLE dbo.PeriodicCode
+(
+    Id        INT IDENTITY PRIMARY KEY,
+    Region    INT NOT NULL,
+    Code      VARCHAR(4) NULL,
+    OtherCode VARCHAR(4) NULL,
+    ThirdCode VARCHAR(4) NULL,
+    CONSTRAINT UQ_PeriodicCode_Region_Code UNIQUE (Region, Code)
+);
+INSERT INTO dbo.PeriodicCode (Region, Code, OtherCode, ThirdCode)
+VALUES (1, 'ABCD', 'WXYZ', 'STUV'), (2, 'ABCD', 'WXYZ', 'STUV'), (3, 'ABCD', 'WXYZ', 'STUV'),
+       (4, 'ABCD', 'WXYZ', 'STUV'), (5, 'ABCD', 'WXYZ', 'STUV'), (6, 'ABCD', 'WXYZ', 'STUV');
+"@
+            $splatPeriodicSetup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = $periodicSql
+            }
+            $null = Invoke-DbaQuery @splatPeriodicSetup
+
+            $splatPeriodicConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "PeriodicCode"
+                Column      = "Code", "OtherCode", "ThirdCode"
+                Path        = $periodicPath
+            }
+            $periodicConfigFile = New-DbaDbMaskingConfig @splatPeriodicConfig
+            $periodicConfig = Get-Content -Path $periodicConfigFile.FullName -Raw | ConvertFrom-Json
+            $periodicConfig.Tables[0].FilterQuery = "SELECT Id, Code, OtherCode, ThirdCode FROM dbo.PeriodicCode ORDER BY Id"
+            $periodicConfig.Tables[0].Columns = @($periodicConfig.Tables[0].Columns | Sort-Object Name)
+            foreach ($periodicColumn in $periodicConfig.Tables[0].Columns) {
+                $periodicColumn.MaskingType = "Random"
+                $periodicColumn.SubType = "Shuffle"
+                $periodicColumn.KeepNull = $false
+                $periodicColumn.Deterministic = $true
+            }
+            $periodicConfigPath = "$periodicPath\periodic.json"
+            $periodicConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $periodicConfigPath
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            # The batches of two rows make sure that a new batch does not start the count again
+            $splatPeriodicMasking = @{
+                SqlInstance   = $TestConfig.InstanceSingle
+                Database      = $dbName
+                FilePath      = $periodicConfigPath
+                ModulusFactor = 3
+                BatchSize     = 2
+            }
+            $periodicResults = @(Invoke-DbaDbDataMasking @splatPeriodicMasking)
+            $periodicWarning = $WarnVar
+
+            $splatPeriodicData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT Id, Region, Code, OtherCode, ThirdCode FROM dbo.PeriodicCode ORDER BY Id"
+            }
+            $periodicData = @(Invoke-DbaQuery @splatPeriodicData)
+
+            # Now every row is in the same region and every value is to become NULL. The unique index takes one NULL
+            # for the region, so a NULL in every Code would be rejected. Code keeps getting a new value in every
+            # row, and the two columns that are in no unique index become NULL in every row.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $splatPeriodicReset = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "UPDATE dbo.PeriodicCode SET Region = 1, Code = CONVERT(VARCHAR(4), 1000 + Id), OtherCode = 'WXYZ', ThirdCode = 'STUV';"
+            }
+            $null = Invoke-DbaQuery @splatPeriodicReset
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatPeriodicMasking.ModulusFactor = 1
+            $everyNullResults = @(Invoke-DbaDbDataMasking @splatPeriodicMasking)
+            $everyNullWarning = $WarnVar
+            $everyNullData = @(Invoke-DbaQuery @splatPeriodicData)
+        }
+
+        It "Masks the table without a warning" {
+            $periodicWarning | Should -BeNullOrEmpty
+            $periodicResults.Count | Should -Be 1
+            $periodicResults[0].Status | Should -Be "Successful"
+        }
+
+        It "Writes every third value as NULL, counted over the columns that are in no unique index and across the batches" {
+            (($periodicData | Where-Object { $PSItem.OtherCode -is [System.DBNull] }).Id -join ",") | Should -Be "1,4"
+            (($periodicData | Where-Object { $PSItem.ThirdCode -is [System.DBNull] }).Id -join ",") | Should -Be "2,5"
+            @($periodicData | Where-Object { $PSItem.Code -is [System.DBNull] }).Count | Should -Be 0
+        }
+
+        It "Gives the other rows the same new value, from the dictionary" {
+            foreach ($periodicName in "Code", "OtherCode", "ThirdCode") {
+                $periodicValues = @($periodicData.$periodicName | Where-Object { $PSItem -isnot [System.DBNull] } | Select-Object -Unique)
+                $periodicValues.Count | Should -Be 1
+                $periodicValues[0] | Should -Not -BeIn "ABCD", "WXYZ", "STUV", ""
+            }
+        }
+
+        It "Gives the column of the unique index a value in every row when every value is to become NULL" {
+            $everyNullWarning | Should -BeNullOrEmpty
+            $everyNullResults.Count | Should -Be 1
+            $everyNullResults[0].Status | Should -Be "Successful"
+
+            $everyNullData.Count | Should -Be 6
+            foreach ($everyNullRow in $everyNullData) {
+                # A shuffle of the digits of the code that the row had
+                $codeBefore = [string](1000 + $everyNullRow.Id)
+                $everyNullRow.Code | Should -Not -Be $codeBefore
+                ((([string]$everyNullRow.Code).ToCharArray() | Sort-Object) -join "") | Should -Be ((($codeBefore.ToCharArray()) | Sort-Object) -join "")
+                $everyNullRow.OtherCode | Should -BeOfType [System.DBNull]
+                $everyNullRow.ThirdCode | Should -BeOfType [System.DBNull]
+            }
+        }
+    }
+
+    Context "When a generated value is a 0 or a false" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $zeroPath = "$tempPath\zero"
+            $null = New-Item -Path $zeroPath -ItemType Directory
+
+            # A 0 and a false were taken for no value: they were written as NULL, and refused with a warning for a
+            # column that takes no NULL, whose row then kept its value. State is in the key of a unique index and
+            # becomes 0 or 1, so the two rows of every group need both of them. IsOn and Dim are in no unique index.
+            $zeroSql = @"
+CREATE TABLE dbo.Lamp
+(
+    Id    INT IDENTITY PRIMARY KEY,
+    Grp   INT NOT NULL,
+    State TINYINT NOT NULL,
+    IsOn  BIT NOT NULL,
+    Dim   INT NULL,
+    CONSTRAINT UQ_Lamp_Grp_State UNIQUE (Grp, State)
+);
+INSERT INTO dbo.Lamp (Grp, State, IsOn, Dim)
+SELECT (n + 1) / 2, 5 + n % 2, 1, 5
+FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_objects) AS numbers;
+"@
+            $splatZeroSetup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = $zeroSql
+            }
+            $null = Invoke-DbaQuery @splatZeroSetup
+
+            $splatZeroConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "Lamp"
+                Column      = "State", "IsOn", "Dim"
+                Path        = $zeroPath
+            }
+            $zeroConfigFile = New-DbaDbMaskingConfig @splatZeroConfig
+            $zeroConfig = Get-Content -Path $zeroConfigFile.FullName -Raw | ConvertFrom-Json
+            foreach ($zeroColumn in $zeroConfig.Tables[0].Columns) {
+                $zeroColumn.MaskingType = "Random"
+                if ($zeroColumn.Name -eq "IsOn") {
+                    $zeroColumn.SubType = "Bool"
+                } else {
+                    $zeroColumn.SubType = "Number"
+                    $zeroColumn.MinValue = 0
+                    $zeroColumn.MaxValue = 1
+                }
+                # With KeepNull, Dim gets none of the NULLs of -ModulusFactor: every NULL in it would be a 0 that was lost
+                $zeroColumn.KeepNull = $true
+            }
+            $zeroConfigPath = "$zeroPath\zero.json"
+            $zeroConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $zeroConfigPath
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatZeroMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                FilePath    = $zeroConfigPath
+            }
+            $zeroResults = @(Invoke-DbaDbDataMasking @splatZeroMasking)
+            $zeroWarning = $WarnVar
+
+            $splatZeroData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT Id, Grp, State, IsOn, Dim FROM dbo.Lamp ORDER BY Id"
+            }
+            $zeroData = @(Invoke-DbaQuery @splatZeroData)
+        }
+
+        It "Masks the table without a warning" {
+            $zeroWarning | Should -BeNullOrEmpty
+            $zeroResults.Count | Should -Be 1
+            $zeroResults[0].Status | Should -Be "Successful"
+            $zeroData.Count | Should -Be 20
+        }
+
+        It "Writes a 0 to a column of a unique index that takes no NULL" {
+            foreach ($zeroGroup in ($zeroData | Group-Object Grp)) {
+                (($zeroGroup.Group.State | Sort-Object) -join ",") | Should -Be "0,1"
+            }
+        }
+
+        It "Writes a false to a bit column that takes no NULL" {
+            # One of 20 rows gets a false in all but one of a million runs
+            @($zeroData | Where-Object IsOn -eq $false).Count | Should -BeGreaterThan 0
+            @($zeroData | Where-Object IsOn -eq $true).Count | Should -BeGreaterThan 0
+        }
+
+        It "Writes a 0 as 0 and not as NULL to a column that takes NULL" {
+            @($zeroData | Where-Object { $PSItem.Dim -is [System.DBNull] }).Count | Should -Be 0
+            @($zeroData | Where-Object Dim -eq 0).Count | Should -BeGreaterThan 0
+            @($zeroData | Where-Object Dim -notin 0, 1).Count | Should -Be 0
+        }
+    }
+
+    Context "When a generated value cannot be written to a column of a unique index" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $unwritablePath = "$tempPath\unwritable"
+            $null = New-Item -Path $unwritablePath -ItemType Directory
+
+            # A number from 0 to 3 for a bit column: a 2 and a 3 cannot be written. Half of the tries end that way, so
+            # without another try at least one of the twelve rows runs into it. The group is not masked and makes
+            # every row unique.
+            $unwritableSql = @"
+CREATE TABLE dbo.Switch
+(
+    Id   INT IDENTITY PRIMARY KEY,
+    Grp  INT NOT NULL,
+    IsOn BIT NOT NULL,
+    CONSTRAINT UQ_Switch_Grp_IsOn UNIQUE (Grp, IsOn)
+);
+INSERT INTO dbo.Switch (Grp, IsOn)
+VALUES (1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1), (8, 1), (9, 1), (10, 1), (11, 1), (12, 1);
+"@
+            $splatUnwritableSetup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = $unwritableSql
+            }
+            $null = Invoke-DbaQuery @splatUnwritableSetup
+
+            $splatUnwritableConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "Switch"
+                Column      = "IsOn"
+                Path        = $unwritablePath
+            }
+            $unwritableConfigFile = New-DbaDbMaskingConfig @splatUnwritableConfig
+            $unwritableConfig = Get-Content -Path $unwritableConfigFile.FullName -Raw | ConvertFrom-Json
+            $unwritableColumn = $unwritableConfig.Tables[0].Columns | Where-Object Name -eq "IsOn"
+            $unwritableColumn.MaskingType = "Random"
+            $unwritableColumn.SubType = "Number"
+            $unwritableColumn.MinValue = 0
+            $unwritableColumn.MaxValue = 3
+            $unwritableConfigPath = "$unwritablePath\unwritable.json"
+            $unwritableConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $unwritableConfigPath
+
+            # A first name is a bit in no try
+            $unwritableColumn.MaskingType = "Name"
+            $unwritableColumn.SubType = "FirstName"
+            $neverWritableConfigPath = "$unwritablePath\neverwritable.json"
+            $unwritableConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $neverWritableConfigPath
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatUnwritableMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                FilePath    = $unwritableConfigPath
+            }
+            $unwritableResults = @(Invoke-DbaDbDataMasking @splatUnwritableMasking)
+            $unwritableWarning = $WarnVar
+
+            $splatUnwritableData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT Id, Grp, IsOn FROM dbo.Switch ORDER BY Id"
+            }
+            $unwritableData = @(Invoke-DbaQuery @splatUnwritableData)
+
+            $splatNeverWritableMasking = @{
+                SqlInstance   = $TestConfig.InstanceSingle
+                Database      = $dbName
+                FilePath      = $neverWritableConfigPath
+                Retry         = 3
+                WarningAction = "SilentlyContinue"
+            }
+            $neverWritableResults = @(Invoke-DbaDbDataMasking @splatNeverWritableMasking)
+            $neverWritableWarning = $WarnVar
+            $neverWritableData = @(Invoke-DbaQuery @splatUnwritableData)
+        }
+
+        It "Tries another value and masks the table without a warning" {
+            $unwritableWarning | Should -BeNullOrEmpty
+            $unwritableResults.Count | Should -Be 1
+            $unwritableResults[0].Status | Should -Be "Successful"
+            $unwritableData.Count | Should -Be 12
+        }
+
+        It "Stops after the tries of -Retry and names the column when no value can be written" {
+            $neverWritableResults.Count | Should -Be 0
+            $neverWritableWarning | Should -BeLike "*Could not create a unique row after 3 tries*The last value for ?IsOn? could not be written as bit.*"
+            (($neverWritableData.IsOn | ForEach-Object { [int]$PSItem }) -join "") | Should -Be (($unwritableData.IsOn | ForEach-Object { [int]$PSItem }) -join "")
+        }
+    }
+
     Context "When a column of a unique index gets a static value" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
@@ -1277,12 +1694,14 @@ VALUES (1, 1, 'Open'), (2, 2, 'Open'), (1, 3, 'Closed');
 CREATE TABLE dbo.Ticket
 (
     Id   INT IDENTITY PRIMARY KEY,
-    Code CHAR(2) NOT NULL,
+    Code VARCHAR(3) NOT NULL,
+    OtherCode VARCHAR(3) NOT NULL,
     Slot INT NOT NULL,
-    CONSTRAINT UQ_Ticket_Code_Slot UNIQUE (Code, Slot)
+    CONSTRAINT UQ_Ticket_Code_Slot UNIQUE (Code, Slot),
+    CONSTRAINT UQ_Ticket_OtherCode_Slot UNIQUE (OtherCode, Slot)
 );
-INSERT INTO dbo.Ticket (Code, Slot)
-VALUES ('AB', 1), ('CD', 1), ('CD', 2), ('EF', 1);
+INSERT INTO dbo.Ticket (Code, OtherCode, Slot)
+VALUES ('AB', 'AB ', 1), ('CD', 'CD ', 1), ('CD ', 'CD', 2), ('EF', 'EF ', 1);
 CREATE TABLE dbo.Seal
 (
     Id   INT IDENTITY PRIMARY KEY,
@@ -1309,15 +1728,18 @@ VALUES (0), (5);
                 SqlInstance = $TestConfig.InstanceSingle
                 Database    = $dbName
                 Table       = "Ticket"
-                Column      = "Code"
+                Column      = @("Code", "OtherCode")
                 Path        = $mappedPath
             }
             $mappedConfigFile = New-DbaDbMaskingConfig @splatMappedConfig
             $mappedConfig = Get-Content -Path $mappedConfigFile.FullName -Raw | ConvertFrom-Json
-            $mappedColumn = $mappedConfig.Tables[0].Columns | Where-Object Name -eq "Code"
-            $mappedColumn.MaskingType = "Random"
-            $mappedColumn.SubType = "KeepFormat"
-            $mappedColumn.Deterministic = $true
+            $mappedConfig.Tables[0].FilterQuery = "SELECT Id, Code, OtherCode FROM dbo.Ticket ORDER BY Id"
+            $mappedConfig.Tables[0].Columns = @($mappedConfig.Tables[0].Columns | Sort-Object Name)
+            foreach ($mappedColumn in $mappedConfig.Tables[0].Columns) {
+                $mappedColumn.MaskingType = "Random"
+                $mappedColumn.SubType = "KeepFormat"
+                $mappedColumn.Deterministic = $true
+            }
             $mappedConfigPath = "$mappedPath\ticket.json"
             $mappedConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $mappedConfigPath
             $mappedDictionaryPath = "$mappedPath\ticket.csv"
@@ -1383,7 +1805,7 @@ VALUES (0), (5);
             $splatMappedData = @{
                 SqlInstance = $TestConfig.InstanceSingle
                 Database    = $dbName
-                Query       = "SELECT Id, Code, Slot FROM dbo.Ticket ORDER BY Id"
+                Query       = "SELECT Id, Code, OtherCode, Slot FROM dbo.Ticket ORDER BY Id"
             }
             $mappedData = @(Invoke-DbaQuery @splatMappedData)
 
@@ -1432,12 +1854,15 @@ VALUES (0), (5);
             $mappedData[1].Code | Should -Not -Be "CD"
             $mappedData[2].Code | Should -BeExactly $mappedData[1].Code
             $mappedData[3].Code | Should -Not -Be "EF"
+            foreach ($ticket in $mappedData) {
+                $ticket.OtherCode | Should -BeExactly $ticket.Code
+            }
         }
 
         It "Adds the new values to the dictionary once" {
             $mappedExport.Count | Should -Be 3
             ($mappedExport | Where-Object ValueKey -eq "AB").NewValue | Should -BeExactly "XY"
-            ($mappedExport | Where-Object ValueKey -eq "CD").NewValue | Should -BeExactly $mappedData[1].Code
+            ($mappedExport | Where-Object { $_.ValueKey.TrimEnd() -eq "CD" }).NewValue | Should -BeExactly $mappedData[1].Code
             ($mappedExport | Where-Object ValueKey -eq "EF").NewValue | Should -BeExactly $mappedData[3].Code
         }
 
@@ -1458,6 +1883,328 @@ VALUES (0), (5);
             $gaugeWarning | Should -BeNullOrEmpty
             @($gaugeResults | Where-Object Table -eq "Gauge").Status | Should -Be "Successful"
             $gaugeData[0].Level | Should -Not -Be 0
+        }
+
+        Context "When the exported mapping is replayed for a row" {
+            BeforeAll {
+                $splatResetTicket = @{
+                    SqlInstance     = $TestConfig.InstanceSingle
+                    Database        = $dbName
+                    Query           = "UPDATE dbo.Ticket SET Code = 'CD ', OtherCode = 'CD' WHERE Id = 3;"
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatResetTicket
+                $mappedConfig.Tables[0].FilterQuery = "SELECT Id, Code, OtherCode FROM dbo.Ticket WHERE Id = 3"
+                $mappedConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $mappedConfigPath
+                $splatReplay = @{
+                    SqlInstance        = $TestConfig.InstanceSingle
+                    Database           = $dbName
+                    FilePath           = $mappedConfigPath
+                    DictionaryFilePath = $mappedExportFile.FullName
+                }
+                $replayed = @(Invoke-DbaDbDataMasking @splatReplay)
+                $replayWarning = $WarnVar
+                $afterReplay = @(Invoke-DbaQuery @splatMappedData)
+            }
+
+            It "Replays the exported mapping for both spellings and both indexed columns" {
+                $replayWarning | Should -BeNullOrEmpty
+                ($replayed | Where-Object Table -eq "Ticket").Status | Should -Be "Successful"
+                $afterReplay[2].Code | Should -BeExactly $mappedData[1].Code
+                $afterReplay[2].OtherCode | Should -BeExactly $mappedData[1].Code
+            }
+        }
+
+        Context "When the unique index rejects every candidate of a new dictionary entry" {
+            BeforeAll {
+                $splatResetSeal = @{
+                    SqlInstance     = $TestConfig.InstanceSingle
+                    Database        = $dbName
+                    Query           = "UPDATE dbo.Seal SET Code = 'BA' WHERE Id = 2;"
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatResetSeal
+                # AB can only shuffle to BA, which belongs to a row outside the filter.
+                $sealConfig.Tables[0].FilterQuery = "SELECT Id, Code FROM dbo.Seal WHERE Id = 1"
+                $sealConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $sealConfigPath
+                $splatRetrySeal = @{
+                    SqlInstance   = $TestConfig.InstanceSingle
+                    Database      = $dbName
+                    FilePath      = $sealConfigPath
+                    Retry         = 3
+                    WarningAction = "SilentlyContinue"
+                }
+                $retryResult = Invoke-DbaDbDataMasking @splatRetrySeal
+                $retryWarning = $WarnVar
+                $retrySealData = @(Invoke-DbaQuery @splatSealData)
+            }
+
+            It "Discards a generated dictionary entry when the unique index rejects the candidate" {
+                $retryResult | Should -BeNullOrEmpty
+                ($retryWarning -join " ") | Should -BeLike "*after 3 tries*SQL Server error 2601*"
+                ($retrySealData.Code -join ",") | Should -BeExactly "AB,BA"
+            }
+        }
+
+        Context "When new keys differ by case, by an accent or by a space at their end" {
+            BeforeAll {
+                $splatVariants = @{
+                    SqlInstance     = $TestConfig.InstanceSingle
+                    Database        = $dbName
+                    Query           = "INSERT INTO dbo.Ticket (Code, OtherCode, Slot) VALUES ('QA', 'qa', 3), (N'Q' + NCHAR(193), 'QA ', 4);"
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatVariants
+                $mappedConfig.Tables[0].FilterQuery = "SELECT Id, Code, OtherCode FROM dbo.Ticket WHERE Slot >= 3 ORDER BY Id"
+                $mappedConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $mappedConfigPath
+                $splatMaskVariants = @{
+                    SqlInstance          = $TestConfig.InstanceSingle
+                    Database             = $dbName
+                    FilePath             = $mappedConfigPath
+                    DictionaryExportPath = $mappedExportPath
+                }
+                $variantResult = @(Invoke-DbaDbDataMasking @splatMaskVariants)
+                $variantWarning = $WarnVar
+                $splatVariants.Database = "tempdb"
+                $splatVariants.Query = @"
+DECLARE @accent varchar(3) = N'Q' + NCHAR(193);
+SELECT COUNT(DISTINCT k) AS KeyCount,
+       CASE WHEN 'QA' = 'qa' THEN 1 ELSE 0 END AS SameCaseKey,
+       CASE WHEN 'QA' = @accent THEN 1 ELSE 0 END AS SameAccentKey
+FROM (VALUES ('QA'), ('qa'), (@accent), ('QA ')) AS variants(k);
+"@
+                $comparison = Invoke-DbaQuery @splatVariants
+                $variantExport = @(Import-Csv -Path $mappedExportFile.FullName)
+                $variants = @(Invoke-DbaQuery @splatMappedData | Where-Object Slot -ge 3)
+            }
+
+            It "Uses tempdb's case and accent comparisons for new keys" {
+                $variantWarning | Should -BeNullOrEmpty
+                ($variantResult | Where-Object Table -eq "Ticket").Status | Should -Be "Successful"
+                $variantExport.Count | Should -Be $comparison.KeyCount
+                $variants[1].OtherCode | Should -BeExactly $variants[0].Code
+                if ($comparison.SameCaseKey) {
+                    $variants[0].OtherCode | Should -BeExactly $variants[0].Code
+                }
+                if ($comparison.SameAccentKey) {
+                    $variants[1].Code | Should -BeExactly $variants[0].Code
+                }
+            }
+        }
+    }
+
+    Context "When the dictionary has the key of a date and a deterministic column has a static value" {
+        BeforeAll {
+            $splatEvent = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = $dbName
+                Query           = "CREATE TABLE dbo.MaskedEvent (Id int IDENTITY PRIMARY KEY, EventDate date NOT NULL UNIQUE, Label varchar(20) NOT NULL); INSERT dbo.MaskedEvent VALUES ('20100405', 'original');"
+                EnableException = $true
+            }
+            $null = Invoke-DbaQuery @splatEvent
+            $splatEventConfig = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = $dbName
+                Table           = "MaskedEvent"
+                Path            = $tempPath
+                EnableException = $true
+            }
+            $eventFile = New-DbaDbMaskingConfig @splatEventConfig
+            $eventConfig = Get-Content -Raw -Path $eventFile.FullName | ConvertFrom-Json
+            $splatStaticValue = @{
+                Force             = $true
+                NotePropertyName  = "StaticValue"
+                NotePropertyValue = "masked"
+            }
+            foreach ($eventColumn in $eventConfig.Tables[0].Columns) {
+                $eventColumn.Deterministic = $true
+                if ($eventColumn.Name -eq "Label") {
+                    $eventColumn | Add-Member @splatStaticValue
+                }
+            }
+            $eventConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $eventFile.FullName
+            $eventDictionary = Join-Path $tempPath "event.csv"
+            Set-Content -Path $eventDictionary -Value @("ValueKey,NewValue", "2010-04-05,2020-01-15")
+            $splatMaskEvent = @{
+                SqlInstance          = $TestConfig.InstanceSingle
+                Database             = $dbName
+                FilePath             = $eventFile.FullName
+                DictionaryFilePath   = $eventDictionary
+                DictionaryExportPath = (Join-Path $tempPath "event-export")
+            }
+            $eventResult = @(Invoke-DbaDbDataMasking @splatMaskEvent)
+            $eventWarning = $WarnVar
+            $splatEvent.Query = "SELECT CONVERT(char(10), EventDate, 23) AS DayMasked, Label FROM dbo.MaskedEvent"
+            $maskedEvent = Invoke-DbaQuery @splatEvent
+            $eventExport = @(Import-Csv -Path (Get-ChildItem -Path $splatMaskEvent.DictionaryExportPath -Filter "*.Dictionary.csv").FullName)
+        }
+
+        It "Imports a date key in the exported SQL format and still exports an ordinary deterministic static value" {
+            $eventWarning | Should -BeNullOrEmpty
+            ($eventResult | Where-Object Table -eq "MaskedEvent").Status | Should -Be "Successful"
+            $maskedEvent.DayMasked | Should -Be "2020-01-15"
+            $maskedEvent.Label | Should -Be "masked"
+            $eventExport.Count | Should -Be 2
+            ($eventExport | Where-Object ValueKey -eq "original").NewValue | Should -Be "masked"
+        }
+    }
+
+    Context "When a text column gets the masking of its data type" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $memoPath = "$tempPath\memo"
+            $null = New-Item -Path $memoPath -ItemType Directory
+
+            # The configuration for a text column asks for Random/String with up to 2147483647 characters, and the one
+            # for an ntext column for Random/String2. Neither got a generator: every row of Body became NULL, and
+            # OtherBody, which takes no NULL, kept its values, with warnings and a table that was reported as masked.
+            $memoSql = @"
+CREATE TABLE dbo.Memo
+(
+    Id        INT IDENTITY PRIMARY KEY,
+    Body      TEXT NULL,
+    OtherBody NTEXT NOT NULL
+);
+INSERT INTO dbo.Memo (Body, OtherBody)
+VALUES ('first memo', N'first other'), ('second memo', N'second other'), ('third memo', N'third other');
+"@
+            $splatMemoSetup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = $memoSql
+            }
+            $null = Invoke-DbaQuery @splatMemoSetup
+
+            $splatMemoConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "Memo"
+                Path        = $memoPath
+            }
+            $memoConfigFile = New-DbaDbMaskingConfig @splatMemoConfig
+            $memoConfig = Get-Content -Path $memoConfigFile.FullName -Raw | ConvertFrom-Json
+
+            $splatMemoData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT Id, Body, OtherBody FROM dbo.Memo ORDER BY Id"
+            }
+            $memoBefore = @(Invoke-DbaQuery @splatMemoData)
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatMemoMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                FilePath    = $memoConfigFile.FullName
+            }
+            $memoResults = @(Invoke-DbaDbDataMasking @splatMemoMasking)
+            $memoWarning = $WarnVar
+            $memoData = @(Invoke-DbaQuery @splatMemoData)
+        }
+
+        It "Masks the table without a warning" {
+            ($memoConfig.Tables[0].Columns | Where-Object Name -eq "Body").SubType | Should -Be "String"
+            ($memoConfig.Tables[0].Columns | Where-Object Name -eq "OtherBody").SubType | Should -Be "String2"
+            $memoWarning | Should -BeNullOrEmpty
+            $memoResults.Count | Should -Be 1
+            $memoResults[0].Status | Should -Be "Successful"
+        }
+
+        It "Shuffles the characters of every value" {
+            $memoData.Count | Should -Be 3
+            for ($i = 0; $i -lt $memoData.Count; $i++) {
+                foreach ($memoName in "Body", "OtherBody") {
+                    $memoAfter = [string]$memoData[$i].$memoName
+                    $memoAfter | Should -Not -BeExactly $memoBefore[$i].$memoName
+                    (($memoAfter.ToCharArray() | Sort-Object) -join "") | Should -BeExactly ((($memoBefore[$i].$memoName).ToCharArray() | Sort-Object) -join "")
+                }
+            }
+        }
+    }
+
+    Context "When the key of a deterministic value is a time or longer than the dictionary takes" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $shiftPath = "$tempPath\shift"
+            $null = New-Item -Path $shiftPath -ItemType Directory
+
+            # StartsAt gets its new values from a dictionary. SQL Server returns a time as a TimeSpan, which the lookup
+            # took for a date and refused, so the column kept its values. The note of the second row is longer than
+            # the 900 bytes of a key of the dictionary. The row is masked all the same: only the dictionary does not
+            # learn its new value, which the warning says.
+            $shiftSql = @"
+CREATE TABLE dbo.Shift
+(
+    Id       INT IDENTITY PRIMARY KEY,
+    StartsAt TIME NOT NULL,
+    Note     VARCHAR(1000) NOT NULL
+);
+INSERT INTO dbo.Shift (StartsAt, Note)
+VALUES ('08:00:00', 'short note'), ('08:00:00', REPLICATE('long note ', 95)), ('16:30:00', 'other note');
+"@
+            $splatShiftSetup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = $shiftSql
+            }
+            $null = Invoke-DbaQuery @splatShiftSetup
+
+            $splatShiftConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "Shift"
+                Path        = $shiftPath
+            }
+            $shiftConfigFile = New-DbaDbMaskingConfig @splatShiftConfig
+            $shiftConfig = Get-Content -Path $shiftConfigFile.FullName -Raw | ConvertFrom-Json
+            foreach ($shiftColumn in $shiftConfig.Tables[0].Columns) {
+                $shiftColumn.Deterministic = $true
+            }
+            $shiftConfigPath = "$shiftPath\shift.json"
+            $shiftConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $shiftConfigPath
+
+            $shiftDictionaryPath = "$shiftPath\dictionary.csv"
+            $shiftDictionary = @(
+                "ValueKey,NewValue",
+                "08:00:00,09:15:00",
+                "16:30:00,17:45:00"
+            )
+            Set-Content -Path $shiftDictionaryPath -Value $shiftDictionary
+
+            $splatShiftData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT Id, CONVERT(VARCHAR(8), StartsAt) AS StartsAt, Note FROM dbo.Shift ORDER BY Id"
+            }
+            $shiftBefore = @(Invoke-DbaQuery @splatShiftData)
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatShiftMasking = @{
+                SqlInstance        = $TestConfig.InstanceSingle
+                Database           = $dbName
+                FilePath           = $shiftConfigPath
+                DictionaryFilePath = $shiftDictionaryPath
+                WarningAction      = "SilentlyContinue"
+            }
+            $shiftResults = @(Invoke-DbaDbDataMasking @splatShiftMasking)
+            $shiftWarning = @($WarnVar)
+            $shiftData = @(Invoke-DbaQuery @splatShiftData)
+        }
+
+        It "Takes the new value of a time from the dictionary" {
+            $shiftData.StartsAt | Should -Be @("09:15:00", "09:15:00", "17:45:00")
+        }
+
+        It "Masks a row whose value is too long for a key of the dictionary and warns about the dictionary" {
+            $shiftData.Count | Should -Be 3
+            for ($i = 0; $i -lt $shiftData.Count; $i++) {
+                $shiftData[$i].Note | Should -Not -BeExactly $shiftBefore[$i].Note
+                $shiftData[$i].Note.Length | Should -Be $shiftBefore[$i].Note.Length
+            }
+            $shiftWarning.Count | Should -Be 1
+            $shiftWarning[0] | Should -BeLike "*Could not save a deterministic value for ?Note?*"
+            # The import of the dictionary writes to the output as well, so the result of the table is picked by its name
+            @($shiftResults | Where-Object Table -eq "Shift").Status | Should -Be "Failed"
         }
     }
 
@@ -1638,6 +2385,20 @@ VALUES (NCHAR(1072) + NCHAR(1073) + NCHAR(1074)), (NCHAR(1075) + NCHAR(1076) + N
                 $lettersBefore = ($codePageDataBefore[$i].Name.ToCharArray() | Sort-Object) -join ""
                 $lettersAfter | Should -BeExactly $lettersBefore
             }
+        }
+
+        It "Writes the same deterministic replacement to the first row and to the exported dictionary" {
+            $codePageColumn.Deterministic = $true
+            $codePageConfig.Tables[0].FilterQuery = "SELECT Id, Name FROM dbo.Word WHERE Id = 1"
+            $codePageConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $codePageConfigPath
+            $splatCodePageMasking.DictionaryExportPath = $codePagePath
+            $output = @(Invoke-DbaDbDataMasking @splatCodePageMasking)
+            $WarnVar | Should -BeNullOrEmpty
+            ($output | Where-Object Table -eq "Word").Status | Should -Be "Successful"
+            $dictionary = Import-Csv -Path (Get-ChildItem -Path $codePagePath -Filter "*.Dictionary.csv").FullName
+            $written = @(Invoke-DbaQuery @splatCodePageData)
+            $written[0].Name | Should -BeExactly $dictionary.NewValue
+            ($written[0].Name.ToCharArray() | Sort-Object) -join "" | Should -BeExactly (($codePageData[0].Name.ToCharArray() | Sort-Object) -join "")
         }
     }
 

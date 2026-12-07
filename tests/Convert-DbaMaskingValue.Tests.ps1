@@ -37,6 +37,63 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "Values that count as false" {
+        # A 0 and a false used to be taken for no value: they were written as NULL, and refused with "Please enter a
+        # value" for a column that takes no NULL.
+        BeforeDiscovery {
+            $falsyCases = @(
+                @{ Value = 0; DataType = "int"; Expected = "0" }
+                @{ Value = 0; DataType = "tinyint"; Expected = "0" }
+                @{ Value = [decimal]0; DataType = "decimal"; Expected = "0" }
+                @{ Value = 0; DataType = "bit"; Expected = "0" }
+                @{ Value = $false; DataType = "bit"; Expected = "0" }
+                @{ Value = $true; DataType = "bit"; Expected = "1" }
+                @{ Value = 0; DataType = "varchar"; Expected = "'0'" }
+            )
+        }
+
+        It "Should return <Expected> for <Value> as <DataType> in a column that takes no NULL" -ForEach $falsyCases {
+            $splatConvert = @{
+                Value           = $Value
+                DataType        = $DataType
+                EnableException = $true
+            }
+            $convertedValue = Convert-DbaMaskingValue @splatConvert
+            $convertedValue.NewValue | Should -Be $Expected
+            $convertedValue.ErrorMessage | Should -BeNullOrEmpty
+        }
+
+        It "Should return <Expected> for <Value> as <DataType> in a column that takes NULL" -ForEach $falsyCases {
+            $splatConvert = @{
+                Value           = $Value
+                DataType        = $DataType
+                Nullable        = $true
+                EnableException = $true
+            }
+            $convertedValue = Convert-DbaMaskingValue @splatConvert
+            $convertedValue.NewValue | Should -Be $Expected
+        }
+
+        It "Should still return NULL for an empty text" {
+            $splatConvert = @{
+                Value    = ""
+                DataType = "varchar"
+                Nullable = $true
+            }
+            $convertedValue = Convert-DbaMaskingValue @splatConvert
+            $convertedValue.NewValue | Should -Be "NULL"
+        }
+
+        It "Should still refuse an empty text for a column that takes no NULL" {
+            $splatConvert = @{
+                Value           = ""
+                DataType        = "varchar"
+                EnableException = $true
+            }
+            { Convert-DbaMaskingValue @splatConvert } | Should -Throw "Please enter a value"
+        }
+    }
+
     Context "Text data types" {
         It "Should return a text value for char data type" {
             $value = "this is just text"
