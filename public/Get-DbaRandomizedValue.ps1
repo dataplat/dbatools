@@ -65,8 +65,9 @@ function Get-DbaRandomizedValue {
     .PARAMETER Value
         Provides the source data for transformation-based randomization methods, particularly when using the "Shuffle" subtype to rearrange existing values.
         Use this when you want to mask data by scrambling rather than replacing it entirely, preserving some characteristics like character count while making it unrecognizable.
-        Required when using RandomizerSubType "Shuffle"; the function will randomize the order of characters while preserving commas and decimal points in their original positions.
+        Required when using RandomizerSubType "Shuffle"; the function will randomize the order of characters while preserving every comma, decimal point and white space character in its original position, so the value keeps its length. The sign in front of a number stays in front, and a character that .NET stores as two, such as an emoji, moves as one.
         Also required by RandomizerSubType "ClampString", which shortens the value to between Min and Max characters. Get-DbaRandomizedType reports both in its RequiredParameter column.
+        Also required by RandomizerSubType "KeepFormat", which replaces every digit with another digit and every letter with another letter of the same case and leaves every other character where it is, so 19650921-3384 keeps its eight digits, its hyphen and its four digits. The result keeps the format of the value, not its meaning: a date or a check digit inside the value is not valid afterwards.
 
     .PARAMETER Locale
         Controls the cultural context for generated data, affecting formats for names, addresses, phone numbers, and other locale-specific information.
@@ -646,6 +647,62 @@ function Get-DbaRandomizedValue {
                         }
                     }
 
+                    # Every whole number subtype takes its bounds as its own type, so a bound outside of it failed the
+                    # call before any value was generated: Random/Int with the maximum of a bigint column threw "Value
+                    # was either too large or too small for an Int32". Such a bound is brought into the range of the
+                    # type instead. A bound inside the range stays as it is. When nothing between the bounds is inside
+                    # the range, no value of the type is what was asked for: the bounds stay as they are and the call
+                    # fails as it did before.
+                    $randomBoundTypes = @{
+                        byte   = [byte]
+                        even   = [int]
+                        int    = [int]
+                        long   = [long]
+                        number = [int]
+                        odd    = [int]
+                        sbyte  = [sbyte]
+                        short  = [int16]
+                        uint   = [uint32]
+                        ulong  = [uint64]
+                        ushort = [uint16]
+                    }
+                    $randomBoundType = $randomBoundTypes[$randSubType]
+                    if ($randomBoundType) {
+                        # Compared as decimal, which holds every bound of the 64 bit types exactly. A bound that is too
+                        # large for a decimal is outside of every type, on the side of its sign.
+                        $typeMinimum = [decimal]$randomBoundType::MinValue
+                        $typeMaximum = [decimal]$randomBoundType::MaxValue
+
+                        try {
+                            $minimumBound = [decimal]$Min
+                        } catch {
+                            if ([double]$Min -lt 0) {
+                                $minimumBound = $typeMinimum - 1
+                            } else {
+                                $minimumBound = $typeMaximum + 1
+                            }
+                        }
+
+                        try {
+                            $maximumBound = [decimal]$Max
+                        } catch {
+                            if ([double]$Max -lt 0) {
+                                $maximumBound = $typeMinimum - 1
+                            } else {
+                                $maximumBound = $typeMaximum + 1
+                            }
+                        }
+
+                        if ($minimumBound -le $typeMaximum -and $maximumBound -ge $typeMinimum) {
+                            if ($minimumBound -lt $typeMinimum) {
+                                $Min = $randomBoundType::MinValue
+                            }
+                            if ($maximumBound -gt $typeMaximum) {
+                                $Max = $randomBoundType::MaxValue
+                            }
+                        }
+                    }
+
                     if ($randSubType -in "byte", "char", "decimal", "double", "even", "float", "int", "long", "number", "odd", "sbyte", "short", "uint", "ulong", "ushort") {
                         $script:faker.Random.$RandomizerSubType($Min, $Max)
                     } elseif ($randSubType -eq "bytes") {
@@ -664,23 +721,150 @@ function Get-DbaRandomizedValue {
                         $script:faker.Random.Replace($Format)
                     } elseif ($randSubType -eq "replacenumbers") {
                         $script:faker.Random.ReplaceNumbers($Format)
+                    } elseif ($randSubType -eq "keepformat") {
+                        # Every digit becomes another digit and every letter another letter of the same case. All other
+                        # characters stay where they are, so the value keeps its length and its format: 19650921-3384
+                        # stays eight digits, a hyphen and four digits, which a shuffle of its characters does not
+                        # guarantee. No digit or letter keeps its own value, so the result differs from the value
+                        # whenever it has a digit or a letter. The result has the format of the value and not its
+                        # meaning: a date or a check digit in it is not valid afterwards.
+                        $keptFormatValue = New-Object System.Text.StringBuilder -ArgumentList $Value.Length
+                        $isFirstDigit = $true
+                        for ($characterIndex = 0; $characterIndex -lt $Value.Length; $characterIndex++) {
+                            $sourceCharacter = $Value[$characterIndex]
+                            if ([char]::IsSurrogatePair($Value, $characterIndex)) {
+                                # A character outside of the basic plane of Unicode, such as a rare Chinese character
+                                # in a name, is two characters for .NET. A letter becomes another letter and a digit
+                                # another digit from outside of that plane, so that the value keeps its length however
+                                # SQL Server counts it: LEN counts such a character as one or as two, depending on the
+                                # collation. Anything else, such as an emoji, stays as it is.
+                                $sourceCodePoint = [char]::ConvertToUtf32($Value, $characterIndex)
+                                if ([char]::IsLetter($Value, $characterIndex)) {
+                                    # One of the 42711 Chinese characters from U+20000 on
+                                    do {
+                                        $newCodePoint = 0x20000 + $script:faker.Random.Number(0, 42710)
+                                    } while ($newCodePoint -eq $sourceCodePoint)
+                                    $null = $keptFormatValue.Append([char]::ConvertFromUtf32($newCodePoint))
+                                } elseif ([char]::IsDigit($Value, $characterIndex)) {
+                                    # One of the ten mathematical bold digits from U+1D7CE on
+                                    do {
+                                        $newCodePoint = 0x1D7CE + $script:faker.Random.Number(0, 9)
+                                    } while ($newCodePoint -eq $sourceCodePoint)
+                                    $null = $keptFormatValue.Append([char]::ConvertFromUtf32($newCodePoint))
+                                } else {
+                                    $null = $keptFormatValue.Append($Value.Substring($characterIndex, 2))
+                                }
+                                $characterIndex++
+                            } elseif ([char]::IsDigit($sourceCharacter)) {
+                                $sourceDigit = [int][char]::GetNumericValue($sourceCharacter)
+                                if (-not $isFirstDigit) {
+                                    # One of the nine other digits
+                                    $newDigit = ($sourceDigit + $script:faker.Random.Number(1, 9)) % 10
+                                } elseif ($sourceDigit -eq 0) {
+                                    $newDigit = $script:faker.Random.Number(1, 9)
+                                } else {
+                                    # The first digit never becomes a 0, so that a number keeps its number of digits:
+                                    # one of the eight other digits from 1 to 9
+                                    $newDigit = (($sourceDigit - 1 + $script:faker.Random.Number(1, 8)) % 9) + 1
+                                }
+                                $isFirstDigit = $false
+                                $null = $keptFormatValue.Append([string]$newDigit)
+                            } elseif ([char]::IsLetter($sourceCharacter)) {
+                                if ([char]::IsUpper($sourceCharacter)) {
+                                    $firstLetter = [int][char]"A"
+                                } else {
+                                    $firstLetter = [int][char]"a"
+                                }
+                                $sourceLetter = [int]$sourceCharacter - $firstLetter
+                                if ($sourceLetter -ge 0 -and $sourceLetter -le 25) {
+                                    # One of the 25 other letters
+                                    $newLetter = ($sourceLetter + $script:faker.Random.Number(1, 25)) % 26
+                                } else {
+                                    # A letter outside of A to Z becomes one of A to Z as well: an accented one in its
+                                    # case, and one of a script without cases, such as a Chinese character, in lower case
+                                    $newLetter = $script:faker.Random.Number(0, 25)
+                                }
+                                $null = $keptFormatValue.Append([char]($firstLetter + $newLetter))
+                            } else {
+                                $null = $keptFormatValue.Append($sourceCharacter)
+                            }
+                        }
+
+                        $keptFormatValue.ToString()
                     } elseif ($randSubType -eq "shuffle") {
-                        $commaIndex = $value.IndexOf(",")
-                        $dotIndex = $value.IndexOf(".")
-
-                        $Value = (($Value -replace ',', '') -replace '\.', '')
-
-                        $newValue = ($script:faker.Random.Shuffle($Value) -join '')
-
-                        if ($commaIndex -ne -1) {
-                            $newValue = $newValue.Insert($commaIndex, ',')
+                        # Every comma, dot and white space character keeps its position and only the others move. Only the
+                        # first comma and dot used to be put back, which shortened 756.1234.5678.97, and a space could end
+                        # up at the end, where LEN in SQL Server does not count it.
+                        #
+                        # The value is taken apart into text elements, not into the characters of .NET. A character outside
+                        # of the basic plane of Unicode, such as an emoji or a rare Chinese character, is two characters for
+                        # .NET, and a shuffle of those could tear the pair apart or turn it around, which is not valid
+                        # Unicode. A letter also keeps the combining marks that follow it.
+                        $elementStarts = [System.Globalization.StringInfo]::ParseCombiningCharacters($Value)
+                        $textElements = New-Object string[] $elementStarts.Length
+                        for ($elementIndex = 0; $elementIndex -lt $elementStarts.Length; $elementIndex++) {
+                            $elementEnd = $Value.Length
+                            if ($elementIndex + 1 -lt $elementStarts.Length) {
+                                $elementEnd = $elementStarts[$elementIndex + 1]
+                            }
+                            $textElements[$elementIndex] = $Value.Substring($elementStarts[$elementIndex], $elementEnd - $elementStarts[$elementIndex])
                         }
 
-                        if ($dotIndex -ne -1) {
-                            $newValue = $newValue.Insert($dotIndex, '.')
+                        # The sign of a number stays in front of it as well: -1250 could become 12-50, which SQL Server
+                        # reads as a subtraction, or 1250-, which it rejects together with the rest of the batch.
+                        $firstMovable = 0
+                        if ($Value -match "^[-+][.,]?\d") {
+                            $firstMovable = 1
+                        }
+                        $movablePositions = @(
+                            for ($elementIndex = $firstMovable; $elementIndex -lt $textElements.Length; $elementIndex++) {
+                                if ($textElements[$elementIndex] -notmatch "^[,.\s]") {
+                                    $elementIndex
+                                }
+                            }
+                        )
+                        $movableElements = New-Object string[] $movablePositions.Count
+                        for ($elementIndex = 0; $elementIndex -lt $movableElements.Length; $elementIndex++) {
+                            $movableElements[$elementIndex] = $textElements[$movablePositions[$elementIndex]]
                         }
 
-                        $newValue
+                        # Every order is as likely as any other one
+                        $shuffledElements = [string[]]$movableElements.Clone()
+                        for ($elementIndex = $shuffledElements.Length - 1; $elementIndex -ge 1; $elementIndex--) {
+                            $swapIndex = $script:faker.Random.Number(0, $elementIndex)
+                            $swappedElement = $shuffledElements[$elementIndex]
+                            $shuffledElements[$elementIndex] = $shuffledElements[$swapIndex]
+                            $shuffledElements[$swapIndex] = $swappedElement
+                        }
+
+                        # A shuffle can return the original order, which leaves the value unmasked: a two letter code half
+                        # of the time. Swapping the first character with one that differs from it gives another order
+                        # whenever there is one. Compared by code point: a comparison by culture sees no difference in a
+                        # character that it ignores, such as a soft hyphen.
+                        $orderChanged = $false
+                        for ($elementIndex = 0; $elementIndex -lt $movableElements.Length; $elementIndex++) {
+                            if ([string]::CompareOrdinal($shuffledElements[$elementIndex], $movableElements[$elementIndex]) -ne 0) {
+                                $orderChanged = $true
+                                break
+                            }
+                        }
+                        if (-not $orderChanged) {
+                            $differentIndex = 1
+                            while ($differentIndex -lt $movableElements.Length -and [string]::CompareOrdinal($movableElements[$differentIndex], $movableElements[0]) -eq 0) {
+                                $differentIndex++
+                            }
+                            if ($differentIndex -lt $movableElements.Length) {
+                                $shuffledElements[0] = $movableElements[$differentIndex]
+                                $shuffledElements[$differentIndex] = $movableElements[0]
+                            }
+                        }
+
+                        # Puts the shuffled ones back between the fixed ones
+                        for ($elementIndex = 0; $elementIndex -lt $shuffledElements.Length; $elementIndex++) {
+                            $textElements[$movablePositions[$elementIndex]] = $shuffledElements[$elementIndex]
+                        }
+
+                        [string]::Join("", $textElements)
                     } else {
                         $script:faker.Random.$RandomizerSubType()
                     }

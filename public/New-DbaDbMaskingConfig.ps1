@@ -166,11 +166,32 @@ function New-DbaDbMaskingConfig {
         $knownNames = @()
         $patterns = @()
 
+        # Records on every rule whether it is built in: the recommendation of a built-in rule can be adjusted to the
+        # column, a custom rule is used as configured. Custom rules are marked as well, so that a file cannot claim it.
+        $splatBuiltInRule = @{
+            MemberType = "NoteProperty"
+            Name       = "IsDefaultRule"
+            Value      = $true
+            Force      = $true
+        }
+        $splatCustomRule = @{
+            MemberType = "NoteProperty"
+            Name       = "IsDefaultRule"
+            Value      = $false
+            Force      = $true
+        }
+
         # Get the known names
         if (-not $ExcludeDefaultKnownName) {
             try {
-                $knownNameFilePath = Resolve-Path -Path "$script:PSModuleRoot\bin\datamasking\pii-knownnames.json"
-                $knownNames += Get-Content -Path $knownNameFilePath -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                # Not $knownNameFilePath: variable names are case insensitive, so that name overwrote -KnownNameFilePath
+                $defaultKnownNameFilePath = Resolve-Path -Path "$script:PSModuleRoot\bin\datamasking\pii-knownnames.json"
+                # The default files are UTF-8 without a BOM, which Windows PowerShell would otherwise read as ANSI
+                $defaultKnownNames = Get-Content -Path $defaultKnownNameFilePath -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                foreach ($defaultKnownName in $defaultKnownNames) {
+                    $defaultKnownName | Add-Member @splatBuiltInRule
+                }
+                $knownNames += $defaultKnownNames
             } catch {
                 Stop-Function -Message "Couldn't parse known names file" -ErrorRecord $_
                 return
@@ -180,8 +201,11 @@ function New-DbaDbMaskingConfig {
         # Get the patterns
         if (-not $ExcludeDefaultPattern) {
             try {
-                $patternFilePath = Resolve-Path -Path "$script:PSModuleRoot\bin\datamasking\pii-patterns.json"
-                $patterns = Get-Content -Path $patternFilePath -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                $defaultPatternFilePath = Resolve-Path -Path "$script:PSModuleRoot\bin\datamasking\pii-patterns.json"
+                $patterns = Get-Content -Path $defaultPatternFilePath -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                foreach ($defaultPattern in $patterns) {
+                    $defaultPattern | Add-Member @splatBuiltInRule
+                }
             } catch {
                 Stop-Function -Message "Couldn't parse pattern file" -ErrorRecord $_
                 return
@@ -192,7 +216,11 @@ function New-DbaDbMaskingConfig {
         if ($KnownNameFilePath) {
             if (Test-Path -Path $KnownNameFilePath) {
                 try {
-                    $knownNames += Get-Content -Path $KnownNameFilePath -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                    $customKnownNames = Get-Content -Path $KnownNameFilePath -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                    foreach ($customKnownName in $customKnownNames) {
+                        $customKnownName | Add-Member @splatCustomRule
+                    }
+                    $knownNames += $customKnownNames
                 } catch {
                     Stop-Function -Message "Couldn't parse known types file" -ErrorRecord $_ -Target $KnownNameFilePath
                     return
@@ -205,7 +233,11 @@ function New-DbaDbMaskingConfig {
         if ($PatternFilePath ) {
             if (Test-Path -Path $PatternFilePath ) {
                 try {
-                    $patterns += Get-Content -Path $PatternFilePath  -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                    $customPatterns = Get-Content -Path $PatternFilePath  -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                    foreach ($customPattern in $customPatterns) {
+                        $customPattern | Add-Member @splatCustomRule
+                    }
+                    $patterns += $customPatterns
                 } catch {
                     Stop-Function -Message "Couldn't parse patterns file" -ErrorRecord $_ -Target $PatternFilePath
                     return
@@ -241,6 +273,77 @@ function New-DbaDbMaskingConfig {
             'text', 'time', 'tinyint',
             'uniqueidentifier', 'userdefineddatatype',
             'varchar'
+        )
+
+        # Invoke-DbaDbDataMasking can only write a number to these data types. A known name or pattern that
+        # generates anything else, such as Person/Gender (Male/Female) for a tinyint gender code, fails the
+        # conversion and leaves the column unmasked.
+        $numericDataTypes = @(
+            'bigint', 'decimal', 'float', 'int', 'money',
+            'numeric', 'smallint', 'tinyint'
+        )
+        $booleanDataTypes = @('bit', 'bool')
+        # The Random subtypes that generate a number. Get-DbaRandomizedValue brings a bound that is outside of the
+        # type of such a subtype into its range, so each of them takes the MinValue and MaxValue of any numeric
+        # column: Random/Int generates a number up to 2147483647 for a bigint column.
+        $numericRandomSubTypes = @(
+            "Byte",
+            "Decimal",
+            "Double",
+            "Even",
+            "Float",
+            "Int",
+            "Long",
+            "Number",
+            "Odd",
+            "SByte",
+            "Short",
+            "UInt",
+            "ULong",
+            "UShort"
+        )
+        # For a numeric column Invoke-DbaDbDataMasking turns these subtypes into a shuffle of the digits of the
+        # existing value, whatever the masking type, so the value keeps its length and can still meet a constraint
+        $numericShuffleSubTypes = @(
+            "Shuffle",
+            "String",
+            "String2"
+        )
+        # These take decimal bounds and generate a number within them
+        $numericBoundedGenerators = @(
+            "Finance/Amount",
+            "Commerce/Price"
+        )
+        # For these data types MinValue and MaxValue are lengths, so a Random number subtype writes a number between
+        # them, such as 6 to 11 for a varchar(11) National ID, which breaks any constraint on the length or the format
+        # of the value. Invoke-DbaDbDataMasking applies Random/KeepFormat to the existing value instead: every digit
+        # becomes another digit and every letter another letter, and all other characters stay where they are.
+        $keepFormatTextDataTypes = @(
+            "char",
+            "nchar",
+            "ntext",
+            "nvarchar",
+            "text",
+            "varchar"
+        )
+        # The longest text that these generators write, in characters. The built-in rules recommend them for names
+        # such as Gender, Kon, Telefon and Postnummer, and such a column is often shorter: a char(1) for M or F, a
+        # char(5) for a zip code. SQL Server does not take a longer value and rejects the UPDATE of the whole batch
+        # with it. These are the lengths for en, the default locale of Invoke-DbaDbDataMasking. The locale that the
+        # masking will run with is not known when the configuration is written, and another one can write more:
+        # fr_CA has phone numbers of 23 characters. A date of birth is written as the session writes a date and a
+        # time, which is 12/31/1999 12:59:59 PM in en-US.
+        $maximumGeneratedLength = @{
+            "Person/Gender"      = 6
+            "Person/DateOfBirth" = 22
+            "Phone/PhoneNumber"  = 21
+            "Address/Zipcode"    = 10
+        }
+        $limitedTextDataTypes = @(
+            "char",
+            "nchar",
+            "nvarchar",
+            "varchar"
         )
 
         $maskingconfig = @()
@@ -460,6 +563,7 @@ function New-DbaDbMaskingConfig {
                                                 FoundWith      = "KnownName"
                                                 MaskingType    = $knownName.MaskingType
                                                 MaskingSubType = $knownName.MaskingSubType
+                                                IsDefaultRule  = $knownName.IsDefaultRule -eq $true
                                             }
                                         }
                                     }
@@ -507,6 +611,7 @@ function New-DbaDbMaskingConfig {
                                                     FoundWith      = "Pattern"
                                                     MaskingType    = $patternobject.MaskingType
                                                     MaskingSubType = $patternobject.MaskingSubType
+                                                    IsDefaultRule  = $patternobject.IsDefaultRule -eq $true
                                                 }
                                             }
                                             $patternobject = $null
@@ -518,6 +623,46 @@ function New-DbaDbMaskingConfig {
                             } else {
                                 Write-Message -Level Verbose -Message "No patterns found to perform check on"
                             }
+                        }
+                    }
+
+                    # The column still is PII, but its masking follows the data type when the recommendation of a
+                    # built-in rule cannot produce a value of that type. Only a built-in rule is adjusted to the column.
+                    # A custom rule is used as configured, as it always was: whether its values fit also depends on
+                    # what Invoke-DbaDbDataMasking runs with, such as -MaxValue, which is not known here.
+                    if ($result -and $result.IsDefaultRule) {
+                        $isCompatible = $true
+                        $generatedLength = $maximumGeneratedLength["$($result.MaskingType)/$($result.MaskingSubType)"]
+                        if ($columnType -in $numericDataTypes) {
+                            if ($result.MaskingSubType -in $numericShuffleSubTypes) {
+                                $isCompatible = $true
+                            } elseif ("$($result.MaskingType)/$($result.MaskingSubType)" -in $numericBoundedGenerators) {
+                                $isCompatible = $true
+                            } else {
+                                $isCompatible = $result.MaskingType -eq "Random" -and $result.MaskingSubType -in $numericRandomSubTypes
+                            }
+                        } elseif ($columnType -in $booleanDataTypes) {
+                            $isCompatible = $result.MaskingType -eq "Random" -and $result.MaskingSubType -eq "Bool"
+                        } elseif ($columnType -in $limitedTextDataTypes -and $columnLength -gt 0 -and $generatedLength -gt $columnLength) {
+                            # A column of the maximum length, which has -1 here, takes every value. In a shorter one,
+                            # Random/KeepFormat replaces every letter and every digit of the value that the row has, so
+                            # the new value fits and is another one, also when it is a single character. The masking for
+                            # the data type shuffles the characters of the value instead, which leaves an M as it is.
+                            Write-Message -Level Verbose -Message "Column [$($columnobject.Name)] matches $($result."PII-Name") ($($result.MaskingType)/$($result.MaskingSubType)), which writes up to $generatedLength characters, more than the $columnLength of the column. Using Random/KeepFormat instead, which keeps the length and the format of every value."
+                            $result.MaskingType = "Random"
+                            $result.MaskingSubType = "KeepFormat"
+                        } elseif ($columnType -in $keepFormatTextDataTypes -and $result.MaskingType -eq "Random" -and $result.MaskingSubType -in $numericRandomSubTypes) {
+                            # The built-in rules for National IDs, health service numbers and nationalities recommend
+                            # Random/Int for a number, which would land between the length bounds of the text column.
+                            # Random/KeepFormat keeps the length and the format of every value instead, so 19650921-3384
+                            # stays eight digits, a hyphen and four digits, and no digit or letter keeps its own value.
+                            Write-Message -Level Verbose -Message "Column [$($columnobject.Name)] matches $($result."PII-Name") ($($result.MaskingType)/$($result.MaskingSubType)), which would write a number between the length bounds of a $columnType column. Using Random/KeepFormat instead, which keeps the length and the format of every value."
+                            $result.MaskingSubType = "KeepFormat"
+                        }
+
+                        if (-not $isCompatible) {
+                            Write-Message -Level Verbose -Message "Column [$($columnobject.Name)] matches $($result.'PII-Name') ($($result.MaskingType)/$($result.MaskingSubType)), which does not produce $columnType values. Using the masking for its data type instead."
+                            $result = $null
                         }
                     }
 
@@ -544,7 +689,8 @@ function New-DbaDbMaskingConfig {
 
                         switch ($columnType) {
                             { $_ -in "bit", "bool" } { $subType = "Bool" }
-                            "bigint" { $subType = "Number" }
+                            # Random/Number takes Int32 bounds, so it would never generate a larger number
+                            "bigint" { $subType = "Long" }
                             { $_ -in "char", "nchar", "nvarchar", "varchar" } { $subType = "String2" }
                             "date" {
                                 $type = "Date"
