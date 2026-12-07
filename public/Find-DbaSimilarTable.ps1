@@ -214,11 +214,11 @@ function Find-DbaSimilarTable {
         }
 
         if ($SchemaName) {
-            $wherearray += (" (c.TABLE_SCHEMA = '{0}') " -f $SchemaName.Replace("'", "''")) #Replace single quotes with two single quotes!
+            $wherearray += (" (c.TABLE_SCHEMA = N'{0}') " -f $SchemaName.Replace("'", "''")) #Replace single quotes with two single quotes!
         }
 
         if ($TableName) {
-            $wherearray += (" (c.TABLE_NAME = '{0}') " -f $TableName.Replace("'", "''")) #Replace single quotes with two single quotes!
+            $wherearray += (" (c.TABLE_NAME = N'{0}') " -f $TableName.Replace("'", "''")) #Replace single quotes with two single quotes!
 
         }
 
