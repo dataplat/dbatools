@@ -175,10 +175,35 @@ function Convert-DbaIndexToTable {
                         continue
                     }
                     # The names in the filter are spelled as in the CREATE INDEX, not as the columns are named: WHERE
-                    # kon IS NOT NULL is stored as ([kon] IS NOT NULL) for a column Kon. So the names are compared
-                    # without regard to case. A column that a case sensitive database tells apart from another one
-                    # only by case is then copied as well, which changes nothing about what the copy rejects.
-                    [array]$filterColumnNames = $tableObject.Columns | Where-Object { $filterDefinition.IndexOf("[$($_.Name.Replace("]", "]]"))]", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | Select-Object -ExpandProperty Name
+                    # kon IS NOT NULL is stored as ([kon] IS NOT NULL) for a column Kon. SMO looks a name up as the
+                    # database compares names, with its collation: [kon] is the column Kon unless the database tells
+                    # upper and lower case apart, and [i] is the column I, but another one in a Turkish database.
+                    # A text between quotes is no name, and neither is a data type, which follows CONVERT( or the dot
+                    # after the name of its schema.
+                    #
+                    # The copy is a table of tempdb, whose collation decides how its column names are compared. A case
+                    # sensitive tempdb does not find [kon] in a copy that has the column Kon, so the filter of the copy
+                    # gets every column name as the table spells it.
+                    $filterParts = @()
+                    $filterPosition = 0
+                    foreach ($filterToken in [regex]::Matches($filterDefinition, "'(?:[^']|'')*'|\[(?:[^\]]|\]\])+\]")) {
+                        $textBefore = $filterDefinition.Substring($filterPosition, $filterToken.Index - $filterPosition)
+                        $tokenText = $filterToken.Value
+                        if ($tokenText.StartsWith("[") -and $textBefore -notmatch "(CONVERT\(|\.)$") {
+                            $filterColumn = $tableObject.Columns[$tokenText.Substring(1, $tokenText.Length - 2).Replace("]]", "]")]
+                            if ($filterColumn) {
+                                $tokenText = "[$($filterColumn.Name.Replace("]", "]]"))]"
+                                if ($filterColumnNames -cnotcontains $filterColumn.Name) {
+                                    $filterColumnNames += $filterColumn.Name
+                                }
+                            }
+                        }
+                        $filterParts += $textBefore
+                        $filterParts += $tokenText
+                        $filterPosition = $filterToken.Index + $filterToken.Length
+                    }
+                    $filterParts += $filterDefinition.Substring($filterPosition)
+                    $filterDefinition = $filterParts -join ""
                 }
 
                 if ($Column) {

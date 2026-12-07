@@ -1118,6 +1118,21 @@ VALUES ('1', 'Open'), ('2', 'Open'), ('1', 'Closed');
             $casePath = "$tempPath\case"
             $null = New-Item -Path $casePath -ItemType Directory
 
+            # A database that does not tell upper and lower case apart, whatever the collation of the instance is: only
+            # there a filter can spell a column name in another case. The second database does tell them apart and
+            # stands in for a case sensitive tempdb, which no test instance has.
+            $caseDbName = "dbatoolsci_masker_case_$(Get-Random)"
+            $caseSensitiveDbName = "dbatoolsci_masker_casesensitive_$(Get-Random)"
+            $splatCaseDb = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Name        = $caseDbName
+                Collation   = "Latin1_General_100_CI_AS"
+            }
+            $null = New-DbaDatabase @splatCaseDb
+            $splatCaseDb.Name = $caseSensitiveDbName
+            $splatCaseDb.Collation = "Latin1_General_100_CS_AS"
+            $null = New-DbaDatabase @splatCaseDb
+
             # SQL Server stores the filter with the names as the CREATE INDEX spells them, so the filters below read
             # [category] and [code], not [Category] and [Code]. UX_Pass_Code reads a column that is not masked, which
             # the copy of the index needs. UX_Pass_Ref reads Code, which is masked and not in its key, so the index is
@@ -1137,14 +1152,14 @@ VALUES (1, 1, 'Open'), (2, 2, 'Open'), (1, 3, 'Closed');
 "@
             $splatCaseSetup = @{
                 SqlInstance = $TestConfig.InstanceSingle
-                Database    = $dbName
+                Database    = $caseDbName
                 Query       = $caseSql
             }
             $null = Invoke-DbaQuery @splatCaseSetup
 
             $splatCaseConfig = @{
                 SqlInstance = $TestConfig.InstanceSingle
-                Database    = $dbName
+                Database    = $caseDbName
                 Table       = "Pass"
                 Column      = "Code", "Ref"
                 Path        = $casePath
@@ -1160,11 +1175,33 @@ VALUES (1, 1, 'Open'), (2, 2, 'Open'), (1, 3, 'Closed');
             }
             $caseConfigPath = "$casePath\case.json"
             $caseConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $caseConfigPath
+
+            # The copy of UX_Pass_Code is a table of tempdb. A case sensitive tempdb does not find [category] in a
+            # table that has the column Category, so the filter of the copy has to spell the name as the table does.
+            # The statements of the copy run in the case sensitive database here, for a table of that database in
+            # place of the temporary table.
+            $splatCaseCopy = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                SqlCredential   = $TestConfig.SqlCred
+                Database        = $caseDbName
+                Table           = "Pass"
+                Column          = "Code", "Ref"
+                EnableException = $true
+            }
+            $splatCaseScope = @{
+                ModuleName  = "dbatools"
+                Parameters  = @{ SplatCopy = $splatCaseCopy }
+                ScriptBlock = { Convert-DbaIndexToTable @SplatCopy }
+            }
+            $caseCopy = @(InModuleScope @splatCaseScope)
+            $caseCopySql = "$($caseCopy[0].CreateStatement)`n$($caseCopy[0].UniqueIndexStatement)"
+            $caseCopySql = $caseCopySql.Replace("[$($caseCopy[0].TempTableName)]", "[dbo].[PassCopy]")
+            $caseCopySql = $caseCopySql.Replace("FROM [dbo].[Pass];", "FROM [$caseDbName].[dbo].[Pass];")
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
 
             $splatCaseMasking = @{
                 SqlInstance = $TestConfig.InstanceSingle
-                Database    = $dbName
+                Database    = $caseDbName
                 FilePath    = $caseConfigPath
             }
             $caseResults = @(Invoke-DbaDbDataMasking @splatCaseMasking)
@@ -1172,10 +1209,20 @@ VALUES (1, 1, 'Open'), (2, 2, 'Open'), (1, 3, 'Closed');
 
             $splatCaseData = @{
                 SqlInstance = $TestConfig.InstanceSingle
-                Database    = $dbName
+                Database    = $caseDbName
                 Query       = "SELECT Id, Code, Ref, Category FROM dbo.Pass ORDER BY Id"
             }
             $caseData = @(Invoke-DbaQuery @splatCaseData)
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $splatCaseRemove = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $caseDbName, $caseSensitiveDbName
+            }
+            $null = Remove-DbaDatabase @splatCaseRemove -ErrorAction SilentlyContinue
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
 
         It "Masks the table without a warning" {
@@ -1194,6 +1241,27 @@ VALUES (1, 1, 'Open'), (2, 2, 'Open'), (1, 3, 'Closed');
             @($caseData | Where-Object Category -eq "Open" | Select-Object -ExpandProperty Code -Unique).Count | Should -Be 2
             @($caseData.Ref | Select-Object -Unique).Count | Should -Be 3
             $caseData.Category | Should -Be @("Open", "Open", "Closed")
+        }
+
+        It "Spells the column in the filter of the copy as the table names it" {
+            $caseCopy.Count | Should -Be 1
+            @($caseCopy[0].UniqueIndexName).Count | Should -Be 1
+            $caseCopy[0].UniqueIndexStatement | Should -MatchExactly "WHERE \(\[Category\]='Open'\);$"
+        }
+
+        It "Gives the copy an index that a case sensitive database can create" {
+            $splatCaseSensitive = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = $caseSensitiveDbName
+                Query           = $caseCopySql
+                EnableException = $true
+            }
+            { Invoke-DbaQuery @splatCaseSensitive } | Should -Not -Throw
+
+            $splatCaseSensitive.Query = "SELECT filter_definition FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.PassCopy') AND has_filter = 1"
+            $caseSensitiveIndex = @(Invoke-DbaQuery @splatCaseSensitive)
+            $caseSensitiveIndex.Count | Should -Be 1
+            $caseSensitiveIndex[0].filter_definition | Should -BeExactly "([Category]='Open')"
         }
     }
 

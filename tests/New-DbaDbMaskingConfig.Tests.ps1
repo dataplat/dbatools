@@ -63,6 +63,20 @@ Describe $CommandName -Tag UnitTests {
                     @{ ColumnName = "CreditCardNumber"; DataTypeName = "bigint"; MaximumLength = 8; ExpectedType = "Random"; ExpectedSubType = "Long" }
                     # Invoke-DbaDbDataMasking shuffles the digits of a numeric column for Random/String, so the Other recommendation stays
                     @{ ColumnName = "LegacyGuid"; DataTypeName = "int"; MaximumLength = 4; ExpectedType = "Random"; ExpectedSubType = "String" }
+                    # A text column that is shorter than the values of the recommended generator keeps the format of
+                    # its values instead: SQL Server rejects the whole batch for one Female in a char(1)
+                    @{ ColumnName = "K$([char]0x00F6)n"; DataTypeName = "nchar"; MaximumLength = 1; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "Gender"; DataTypeName = "char"; MaximumLength = 1; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "Fodelsedatum"; DataTypeName = "char"; MaximumLength = 8; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "Telefon"; DataTypeName = "varchar"; MaximumLength = 15; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "Postnummer"; DataTypeName = "char"; MaximumLength = 6; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    # One that is long enough keeps the recommendation, and so does a column of the maximum length
+                    @{ ColumnName = "Gender"; DataTypeName = "varchar"; MaximumLength = 6; ExpectedType = "Person"; ExpectedSubType = "Gender" }
+                    @{ ColumnName = "Telefon"; DataTypeName = "nvarchar"; MaximumLength = 21; ExpectedType = "Phone"; ExpectedSubType = "PhoneNumber" }
+                    @{ ColumnName = "Postnummer"; DataTypeName = "varchar"; MaximumLength = 10; ExpectedType = "Address"; ExpectedSubType = "Zipcode" }
+                    @{ ColumnName = "Fodelsedatum"; DataTypeName = "nvarchar"; MaximumLength = -1; ExpectedType = "Person"; ExpectedSubType = "DateOfBirth" }
+                    # No length is known for the values of the other generators, so their recommendation stays
+                    @{ ColumnName = "Fornamn"; DataTypeName = "varchar"; MaximumLength = 5; ExpectedType = "Name"; ExpectedSubType = "FirstName" }
                 )
 
                 # A custom rule is used as configured, whatever the data type of the column. Only the recommendation of a
@@ -276,6 +290,22 @@ Describe $CommandName -Tag IntegrationTests {
                 );
                 INSERT INTO dbo.Account (Balance, Personnummer, Telefon)
                 SELECT -n, -1000 - n, -2000 - n FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_objects) AS numbers;")
+
+        # Short text columns with Nordic names that match the Gender, Phone and Zipcode known names. The generators that
+        # those rules recommend write longer values than the columns take.
+        $memberSql = @"
+CREATE TABLE dbo.Member
+(
+    Id         INT IDENTITY PRIMARY KEY,
+    Kon        CHAR(1) NOT NULL,
+    Telefon    VARCHAR(15) NOT NULL,
+    Postnummer CHAR(5) NOT NULL
+);
+INSERT INTO dbo.Member (Kon, Telefon, Postnummer)
+SELECT CASE n % 2 WHEN 0 THEN 'K' ELSE 'M' END, '070-123 45 ' + CAST(10 + n AS VARCHAR(2)), CAST(11100 + n AS CHAR(5))
+FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_objects) AS numbers;
+"@
+        $null = $testDatabase.Query($memberSql)
 
         # A four digit code that a constraint keeps at four digits, with distinct digits so that every shuffle fits
         $testDatabase.Query("
@@ -533,6 +563,62 @@ SELECT 1000 + 2 * n FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NU
                 $after[$i].Personnummer | Should -BeGreaterThan 0
                 $after[$i].Personnummer | Should -BeLessOrEqual 2147483647
                 $after[$i].Telefon | Should -BeGreaterThan 0
+            }
+        }
+
+        It "Generates a configuration that masks text columns that are shorter than the values of their known names" {
+            $splatQuery = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                Query       = "SELECT Id, Kon, Telefon, Postnummer FROM dbo.Member ORDER BY Id"
+            }
+            $before = @(Invoke-DbaQuery @splatQuery)
+
+            # The built-in known names: Kon matches Gender, Telefon matches Phone and Postnummer matches Zipcode
+            $splatMaskingConfig = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                Database              = $maskingDbName
+                Table                 = "Member"
+                Path                  = $backupPath
+                ExcludeDefaultPattern = $true
+            }
+            $configResults = New-DbaDbMaskingConfig @splatMaskingConfig
+            $jsonOutput = Get-Content $configResults.FullName | ConvertFrom-Json
+
+            # Person/Gender writes Male or Female, Phone/PhoneNumber up to 21 characters and Address/Zipcode up to 10.
+            # SQL Server rejects the whole batch for one value that is longer than the column, which left the table
+            # unmasked, so these columns keep the format of their values.
+            foreach ($columnName in "Kon", "Telefon", "Postnummer") {
+                $memberColumn = $jsonOutput.Tables.Columns | Where-Object Name -eq $columnName
+                $memberColumn.MaskingType | Should -Be "Random"
+                $memberColumn.SubType | Should -Be "KeepFormat"
+            }
+
+            $splatMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                FilePath    = $configResults.FullName
+            }
+            $maskingResults = @(Invoke-DbaDbDataMasking @splatMasking)
+
+            $WarnVar | Should -BeNullOrEmpty
+            $maskingResults.Count | Should -Be 1
+            $maskingResults[0].Status | Should -Be "Successful"
+            $maskingResults[0].Rows | Should -Be 20
+
+            # Every row has another value in every column, also in the single letter of Kon, which a shuffle would
+            # leave as it is. The values look as they did: one capital letter, a phone number with its hyphen and
+            # its spaces, and five digits.
+            $after = @(Invoke-DbaQuery @splatQuery)
+            $after.Count | Should -Be 20
+            for ($i = 0; $i -lt $before.Count; $i++) {
+                $after[$i].Id | Should -Be $before[$i].Id
+                $after[$i].Kon | Should -Not -BeExactly $before[$i].Kon
+                $after[$i].Kon | Should -MatchExactly "^[A-Z]$"
+                $after[$i].Telefon | Should -Not -BeExactly $before[$i].Telefon
+                $after[$i].Telefon | Should -MatchExactly "^[0-9]{3}-[0-9]{3} [0-9]{2} [0-9]{2}$"
+                $after[$i].Postnummer | Should -Not -BeExactly $before[$i].Postnummer
+                $after[$i].Postnummer | Should -MatchExactly "^[0-9]{5}$"
             }
         }
 

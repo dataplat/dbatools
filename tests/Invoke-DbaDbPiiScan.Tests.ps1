@@ -200,6 +200,11 @@ Describe $CommandName -Tag UnitTests {
                 @{ ColumnName = "Postnummer"; Expected = "Zipcode" }
                 @{ ColumnName = "Postinumero"; Expected = "Zipcode" }
                 @{ ColumnName = "Osoite"; Expected = "Address" }
+                @{ ColumnName = "Kotiosoite"; Expected = "Address" }
+                @{ ColumnName = "Laskutusosoite"; Expected = "Address" }
+                # The address of a computer is no street address. New-DbaDbMaskingConfig takes the first rule that
+                # finds a name, and Address comes before IPAddress in the file.
+                @{ ColumnName = "IpOsoite"; Expected = "IPAddress" }
                 @{ ColumnName = "Postort"; Expected = "City" }
                 @{ ColumnName = "Medborgarskap"; Expected = "Nationality" }
                 @{ ColumnName = "Sukupuoli"; Expected = "Gender" }
@@ -209,6 +214,17 @@ Describe $CommandName -Tag UnitTests {
                 # Built from code points, so that the test file itself stays ASCII for Windows PowerShell
                 @{ ColumnName = "K$([char]0x00F6)n"; Expected = "Gender" }
                 @{ ColumnName = "K$([char]0x00F8)n"; Expected = "Gender" }
+                # The word is found at the start of a name, after another word and in front of a capital, an
+                # underscore, a digit or the s that joins it to the next word
+                @{ ColumnName = "PersonK$([char]0x00F6)n"; Expected = "Gender" }
+                # The capital K starts a word, also after an s: only sk in one word is another word
+                @{ ColumnName = "KundensK$([char]0x00F8)n"; Expected = "Gender" }
+                @{ ColumnName = "kund_k$([char]0x00F8)n"; Expected = "Gender" }
+                @{ ColumnName = "K$([char]0x00D6)N"; Expected = "Gender" }
+                @{ ColumnName = "K$([char]0x00F6)nKod"; Expected = "Gender" }
+                @{ ColumnName = "K$([char]0x00F6)n_Kod"; Expected = "Gender" }
+                @{ ColumnName = "K$([char]0x00F6)nsidentitet"; Expected = "Gender" }
+                @{ ColumnName = "Kj$([char]0x00F8)nn"; Expected = "Gender" }
                 @{ ColumnName = "F$([char]0x00F6)rnamn"; Expected = "First name" }
                 @{ ColumnName = "F$([char]0x00F8)dselsnummer"; Expected = "National ID" }
                 @{ ColumnName = "Henkil$([char]0x00F6)tunnus"; Expected = "National ID" }
@@ -234,6 +250,20 @@ Describe $CommandName -Tag UnitTests {
                 @{ ColumnName = "Hetupdate"; NotExpected = "National ID" }
                 @{ ColumnName = "Kontakt"; NotExpected = "Gender" }
                 @{ ColumnName = "KonId"; NotExpected = "Gender" }
+                # The number and the name of a queue (ko with an umlaut), an estimate (skon, skjonn) and a king are no
+                # gender. Built from code points, so that the test file itself stays ASCII for Windows PowerShell.
+                @{ ColumnName = "K$([char]0x00F6)Nr"; NotExpected = "Gender" }
+                @{ ColumnName = "K$([char]0x00F6)Nummer"; NotExpected = "Gender" }
+                @{ ColumnName = "K$([char]0x00F6)Namn"; NotExpected = "Gender" }
+                @{ ColumnName = "Sk$([char]0x00F6)n"; NotExpected = "Gender" }
+                @{ ColumnName = "SK$([char]0x00D6)N"; NotExpected = "Gender" }
+                @{ ColumnName = "Sk$([char]0x00F8)nBelob"; NotExpected = "Gender" }
+                @{ ColumnName = "Skj$([char]0x00F8)nn"; NotExpected = "Gender" }
+                @{ ColumnName = "Skjonn"; NotExpected = "Gender" }
+                @{ ColumnName = "K$([char]0x00F6)nig"; NotExpected = "Gender" }
+                @{ ColumnName = "IpOsoite"; NotExpected = "Address" }
+                @{ ColumnName = "IP_OSOITE"; NotExpected = "Address" }
+                @{ ColumnName = "Ipv4Osoite"; NotExpected = "Address" }
             )
 
             $patternCases = @(
@@ -756,7 +786,28 @@ INSERT dbo.RuleCheck (KundEpost, HomePostcode, DatePosted, PayTo, Product, FiWro
             }
             $null = Invoke-DbaQuery @splatRuleTable
 
+            # Nordic names that the known names take or leave: the gender of the customer, the number of a queue, the
+            # address of a computer and a home address. Built from code points, so that this file stays ASCII for
+            # Windows PowerShell.
+            $genderColumnName = "KundensK$([char]0x00F6)n"
+            $queueColumnName = "K$([char]0x00F6)Nummer"
+            $nordicSql = @"
+CREATE TABLE dbo.NordicCheck (Id INT IDENTITY(1,1) NOT NULL, [$genderColumnName] NVARCHAR(10) NOT NULL, [$queueColumnName] NVARCHAR(10) NOT NULL, IpOsoite NVARCHAR(40) NOT NULL, Kotiosoite NVARCHAR(40) NOT NULL);
+INSERT dbo.NordicCheck ([$genderColumnName], [$queueColumnName], IpOsoite, Kotiosoite) VALUES (N'a', N'b', N'c', N'd');
+"@
+            $splatRuleTable.Query = $nordicSql
+            $null = Invoke-DbaQuery @splatRuleTable
+
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatNordicScan = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                Database              = $nationalIdDb
+                Table                 = "NordicCheck"
+                ExcludeDefaultPattern = $true
+            }
+            $nordicResults = @(Invoke-DbaDbPiiScan @splatNordicScan)
+            $nordicWarnings = @($WarnVar)
 
             $splatKnownNameScan = @{
                 SqlInstance           = $TestConfig.InstanceSingle
@@ -781,6 +832,19 @@ INSERT dbo.RuleCheck (KundEpost, HomePostcode, DatePosted, PayTo, Product, FiWro
         It "Does not warn" {
             $knownNameWarnings | Should -BeNullOrEmpty
             $patternWarnings | Should -BeNullOrEmpty
+            $nordicWarnings | Should -BeNullOrEmpty
+        }
+
+        It "Finds a Nordic gender column and not the number of a queue" {
+            ($nordicResults | Where-Object Column -eq $genderColumnName)."PII-Name" | Should -Contain "Gender"
+            ($nordicResults | Where-Object Column -eq $queueColumnName)."PII-Name" | Should -Not -Contain "Gender"
+        }
+
+        It "Finds a Finnish home address and reports the address of a computer as an IP address only" {
+            ($nordicResults | Where-Object Column -eq "Kotiosoite")."PII-Name" | Should -Contain "Address"
+            $ipNames = ($nordicResults | Where-Object Column -eq "IpOsoite")."PII-Name"
+            $ipNames | Should -Contain "IPAddress"
+            $ipNames | Should -Not -Contain "Address"
         }
 
         It "Finds an Epost column as E-mail" {

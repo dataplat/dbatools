@@ -326,6 +326,25 @@ function New-DbaDbMaskingConfig {
             "text",
             "varchar"
         )
+        # The longest text that these generators write, in characters. The built-in rules recommend them for names
+        # such as Gender, Kon, Telefon and Postnummer, and such a column is often shorter: a char(1) for M or F, a
+        # char(5) for a zip code. SQL Server does not take a longer value and rejects the UPDATE of the whole batch
+        # with it. These are the lengths for en, the default locale of Invoke-DbaDbDataMasking. The locale that the
+        # masking will run with is not known when the configuration is written, and another one can write more:
+        # fr_CA has phone numbers of 23 characters. A date of birth is written as the session writes a date and a
+        # time, which is 12/31/1999 12:59:59 PM in en-US.
+        $maximumGeneratedLength = @{
+            "Person/Gender"      = 6
+            "Person/DateOfBirth" = 22
+            "Phone/PhoneNumber"  = 21
+            "Address/Zipcode"    = 10
+        }
+        $limitedTextDataTypes = @(
+            "char",
+            "nchar",
+            "nvarchar",
+            "varchar"
+        )
 
         $maskingconfig = @()
     }
@@ -613,6 +632,7 @@ function New-DbaDbMaskingConfig {
                     # what Invoke-DbaDbDataMasking runs with, such as -MaxValue, which is not known here.
                     if ($result -and $result.IsDefaultRule) {
                         $isCompatible = $true
+                        $generatedLength = $maximumGeneratedLength["$($result.MaskingType)/$($result.MaskingSubType)"]
                         if ($columnType -in $numericDataTypes) {
                             if ($result.MaskingSubType -in $numericShuffleSubTypes) {
                                 $isCompatible = $true
@@ -623,6 +643,14 @@ function New-DbaDbMaskingConfig {
                             }
                         } elseif ($columnType -in $booleanDataTypes) {
                             $isCompatible = $result.MaskingType -eq "Random" -and $result.MaskingSubType -eq "Bool"
+                        } elseif ($columnType -in $limitedTextDataTypes -and $columnLength -gt 0 -and $generatedLength -gt $columnLength) {
+                            # A column of the maximum length, which has -1 here, takes every value. In a shorter one,
+                            # Random/KeepFormat replaces every letter and every digit of the value that the row has, so
+                            # the new value fits and is another one, also when it is a single character. The masking for
+                            # the data type shuffles the characters of the value instead, which leaves an M as it is.
+                            Write-Message -Level Verbose -Message "Column [$($columnobject.Name)] matches $($result."PII-Name") ($($result.MaskingType)/$($result.MaskingSubType)), which writes up to $generatedLength characters, more than the $columnLength of the column. Using Random/KeepFormat instead, which keeps the length and the format of every value."
+                            $result.MaskingType = "Random"
+                            $result.MaskingSubType = "KeepFormat"
                         } elseif ($columnType -in $keepFormatTextDataTypes -and $result.MaskingType -eq "Random" -and $result.MaskingSubType -in $numericRandomSubTypes) {
                             # The built-in rules for National IDs, health service numbers and nationalities recommend
                             # Random/Int for a number, which would land between the length bounds of the text column.

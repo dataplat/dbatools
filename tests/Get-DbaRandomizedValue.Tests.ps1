@@ -102,6 +102,81 @@ Describe $CommandName -Tag IntegrationTests {
             }
             Get-DbaRandomizedValue @splatShuffleRepeated | Should -BeExactly "0000"
         }
+
+        It "Moves a character outside of the basic plane of Unicode as one character" {
+            # U+1F600 is two characters for .NET. A shuffle of those turned the two halves around, and the swap for
+            # an unchanged order did so every time for such a character on its own. Neither is valid Unicode.
+            $emoji = [char]::ConvertFromUtf32(0x1F600)
+            $rareLetter = [char]::ConvertFromUtf32(0x20BB7)
+            $tornPair = "[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]"
+            $splatShuffleEmoji = @{
+                RandomizerType    = "Random"
+                RandomizerSubType = "Shuffle"
+                Value             = $emoji
+            }
+            foreach ($shuffleAttempt in 1..20) {
+                Get-DbaRandomizedValue @splatShuffleEmoji | Should -BeExactly $emoji
+            }
+
+            # With a second character there is one other order
+            $splatShuffleEmoji.Value = "$($emoji)A"
+            foreach ($shuffleAttempt in 1..20) {
+                Get-DbaRandomizedValue @splatShuffleEmoji | Should -BeExactly "A$emoji"
+            }
+
+            # The space and the dot keep their position, counted in characters of Unicode
+            $splatShuffleEmoji.Value = "$($emoji)12 $($rareLetter)34.$($emoji)AB"
+            $wholePair = "[\uD800-\uDBFF][\uDC00-\uDFFF]"
+            foreach ($shuffleAttempt in 1..50) {
+                $shuffledPairs = Get-DbaRandomizedValue @splatShuffleEmoji
+                $shuffledPairs | Should -Not -MatchExactly $tornPair
+                $shuffledPairs.Length | Should -Be $splatShuffleEmoji.Value.Length
+                ($shuffledPairs -replace $wholePair, "#" -replace "[^,.\s]", "#") | Should -BeExactly "### ###.###"
+            }
+        }
+
+        It "Keeps a combining mark with its letter" {
+            # An e with a combining acute accent, U+0301, and an a: the accent went to the a or to the front
+            $accentedLetter = "e$([char]0x0301)"
+            $splatShuffleAccent = @{
+                RandomizerType    = "Random"
+                RandomizerSubType = "Shuffle"
+                Value             = "$($accentedLetter)a"
+            }
+            foreach ($shuffleAttempt in 1..20) {
+                Get-DbaRandomizedValue @splatShuffleAccent | Should -BeExactly "a$accentedLetter"
+            }
+
+            # A dot stays where it is, also when a combining mark follows it
+            $accentedDot = ".$([char]0x0301)"
+            $splatShuffleAccent.Value = "ab$($accentedDot)c"
+            foreach ($shuffleAttempt in 1..20) {
+                $shuffledAccent = Get-DbaRandomizedValue @splatShuffleAccent
+                $shuffledAccent.Substring(2, 2) | Should -BeExactly $accentedDot
+                $shuffledAccent | Should -Not -BeExactly "ab$($accentedDot)c"
+            }
+        }
+
+        It "Keeps the sign of a number in front of its digits" {
+            # -1250 became 12-50, which SQL Server reads as a subtraction, and 1250-, which it rejects
+            $splatShuffleNegative = @{
+                RandomizerType    = "Random"
+                RandomizerSubType = "Shuffle"
+                Value             = "-1250.75"
+            }
+            foreach ($shuffleAttempt in 1..50) {
+                $shuffledNegative = Get-DbaRandomizedValue @splatShuffleNegative
+                $shuffledNegative | Should -MatchExactly "^-[0-9]{4}\.[0-9]{2}$"
+                $shuffledNegative | Should -Not -BeExactly "-1250.75"
+                (($shuffledNegative -replace "[^0-9]", "").ToCharArray() | Sort-Object) -join "" | Should -BeExactly "012557"
+            }
+
+            # A number can start with its decimal separator: -.57 became 5.-7
+            $splatShuffleNegative.Value = "-.57"
+            foreach ($shuffleAttempt in 1..20) {
+                Get-DbaRandomizedValue @splatShuffleNegative | Should -BeExactly "-.75"
+            }
+        }
     }
 
     Context "Keeping the format of a value" {

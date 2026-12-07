@@ -86,7 +86,8 @@
             "(\\w*)(?i)(sexe)(\\w*)",
             "(\\w*)(?i)(sexo)(\\w*)",
             "(\\w*)(?i)(geslacht)(\\w*)",
-            "(\\w*)(?i)(kön|køn|kjønn|kjonn|sukupuoli)(\\w*)",
+            "(?-i:(?<![sS])k|(?<!S)K)(?i:ön|øn|jønn|jonn)(?-i:(?![a-rt-zà-ÿ]))",
+            "(\\w*)(?i)(sukupuoli)(\\w*)",
             "^(?i)(kon|koen)$"
         ],
         "MaskingType": "Person",
@@ -145,7 +146,7 @@
             "(\\w*)(?i)adresse(\\w*)",
             "(\\w*)(?i)direccion(\\w*)",
             "(\\w*)(?i)adres(\\w*)",
-            "(\\w*)(?i)osoite(\\w*)"
+            "(\\w*)(?i)(?<!ip(v[46])?_?)osoite(\\w*)"
         ],
         "MaskingType": "Address",
         "MaskingSubType": "StreetAddress"

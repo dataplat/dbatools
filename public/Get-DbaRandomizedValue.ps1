@@ -65,7 +65,7 @@ function Get-DbaRandomizedValue {
     .PARAMETER Value
         Provides the source data for transformation-based randomization methods, particularly when using the "Shuffle" subtype to rearrange existing values.
         Use this when you want to mask data by scrambling rather than replacing it entirely, preserving some characteristics like character count while making it unrecognizable.
-        Required when using RandomizerSubType "Shuffle"; the function will randomize the order of characters while preserving every comma, decimal point and white space character in its original position, so the value keeps its length.
+        Required when using RandomizerSubType "Shuffle"; the function will randomize the order of characters while preserving every comma, decimal point and white space character in its original position, so the value keeps its length. The sign in front of a number stays in front, and a character that .NET stores as two, such as an emoji, moves as one.
         Also required by RandomizerSubType "ClampString", which shortens the value to between Min and Max characters. Get-DbaRandomizedType reports both in its RequiredParameter column.
         Also required by RandomizerSubType "KeepFormat", which replaces every digit with another digit and every letter with another letter of the same case and leaves every other character where it is, so 19650921-3384 keeps its eight digits, its hyphen and its four digits. The result keeps the format of the value, not its meaning: a date or a check digit inside the value is not valid afterwards.
 
@@ -795,39 +795,76 @@ function Get-DbaRandomizedValue {
                         # Every comma, dot and white space character keeps its position and only the others move. Only the
                         # first comma and dot used to be put back, which shortened 756.1234.5678.97, and a space could end
                         # up at the end, where LEN in SQL Server does not count it.
-                        $fixedCharacters = [regex]::Matches($Value, "[,.\s]")
-                        $movableCharacters = $Value -replace "[,.\s]", ""
-                        $shuffledCharacters = ($script:faker.Random.Shuffle($movableCharacters) -join "")
+                        #
+                        # The value is taken apart into text elements, not into the characters of .NET. A character outside
+                        # of the basic plane of Unicode, such as an emoji or a rare Chinese character, is two characters for
+                        # .NET, and a shuffle of those could tear the pair apart or turn it around, which is not valid
+                        # Unicode. A letter also keeps the combining marks that follow it.
+                        $elementStarts = [System.Globalization.StringInfo]::ParseCombiningCharacters($Value)
+                        $textElements = New-Object string[] $elementStarts.Length
+                        for ($elementIndex = 0; $elementIndex -lt $elementStarts.Length; $elementIndex++) {
+                            $elementEnd = $Value.Length
+                            if ($elementIndex + 1 -lt $elementStarts.Length) {
+                                $elementEnd = $elementStarts[$elementIndex + 1]
+                            }
+                            $textElements[$elementIndex] = $Value.Substring($elementStarts[$elementIndex], $elementEnd - $elementStarts[$elementIndex])
+                        }
+
+                        # The sign of a number stays in front of it as well: -1250 could become 12-50, which SQL Server
+                        # reads as a subtraction, or 1250-, which it rejects together with the rest of the batch.
+                        $firstMovable = 0
+                        if ($Value -match "^[-+][.,]?\d") {
+                            $firstMovable = 1
+                        }
+                        $movablePositions = @(
+                            for ($elementIndex = $firstMovable; $elementIndex -lt $textElements.Length; $elementIndex++) {
+                                if ($textElements[$elementIndex] -notmatch "^[,.\s]") {
+                                    $elementIndex
+                                }
+                            }
+                        )
+                        $movableElements = New-Object string[] $movablePositions.Count
+                        for ($elementIndex = 0; $elementIndex -lt $movableElements.Length; $elementIndex++) {
+                            $movableElements[$elementIndex] = $textElements[$movablePositions[$elementIndex]]
+                        }
+
+                        # Every order is as likely as any other one
+                        $shuffledElements = [string[]]$movableElements.Clone()
+                        for ($elementIndex = $shuffledElements.Length - 1; $elementIndex -ge 1; $elementIndex--) {
+                            $swapIndex = $script:faker.Random.Number(0, $elementIndex)
+                            $swappedElement = $shuffledElements[$elementIndex]
+                            $shuffledElements[$elementIndex] = $shuffledElements[$swapIndex]
+                            $shuffledElements[$swapIndex] = $swappedElement
+                        }
 
                         # A shuffle can return the original order, which leaves the value unmasked: a two letter code half
                         # of the time. Swapping the first character with one that differs from it gives another order
-                        # whenever there is one.
-                        if ($shuffledCharacters -ceq $movableCharacters) {
+                        # whenever there is one. Compared by code point: a comparison by culture sees no difference in a
+                        # character that it ignores, such as a soft hyphen.
+                        $orderChanged = $false
+                        for ($elementIndex = 0; $elementIndex -lt $movableElements.Length; $elementIndex++) {
+                            if ([string]::CompareOrdinal($shuffledElements[$elementIndex], $movableElements[$elementIndex]) -ne 0) {
+                                $orderChanged = $true
+                                break
+                            }
+                        }
+                        if (-not $orderChanged) {
                             $differentIndex = 1
-                            while ($differentIndex -lt $movableCharacters.Length -and $movableCharacters[$differentIndex] -ceq $movableCharacters[0]) {
+                            while ($differentIndex -lt $movableElements.Length -and [string]::CompareOrdinal($movableElements[$differentIndex], $movableElements[0]) -eq 0) {
                                 $differentIndex++
                             }
-                            if ($differentIndex -lt $movableCharacters.Length) {
-                                $swappedCharacters = $movableCharacters.ToCharArray()
-                                $swappedCharacters[0] = $movableCharacters[$differentIndex]
-                                $swappedCharacters[$differentIndex] = $movableCharacters[0]
-                                $shuffledCharacters = -join $swappedCharacters
+                            if ($differentIndex -lt $movableElements.Length) {
+                                $shuffledElements[0] = $movableElements[$differentIndex]
+                                $shuffledElements[$differentIndex] = $movableElements[0]
                             }
                         }
 
-                        # Puts the fixed characters back between the shuffled ones in a single pass
-                        $shuffledValue = New-Object System.Text.StringBuilder -ArgumentList $Value.Length
-                        $shuffledIndex = 0
-                        $sourceIndex = 0
-                        foreach ($fixedCharacter in $fixedCharacters) {
-                            $segmentLength = $fixedCharacter.Index - $sourceIndex
-                            $null = $shuffledValue.Append($shuffledCharacters, $shuffledIndex, $segmentLength).Append($fixedCharacter.Value)
-                            $shuffledIndex += $segmentLength
-                            $sourceIndex = $fixedCharacter.Index + 1
+                        # Puts the shuffled ones back between the fixed ones
+                        for ($elementIndex = 0; $elementIndex -lt $shuffledElements.Length; $elementIndex++) {
+                            $textElements[$movablePositions[$elementIndex]] = $shuffledElements[$elementIndex]
                         }
-                        $null = $shuffledValue.Append($shuffledCharacters, $shuffledIndex, $shuffledCharacters.Length - $shuffledIndex)
 
-                        $shuffledValue.ToString()
+                        [string]::Join("", $textElements)
                     } else {
                         $script:faker.Random.$RandomizerSubType()
                     }
