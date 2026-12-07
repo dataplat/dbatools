@@ -69,4 +69,37 @@ Describe $CommandName -Tag IntegrationTests {
             }
         }
     }
+
+    Context "Filters on a table name with characters outside the code page (#10912)" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # U+02BC (modifier letter apostrophe) becomes a plain apostrophe in a varchar literal,
+            # so a table whose name only differs by it is created as well, to show that it is not returned.
+            $suffix = Get-Random
+            $unicodeTableName = "dbatoolsci_similar_$suffix$([char]0x02BC)s"
+            $asciiTableName = "dbatoolsci_similar_$suffix's"
+            $db = Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database tempdb
+            $db.Query("CREATE TABLE [$unicodeTableName] (id int, fname varchar(20))")
+            $db.Query("CREATE TABLE [$($asciiTableName)] (id int, fname varchar(20))")
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $results = Find-DbaSimilarTable -SqlInstance $TestConfig.InstanceSingle -Database tempdb -SchemaName dbo -TableName $unicodeTableName
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $db.Query("DROP TABLE IF EXISTS [$unicodeTableName]")
+            $db.Query("DROP TABLE IF EXISTS [$($asciiTableName)]")
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "returns the rows of the requested table only" {
+            $results | Should -Not -BeNullOrEmpty
+            $results.OriginalTableName | Select-Object -Unique | Should -Be $unicodeTableName
+        }
+    }
 }
