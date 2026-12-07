@@ -4,7 +4,9 @@ function Get-XpDirTreeRestoreFile {
         Internal Function to get SQL Server backfiles from a specified folder using xp_dirtree
 
     .DESCRIPTION
-        Takes path, checks for validity. Scans for usual backup file
+        Lists the files of a folder as the instance sees it, with sys.dm_os_enumerate_filesystem on SQL Server 2017 and later and with xp_dirtree before, and those of its subfolders unless -NoRecurse is used. Returns one object with the property FullName per file.
+
+        A folder the instance cannot access and a URL (Azure Blob Storage or S3), which SQL Server cannot list, end with a warning, or an exception with -EnableException.
 
     .PARAMETER Path
         The path to retrieve the restore for.
@@ -20,10 +22,13 @@ function Get-XpDirTreeRestoreFile {
         This avoids overwhelming you with "sea of red" exceptions, but is inconvenient because it basically disables advanced scripting.
         Using this switch turns this "nice by default" feature off and enables you to catch exceptions with your own try/catch.
 
-    .EXAMPLE
-        PS C:\> Get-XpDirTreeRestoreFile -Path '\\foo\bar\' -SqlInstance $SqlInstance
+    .PARAMETER NoRecurse
+        Lists only the files of the folder itself, not those of its subfolders.
 
-        Tests whether the instance $SqlInstance has access to the path \\foo\bar\
+    .EXAMPLE
+        PS C:\> Get-XpDirTreeRestoreFile -Path "\\foo\bar\" -SqlInstance $SqlInstance
+
+        Lists the files in \\foo\bar\ and its subfolders as the instance $SqlInstance sees them.
     #>
     [CmdletBinding()]
     param (
@@ -38,20 +43,20 @@ function Get-XpDirTreeRestoreFile {
 
     Write-Message -Level InternalComment -Message "Starting"
 
-    $server = Connect-DbaInstance -SqlInstance $SqlInstance -SqlCredential $SqlCredential
-
-    # Determine the correct path separator based on whether this is a URL or file system path
-    if ($Path -match '^https?://') {
-        $pathSep = "/"
-    } elseif ($Path -match '^s3://') {
+    # sys.dm_os_enumerate_filesystem and xp_dirtree list folders of the file system and return nothing for a URL, and
+    # Test-DbaPath cannot check a URL either, so a URL is refused before the instance is asked.
+    if ($Path -match "^(https?|s3)://") {
         # S3 paths cannot be enumerated via T-SQL (xp_dirtree/dm_os_enumerate_filesystem don't support S3)
         # SQL Server 2022+ supports S3 for BACKUP/RESTORE but has no built-in function to list S3 objects
         # Return empty array - caller should handle S3 enumeration in PowerShell or use explicit file paths
-        Write-Message -Level Warning -Message "S3 paths cannot be enumerated using T-SQL. Use explicit file paths or PowerShell-based enumeration for S3 storage."
-        Stop-Function -Message "S3 path enumeration not supported. Path: $Path"
-    } else {
-        $pathSep = Get-DbaPathSep -Server $server
+        Stop-Function -Message "Cannot list the files of $Path. SQL Server lists folders of the file system, not URLs, so pass the backup files themselves." -Target $Path
+        return
     }
+
+    $server = Connect-DbaInstance -SqlInstance $SqlInstance -SqlCredential $SqlCredential
+
+    # Determine the correct path separator based on whether this is a URL or file system path
+    $pathSep = Get-DbaPathSep -Server $server
 
     if (($path -like '*.bak') -or ($path -like '*.trn')) {
         # For a future person who knows what's up, please replace this comment with the reason this is empty
@@ -59,35 +64,35 @@ function Get-XpDirTreeRestoreFile {
         $Path = $Path + $pathSep
     }
 
-    if (!(Test-DbaPath -SqlInstance $server -path $path)) {
-        Stop-Function -Message "SqlInstance $SqlInstance cannot access $path"
+    if (-not (Test-DbaPath -SqlInstance $server -Path $Path)) {
+        Stop-Function -Message "SqlInstance $SqlInstance cannot access $Path" -Target $Path
+        return
     }
-    if (!(Test-DbaPath -SqlInstance $server -path $Path)) {
-        Stop-Function -Message "SqlInstance $SqlInstance cannot access $Path"
-    }
+
+    # The path goes into the T-SQL as an nvarchar literal with its quotes doubled, so that an apostrophe in the name of a
+    # folder does not end the literal and the characters outside the code page of the server stay what they are.
+    $quotedPath = "N'" + $Path.Replace("'", "''") + "'"
     if ($server.VersionMajor -ge 14) {
         # this is all kinds of cool, api could be expanded sooo much here
-        $sql = "SELECT file_or_directory_name AS subdirectory, ~CONVERT(BIT, is_directory) AS [file], 1 AS depth
-        FROM sys.dm_os_enumerate_filesystem('$Path', '*')
-        WHERE [level] = 0"
-    } elseif ($server.VersionMajor -lt 9) {
-        $sql = "EXEC master..xp_dirtree '$Path',1,1;"
+        $sql = @"
+SELECT file_or_directory_name AS subdirectory, ~CONVERT(BIT, is_directory) AS [file], 1 AS depth
+FROM sys.dm_os_enumerate_filesystem($quotedPath, '*')
+WHERE [level] = 0
+"@
     } else {
-        $sql = "EXEC master.sys.xp_dirtree '$Path',1,1;"
+        $sql = "EXEC master.sys.xp_dirtree $quotedPath,1,1;"
     }
     #$queryResult = Invoke-DbaQuery -SqlInstance $SqlInstance -Credential $SqlCredential -Database tempdb -Query $query
-    $queryResult = $server.Query($sql)
     Write-Message -Level Debug -Message $sql
-    $dirs = $queryResult | Where-Object file -eq 0
-    $Results = @()
-    $Results += $queryResult | Where-Object file -eq 1 | Select-Object @{ Name = "FullName"; Expression = { $path + $_.subdirectory } }
+    $queryResult = $server.Query($sql)
 
-    if ($True -ne $NoRecurse) {
-        foreach ($d in $dirs) {
-            $fullpath = $path + $d.subdirectory
+    $queryResult | Where-Object file -eq 1 | Select-Object @{ Name = "FullName"; Expression = { $Path + $PSItem.subdirectory } }
+
+    if (-not $NoRecurse) {
+        foreach ($d in ($queryResult | Where-Object file -eq 0)) {
+            $fullpath = $Path + $d.subdirectory
             Write-Message -Level Verbose -Message "Enumerating subdirectory '$fullpath'"
-            $Results += Get-XpDirTreeRestoreFile -Path $fullpath -SqlInstance $server
+            Get-XpDirTreeRestoreFile -Path $fullpath -SqlInstance $server -EnableException:$EnableException
         }
     }
-    return $Results
 }
