@@ -179,6 +179,7 @@ function Invoke-DbaBalanceDataFiles {
                 Write-Message -Message "Continuing with offline rebuild." -Level Verbose
             } elseif (-not $RebuildOffline -and ($serverVersion -lt 9 -or (([string]$Server.Edition -notmatch "Developer") -and ($Server.Edition -notmatch "Enterprise")))) {
                 # Set up the confirm part
+                $title = "Offline index rebuild"
                 $message = "The server does not support online rebuilds of indexes. `nDo you want to rebuild the indexes offline?"
                 $choiceYes = New-Object System.Management.Automation.Host.ChoiceDescription "&Yes", "Answer Yes."
                 $choiceNo = New-Object System.Management.Automation.Host.ChoiceDescription "&No", "Answer No."

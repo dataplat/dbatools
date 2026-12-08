@@ -1102,6 +1102,7 @@ WHERE pd.primary_database = N'$escapedDatabaseName';
                         # Check if force is being used
                         if (-not $Force) {
                             # Set up the confirm part
+                            $title = "Copy destination folder"
                             $message = "The copy destination is missing. Do you want to use the default $($CopyDestinationFolder)?"
                             $choiceYes = New-Object System.Management.Automation.Host.ChoiceDescription "&Yes", "Answer Yes."
                             $choiceNo = New-Object System.Management.Automation.Host.ChoiceDescription "&No", "Answer No."
@@ -1406,6 +1407,7 @@ WHERE pd.primary_database = N'$escapedPrimaryDatabase'
                                 $GenerateFullBackup = $true
                             } elseif (-not $Force -and -not $GenerateFullBackup -and -not $UseExistingFullBackup -and -not $UseBackupFolder) {
                                 # Set up the confirm part
+                                $title = "Secondary database"
                                 $message = "The database $SecondaryDatabase does not exist on instance $destInstance. `nDo you want to initialize it by generating a full backup?"
                                 $choiceYes = New-Object System.Management.Automation.Host.ChoiceDescription "&Yes", "Answer Yes."
                                 $choiceNo = New-Object System.Management.Automation.Host.ChoiceDescription "&No", "Answer No."

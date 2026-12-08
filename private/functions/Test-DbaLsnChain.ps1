@@ -67,7 +67,6 @@ function Test-DbaLsnChain {
             Write-Message -Level Warning -Message "More than 1 full backup from a different LSN, or less than 1, neither supported"
 
             return $false
-            break;
         }
 
         #If same multiple Full DB backup exist with Same FirstLSN, just select one
@@ -76,13 +75,15 @@ function Test-DbaLsnChain {
         #Via LSN chain:
         [BigInt]$CheckPointLsn = $FullDBAnchor.CheckPointLsn.ToString()
         [BigInt]$FullDBLastLsn = $FullDBAnchor.LastLsn.ToString()
-        $BackupWrongLSN = $FilteredRestoreFiles | Where-Object { [BigInt]$_.DatabaseBackupLsn.ToString() -ne $CheckPointLsn }
+        # $TestHistory, not $FilteredRestoreFiles: piped in, as Test-DbaBackupInformation does it, the parameter holds only
+        # the last backup in the end block. And @() around every result that is counted: Windows PowerShell 5.1 gives a
+        # single PSCustomObject no Count, so a check of exactly one backup never ran there.
+        $BackupWrongLSN = @($TestHistory | Where-Object { [BigInt]$_.DatabaseBackupLsn.ToString() -ne $CheckPointLsn })
         #Should be 0 in there, if not, lets check that they're from during the full backup
         if ($BackupWrongLSN.count -gt 0 ) {
-            if (($BackupWrongLSN | Where-Object { [BigInt]$_.LastLSN.ToString() -lt $FullDBLastLsn }).count -gt 0) {
+            if (@($BackupWrongLSN | Where-Object { [BigInt]$_.LastLSN.ToString() -lt $FullDBLastLsn }).count -gt 0) {
                 Write-Message -Level Warning -Message "We have non matching LSNs - not supported"
                 return $false
-                break;
             }
         }
         $DiffAnchor = $TestHistory | Where-Object { $_.$TypeName -in ('Database Differential', 'Differential') }
@@ -90,7 +91,6 @@ function Test-DbaLsnChain {
         if (($DiffAnchor.FirstLSN | Select-Object -Unique | Measure-Object).count -gt 1) {
             Write-Message -Level Warning -Message "More than 1 differential backup, not supported"
             return $false
-            break;
         } elseif (($DiffAnchor | Measure-Object).Count -eq 1) {
             Write-Message -Level VeryVerbose -Message "Found a diff file, setting Log Anchor"
             $TlogAnchor = $DiffAnchor
@@ -112,6 +112,9 @@ function Test-DbaLsnChain {
         }, @{
             Expression = { [BigInt]$_.FirstLsn.ToString() }
         }
+        # An array also for a single log backup, so that the loop below counts it on Windows PowerShell 5.1 as well and
+        # checks that it follows the anchor.
+        $TranLogBackups = @($TranLogBackups)
 
     for ($i = 0; $i -lt ($TranLogBackups.Count)) {
         Write-Message -Level Debug -Message "looping t logs"
@@ -120,13 +123,11 @@ function Test-DbaLsnChain {
                 Write-Message -Level Warning -Message "Break in LSN Chain between $($TlogAnchor.FullName) and $($TranLogBackups[($i)].FullName) "
                 Write-Message -Level Verbose -Message "Anchor $($TlogAnchor.LastLsn) - FirstLSN $($TranLogBackups[$i].FirstLsn)"
                 return $false
-                break
             }
         } else {
             if ([BigInt]$TranLogBackups[($i - 1)].LastLsn.ToString() -ne [BigInt]$TranLogBackups[($i)].FirstLsn.ToString() -and ($TranLogBackups[($i)] -ne $TranLogBackups[($i - 1)])) {
                 Write-Message -Level Warning -Message "Break in transaction log between $($TranLogBackups[($i-1)].FullName) and $($TranLogBackups[($i)].FullName) "
                 return $false
-                break
             }
         }
         $i++

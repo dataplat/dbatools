@@ -137,5 +137,40 @@ Describe $CommandName -Tag IntegrationTests {
                 $output | Should -BeExactly $true
             }
         }
+
+        Context "Single backups that have to be checked as well" {
+            BeforeAll {
+                # Plain objects from JSON, as single PSCustomObjects: Windows PowerShell 5.1 gives such an object no Count.
+                $header = ConvertFrom-Json -InputObject (Get-Content $PSScriptRoot\..\tests\ObjectDefinitions\BackupRestore\RawInput\DiffRestore.json -raw)
+                $header | Add-Member -Type NoteProperty -Name FullName -Value 1
+                $fullBackup = $header | Where-Object BackupTypeDescription -eq "Database"
+                $firstLogBackup = $header | Where-Object { $PSItem.BackupTypeDescription -eq "Transaction Log" -and $PSItem.FirstLSN -eq $fullBackup.FirstLSN }
+                # The second log backup starts after the end of the full backup, so without the first one there is a gap.
+                $secondLogBackup = $header | Where-Object { $PSItem.BackupTypeDescription -eq "Transaction Log" -and $PSItem.FirstLSN -eq $firstLogBackup.LastLSN }
+                # A log backup that ends before the full backup and belongs to an older one.
+                $olderLogBackup = $firstLogBackup | Select-Object *
+                $olderLogBackup.FirstLSN = 30000000001000001
+                $olderLogBackup.LastLSN = $fullBackup.CheckpointLSN
+                $olderLogBackup.DatabaseBackupLSN = 30000000000500001
+            }
+
+            It "Should return True for the only log backup when it follows the full backup" {
+                Test-DbaLsnChain -FilteredRestoreFiles $fullBackup, $firstLogBackup -WarningAction SilentlyContinue | Should -BeExactly $true
+            }
+
+            It "Should return False for the only log backup when it leaves a gap after the full backup" {
+                Test-DbaLsnChain -FilteredRestoreFiles $fullBackup, $secondLogBackup -WarningAction SilentlyContinue | Should -BeExactly $false
+            }
+
+            It "Should return False for the only log backup that leaves a gap, also when the backups are piped in" {
+                $fullBackup, $secondLogBackup | Test-DbaLsnChain -WarningAction SilentlyContinue | Should -BeExactly $false
+            }
+
+            It "Should return False for a log backup of an older full backup, also when it is not the last one piped in" {
+                # Test-DbaBackupInformation pipes the backups in, so the check for backups of another full backup has to
+                # look at every piped backup, not only at the last one.
+                $fullBackup, $olderLogBackup, $firstLogBackup | Test-DbaLsnChain -WarningAction SilentlyContinue | Should -BeExactly $false
+            }
+        }
     }
 }

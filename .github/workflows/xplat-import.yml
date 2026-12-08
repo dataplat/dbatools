@@ -62,7 +62,7 @@ jobs:
 
     - name: Install and cache PowerShell modules (stable versions)
       if: steps.get-version.outputs.is_preview == 'False'
-      uses: potatoqualitee/psmodulecache@9e4b63833c22c1768d648e115a9c849afdda22a5 # v6.3
+      uses: potatoqualitee/psmodulecache@6ddbb51013cf9f558d8c6346aba1b82e4fd1d969 # v6.4
       with:
           modules-to-cache: dbatools.library:${{ steps.get-version.outputs.version }}
 
@@ -84,3 +84,29 @@ jobs:
       run: |
         Import-Module ./dbatools.psd1 -ErrorAction Stop
         ./.github/scripts/Test-SmoResourceFloor.ps1
+
+    - name: Write the message log file into the logging folder
+      shell: pwsh
+      run: |
+        Import-Module ./dbatools.psd1 -ErrorAction Stop
+        # The logging runspace writes the messages to a file in the logging folder. A path joined with a backslash names
+        # a file next to that folder on Linux and macOS, where the backslash is a character of the file name.
+        $logPath = [Dataplat.Dbatools.Message.LogHost]::LoggingPath
+        $marker = "dbatoolsci_xplatlog_$(Get-Random)"
+        # Write-Message is not exported, so it runs in the scope of the script module.
+        $dbatoolsModule = Get-Module -Name dbatools | Where-Object ModuleType -eq "Script"
+        & $dbatoolsModule { param ($Text) Write-Message -Level Verbose -Message $Text -FunctionName "xplat-import" } $marker
+        $deadline = (Get-Date).AddSeconds(60)
+        $found = $null
+        while (-not $found -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 2
+            $found = Get-ChildItem -Path $logPath -Filter "dbatools_$($PID)_message_*.log" -File -ErrorAction SilentlyContinue | Select-String -Pattern $marker -SimpleMatch -ErrorAction SilentlyContinue | Select-Object -First 1
+        }
+        $misplaced = Get-ChildItem -Path (Split-Path -Path $logPath -Parent) -Filter "*_message_*.log" -File -ErrorAction SilentlyContinue
+        if ($misplaced) {
+            throw "The message log file was written next to the logging folder ($logPath) instead of into it: $($misplaced.FullName -join ', ')"
+        }
+        if (-not $found) {
+            throw "The message did not reach a message log file in the logging folder ($logPath) within 60 seconds"
+        }
+        Write-Output "The message reached $($found.Path)"

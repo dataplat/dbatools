@@ -113,4 +113,38 @@ Describe $CommandName -Tag IntegrationTests {
         $query = "SELECT TOP 1 * FROM [$tableName]"
         { Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query $query -EnableException } | Should -Not -Throw
     }
+
+    It "writes nothing to the output after a global temp table on a connected server" {
+        $tableName = "##outputtest$random"
+        $serverMaster = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle -Database master
+
+        $splatWrite = @{
+            SqlInstance     = $serverMaster
+            Table           = $tableName
+            AutoCreateTable = $true
+        }
+        $results = Get-ChildItem | Select-Object -First 5 Name, Length | Write-DbaDbTableData @splatWrite
+
+        @($results).Count | Should -Be 0
+        $result = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "SELECT COUNT(*) AS RowTotal FROM [$tableName]"
+        $result.RowTotal | Should -Be 5
+    }
+
+    It "does not fail after a global temp table in another database than tempdb on an instance name" {
+        $tableName = "##instancenametest$random"
+
+        $splatWrite = @{
+            SqlInstance     = $TestConfig.InstanceSingle
+            Database        = "master"
+            Table           = $tableName
+            AutoCreateTable = $true
+            # The failure was an error of PowerShell itself and not a warning of dbatools, so only ErrorAction makes it fail the test.
+            ErrorAction     = "Stop"
+        }
+        $results = Get-ChildItem | Select-Object -First 5 Name, Length | Write-DbaDbTableData @splatWrite
+
+        @($results).Count | Should -Be 0
+        $result = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "SELECT COUNT(*) AS RowTotal FROM [$tableName]"
+        $result.RowTotal | Should -Be 5
+    }
 }
