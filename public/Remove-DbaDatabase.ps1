@@ -59,7 +59,7 @@ function Remove-DbaDatabase {
         - Status: Either "Dropped" when the database was successfully removed, or the error message if removal failed
 
         The command returns results for each database processed even if some fail. Failed databases will have the error message in the Status property instead of "Dropped".
-        A failed drop also writes a warning, or throws an exception when -EnableException is used, also when a later drop method is declined at the confirmation prompt. The database keeps the user access it had on the server before the attempt; sessions that took the single user slot in the meantime are ended to give it back, and a failure to give it back is added to the warning or exception.
+        A failed drop also writes a warning, or throws an exception when -EnableException is used, also when a later drop method is declined at the confirmation prompt. The database keeps the user access it had on the server before the attempt; a session that took the single user slot in the meantime is ended to give it back, and a failure to give it back is added to the warning or exception.
 
     .EXAMPLE
         PS C:\> Remove-DbaDatabase -SqlInstance sql2016 -Database containeddb
@@ -118,6 +118,7 @@ function Remove-DbaDatabase {
         foreach ($db in $InputObject) {
             $server = $db.Parent
             $dbNameLiteral = $db.Name.Replace("'", "''")
+            $dbNameBracketLiteral = "$db".Replace("'", "''")
 
             # Read the user access from the server, not from the SMO object: a piped object can still hold a mode that another session changed since.
             $userAccessBefore = $null
@@ -156,7 +157,7 @@ function Remove-DbaDatabase {
             if (-not $dropped -and -not $declined) {
                 try {
                     if ($Pscmdlet.ShouldProcess("$db on $server", "alter db set single_user with rollback immediate then drop")) {
-                        $null = $server.Query("IF EXISTS (SELECT * FROM sys.databases WHERE name = '$($db.name)' AND state = 0) ALTER DATABASE $db SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE $db")
+                        $null = $server.Query("IF EXISTS (SELECT * FROM sys.databases WHERE name = N'$dbNameLiteral' AND state = 0) ALTER DATABASE $db SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE $db")
                         $dropped = $true
                     } else {
                         $declined = $true
@@ -199,19 +200,21 @@ function Remove-DbaDatabase {
 
             Write-Message -Level Verbose -Message "Could not drop database $db on $server"
 
-            # The second attempt sets the database to SINGLE_USER before it drops it. When the drop fails, give the database back the user access it had.
+            # The first two attempts set the database to SINGLE_USER before they drop it. When the drop fails, give the database back the user access it had.
             # This also runs when a later method is declined after an earlier one failed.
+            # Only SINGLE_USER is undone, and only for a database that was not SINGLE_USER before: a mode that somebody else set in the meantime is left alone.
             $cleanupError = $null
-            if ($userAccessBefore -in "MULTI_USER", "SINGLE_USER", "RESTRICTED_USER") {
+            if ($userAccessBefore -in "MULTI_USER", "RESTRICTED_USER") {
                 $restoreAccessQuery = @"
-IF EXISTS (SELECT * FROM sys.databases WHERE name = N'$dbNameLiteral' AND state = 0 AND user_access_desc <> '$userAccessBefore')
+IF EXISTS (SELECT * FROM sys.databases WHERE name = N'$dbNameLiteral' AND state = 0 AND user_access_desc = 'SINGLE_USER')
 BEGIN
     -- Another session can hold the single user slot, and SQL Server then refuses the change with error 5064.
-    -- End the sessions in the database first; the drop that was asked for would have ended them as well.
+    -- End that session first; the drop that was asked for would have ended it as well.
+    -- sys.sysprocesses, because sys.dm_exec_sessions has no database_id before SQL Server 2012.
     DECLARE @sessionId int;
     DECLARE @kill nvarchar(30);
     DECLARE sessionCursor CURSOR LOCAL FAST_FORWARD FOR
-        SELECT session_id FROM sys.dm_exec_sessions WHERE database_id = DB_ID(N'$dbNameLiteral') AND session_id <> @@SPID;
+        SELECT DISTINCT spid FROM sys.sysprocesses WHERE dbid = DB_ID(N'$dbNameLiteral') AND spid <> @@SPID;
     OPEN sessionCursor;
     FETCH NEXT FROM sessionCursor INTO @sessionId;
     WHILE @@FETCH_STATUS = 0
@@ -226,9 +229,12 @@ BEGIN
     END
     CLOSE sessionCursor;
     DEALLOCATE sessionCursor;
-    ALTER DATABASE $db SET $userAccessBefore WITH ROLLBACK IMMEDIATE;
+    -- A session that is logging in to take the free slot can deadlock with the change. The high priority makes that session the victim;
+    -- it is set inside EXEC, so it ends with that statement and the connection keeps its own priority.
+    EXEC (N'SET DEADLOCK_PRIORITY HIGH; ALTER DATABASE $dbNameBracketLiteral SET $userAccessBefore WITH ROLLBACK IMMEDIATE;');
 END
 "@
+                # A session that reconnects at once can still win the slot back between the KILL and the ALTER DATABASE, so the batch gets three attempts.
                 $restoreAttempt = 0
                 do {
                     $restoreAttempt++
@@ -238,7 +244,9 @@ END
                     } catch {
                         $cleanupError = $_
                         Write-Message -Level Verbose -Message "Could not restore the user access of database $db on $server (attempt $restoreAttempt)"
-                        Start-Sleep -Milliseconds 500
+                        if ($restoreAttempt -lt 3) {
+                            Start-Sleep -Milliseconds 500
+                        }
                     }
                 } while ($cleanupError -and $restoreAttempt -lt 3)
             }
@@ -256,7 +264,9 @@ END
                 Status       = (Get-ErrorMessage -Record $dropError)
             }
 
-            Stop-Function -Message $failureMessage -ErrorRecord $dropError -Target $db -Continue
+            # The target is the name, not the SMO object: the logging runspace writes the target to the error log, and for a database object
+            # it reads the whole object tree over a connection of its own, which sits in the database that could not be dropped.
+            Stop-Function -Message $failureMessage -ErrorRecord $dropError -Target $db.Name -Continue
         }
     }
 }
