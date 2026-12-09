@@ -1,6 +1,6 @@
 ---
 name: update-buildref
-description: Bring bin/dbatools-buildref-index.json up to date with the SQL Server builds Microsoft published - cumulative updates (CU) and security updates (GDR) - verify it and open the pull request. Use when Microsoft ships a new CU or a Patch Tuesday security update, when Get-DbaBuild or Test-DbaBuild does not know a build or calls it "Approximate", or when someone asks to "update the buildref", "add the new CU", "add the security updates of <month>".
+description: Bring bin/dbatools-buildref-index.json up to date with the SQL Server builds Microsoft published - cumulative updates (CU) and security updates (GDR) - verify it and open the pull request, or check and fix an open one of somebody else, then publish the index on the website after the merge. Use when Microsoft ships a new CU or a Patch Tuesday security update, when Get-DbaBuild or Test-DbaBuild does not know a build or calls it "Approximate", or when someone asks to "update the buildref", "add the new CU", "add the security updates of <month>".
 argument-hint: "[optional: the SQL Server versions to check, e.g. 2022 2025]"
 ---
 
@@ -19,7 +19,29 @@ $open = gh pr list --repo dataplat/dbatools --state open --limit 200 --json numb
 $open | Where-Object { $PSItem.files.path -contains "bin/dbatools-buildref-index.json" } | ForEach-Object { "#$($PSItem.number) $($PSItem.title) ($($PSItem.author.login))" }
 ```
 
-If one exists, stop and report it, unless it lacks builds that the script reports as missing - then say so on that pull request instead of opening a second one.
+If one exists, do not open a second one. Check its values instead: CI does not, because the tests check the shape of the file, not whether a KB number or release date is right. Run the script against the index of that pull request (the script needs `pwsh`, see step 3):
+
+```powershell
+git fetch origin pull/<number>/head:refs/remotes/pr/<number>
+$prIndex = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath "buildref-pr-<number>.json"
+git show refs/remotes/pr/<number>:bin/dbatools-buildref-index.json | Set-Content -Path $prIndex -Encoding utf8NoBOM
+./.github/scripts/Sync-BuildReferenceIndex.ps1 -Path $prIndex | Format-Table -AutoSize
+```
+
+- **No output** - the pull request has every build, with the values of Microsoft. Report it and stop.
+- **Missing or Differs** - look up the rows on the page of Microsoft, then say so on the pull request, with the page as the source. Example: #10920 listed 15.0.4520 (2019 CU32 + GDR) with KB5136061, the KB of the GDR build 15.0.2220; Microsoft lists KB5136060.
+
+A maintainer can push the fix to the branch of the contributor instead of waiting for it, when the pull request allows edits from maintainers:
+
+```powershell
+gh pr view <number> --repo dataplat/dbatools --json headRepositoryOwner,headRefName,maintainerCanModify
+git checkout -b pr-<number>-fix refs/remotes/pr/<number>
+# -Apply for Missing rows, a hand edit for a wrong value; then the script must report nothing
+git commit    # message with the (do Build) marker, see step 7
+git push https://github.com/<headRepositoryOwner>/dbatools.git pr-<number>-fix:<headRefName>
+```
+
+When the contributor pushed in the meantime, the push is rejected. Fetch the pull request again and check it again; never force the push.
 
 ## 2. Branch from development
 
@@ -127,4 +149,20 @@ gh pr create --base development --title "Security updates for SQL 2025, 2022, 20
 
 ## After the merge
 
-The website copies `bin/dbatools-buildref-index.json` from `development` every day at 09:00 UTC (workflow `updateassets.yml` in dataplat/dataplat.github.io). From then on users get the new builds with `Update-DbaBuildReference` or `Get-DbaBuild -Update`, without waiting for a dbatools release. No second pull request is needed.
+`Update-DbaBuildReference` and `Get-DbaBuild -Update` download the index from the website, `https://dataplat.github.io/assets/dbatools-buildref-index.json`, not from the repository. The workflow `updateassets.yml` in dataplat/dataplat.github.io copies `bin/dbatools-buildref-index.json` from `development` there. Its schedule says 09:00 UTC, but GitHub starts scheduled runs late - in the three weeks before December 9, 2026 most of them started between 16:30 and 22:30 UTC - so users would get the new builds up to a day after the merge.
+
+Start the workflow by hand instead; that needs push rights on dataplat/dataplat.github.io. raw.githubusercontent.com caches the file for up to five minutes, so first make sure it serves the merged index, or the run copies the old one and commits nothing:
+
+```powershell
+(Invoke-RestMethod -Uri "https://raw.githubusercontent.com/dataplat/dbatools/development/bin/dbatools-buildref-index.json").LastUpdated
+gh workflow run updateassets.yml --repo dataplat/dataplat.github.io
+gh run list --repo dataplat/dataplat.github.io --limit 3    # update-assets, then pages-build-deployment
+```
+
+When both runs are finished, the website must serve the new `LastUpdated`:
+
+```powershell
+(Invoke-RestMethod -Uri "https://dataplat.github.io/assets/dbatools-buildref-index.json?nocache=$(Get-Random)").LastUpdated
+```
+
+No dbatools release and no second pull request is needed.
