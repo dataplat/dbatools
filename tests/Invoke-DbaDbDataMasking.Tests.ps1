@@ -1461,6 +1461,133 @@ VALUES (0), (5);
         }
     }
 
+    Context "When the dictionary compares the values of a deterministic column of a unique index" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $equalPath = "$tempPath\equal"
+            $null = New-Item -Path $equalPath -ItemType Directory
+
+            # Locker: AB and AB with a trailing space are two values for PowerShell and one key for SQL Server, under two
+            # tenants, so the unique index takes both. They got two new values, and the dictionary refused the second
+            # one with a warning while the table was masked all the same. Memo: a value longer than the 900 characters
+            # of a key of the dictionary cannot be saved there, and the table was masked without it.
+            $equalSql = @"
+CREATE TABLE dbo.Locker
+(
+    Id     INT IDENTITY PRIMARY KEY,
+    Tenant INT NOT NULL,
+    Code   VARCHAR(5) NOT NULL,
+    CONSTRAINT UQ_Locker_Tenant_Code UNIQUE (Tenant, Code)
+);
+INSERT INTO dbo.Locker (Tenant, Code)
+VALUES (1, 'AB'), (2, 'AB ');
+CREATE TABLE dbo.Memo
+(
+    Id   INT IDENTITY PRIMARY KEY,
+    Note VARCHAR(1000) NOT NULL CONSTRAINT UQ_Memo_Note UNIQUE
+);
+INSERT INTO dbo.Memo (Note)
+VALUES (REPLICATE('A', 950));
+"@
+            $splatEqualSetup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = $equalSql
+            }
+            $null = Invoke-DbaQuery @splatEqualSetup
+
+            $equalConfigPaths = @{ }
+            foreach ($equalTable in "Locker", "Memo") {
+                $equalColumnName = @{
+                    Locker = "Code"
+                    Memo   = "Note"
+                }[$equalTable]
+                $splatEqualConfig = @{
+                    SqlInstance = $TestConfig.InstanceSingle
+                    Database    = $dbName
+                    Table       = $equalTable
+                    Column      = $equalColumnName
+                    Path        = $equalPath
+                }
+                $equalConfigFile = New-DbaDbMaskingConfig @splatEqualConfig
+                $equalConfig = Get-Content -Path $equalConfigFile.FullName -Raw | ConvertFrom-Json
+                $equalColumn = $equalConfig.Tables[0].Columns | Where-Object Name -eq $equalColumnName
+                $equalColumn.MaskingType = "Random"
+                $equalColumn.SubType = "KeepFormat"
+                $equalColumn.Deterministic = $true
+                $equalConfigPaths[$equalTable] = "$equalPath\$equalTable.json"
+                $equalConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $equalConfigPaths[$equalTable]
+            }
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $lockerExportPath = "$equalPath\export"
+            $splatLockerMasking = @{
+                SqlInstance          = $TestConfig.InstanceSingle
+                Database             = $dbName
+                FilePath             = $equalConfigPaths["Locker"]
+                DictionaryExportPath = $lockerExportPath
+            }
+            $lockerResults = @(Invoke-DbaDbDataMasking @splatLockerMasking)
+            $lockerWarning = $WarnVar
+            $lockerExportFile = Get-ChildItem -Path $lockerExportPath -Filter "*.Dictionary.csv"
+            $lockerExport = @(Import-Csv -Path $lockerExportFile.FullName)
+            $splatLockerData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT Id, Tenant, RTRIM(Code) AS Code FROM dbo.Locker ORDER BY Id"
+            }
+            $lockerData = @(Invoke-DbaQuery @splatLockerData)
+
+            $splatMemoMasking = @{
+                SqlInstance   = $TestConfig.InstanceSingle
+                Database      = $dbName
+                FilePath      = $equalConfigPaths["Memo"]
+                WarningAction = "SilentlyContinue"
+            }
+            $memoResults = @(Invoke-DbaDbDataMasking @splatMemoMasking)
+            $memoWarning = $WarnVar
+            $splatMemoData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT Id, Note FROM dbo.Memo ORDER BY Id"
+            }
+            $memoData = @(Invoke-DbaQuery @splatMemoData)
+        }
+
+        It "Masks the table without a warning" {
+            $lockerWarning | Should -BeNullOrEmpty
+            @($lockerResults | Where-Object Table -eq "Locker").Status | Should -Be "Successful"
+        }
+
+        It "Gives the values that SQL Server takes for the same key the same new value" {
+            $lockerData.Count | Should -Be 2
+            $lockerData[0].Code | Should -MatchExactly "^[A-Z]{2}$"
+            $lockerData[0].Code | Should -Not -Be "AB"
+            $lockerData[1].Code | Should -BeExactly $lockerData[0].Code
+        }
+
+        It "Adds the key to the dictionary once, with the new value of both rows" {
+            $lockerExport.Count | Should -Be 1
+            $lockerExport[0].ValueKey | Should -BeExactly "AB"
+            $lockerExport[0].NewValue | Should -BeExactly $lockerData[0].Code
+        }
+
+        It "Stops before it updates the table when the dictionary does not take a value" {
+            ($memoWarning -join " ") | Should -BeLike "*Could not save a deterministic value of *Memo*"
+            ($memoWarning -join " ") | Should -BeLike "*SQL Server error*"
+            $memoResults | Where-Object Table -eq "Memo" | Should -BeNullOrEmpty
+        }
+
+        It "Keeps the value of the row out of the warning" {
+            ($memoWarning -join " ") | Should -Not -BeLike "*AAAAAAAAAA*"
+        }
+
+        It "Leaves the table as it was when the dictionary does not take a value" {
+            $memoData.Count | Should -Be 1
+            $memoData[0].Note | Should -BeExactly ("A" * 950)
+        }
+    }
+
     Context "When a row has no value for a generator that works on the value" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
