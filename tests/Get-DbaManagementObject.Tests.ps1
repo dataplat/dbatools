@@ -83,7 +83,24 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
-    Context "A path with a typographic apostrophe and an SNI module without SqlClient" {
+    It "writes the one SqlClient assembly of an SNI module into its template" {
+        if (-not $sniModules) {
+            Set-ItResult -Skipped -Because "no SNI module is loaded in this process"
+        }
+        # The other assemblies of the SqlClient package lie in the same folder, and all of them went into one path.
+        $sniTemplates = @($results | Where-Object LoadTemplate -like "*-ReferencedAssemblies*")
+        $sniTemplates | Should -Not -BeNullOrEmpty
+        foreach ($sniTemplate in $sniTemplates) {
+            $sniTemplateAst = [System.Management.Automation.Language.Parser]::ParseInput($sniTemplate.LoadTemplate, [ref]$null, [ref]$null)
+            $sniCommandAst = $sniTemplateAst.Find({ param ($ast) $ast -is [System.Management.Automation.Language.CommandAst] }, $true)
+            $sniSqlClientPath = $sniCommandAst.CommandElements[2].Value
+            Split-Path -Path $sniSqlClientPath -Leaf | Should -Be "Microsoft.Data.SqlClient.dll"
+            Test-Path -LiteralPath $sniSqlClientPath -PathType Leaf | Should -BeTrue
+            $sniCommandAst.CommandElements[4].Value | Should -Be $sniTemplate.Path
+        }
+    }
+
+    Context "A path with a typographic apostrophe and an SNI module without SqlClient" -Skip:($PSVersionTable.Platform -eq "Unix") {
         BeforeAll {
             # Both need modules loaded from folders of the test, and a loaded module keeps its file locked as long as the
             # process lives. So a child process of the same edition loads them, runs the command and ends, and the folders

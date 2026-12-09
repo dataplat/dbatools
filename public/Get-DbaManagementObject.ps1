@@ -277,10 +277,12 @@ function Get-DbaManagementObject {
                 $sniPath = $sniModule.FileName
 
                 # Look for SqlClient in the same directory tree (usually parent of runtimes folder)
+                # Only Microsoft.Data.SqlClient itself: the other assemblies of its package, as
+                # Microsoft.Data.SqlClient.Extensions.Abstractions, lie in the same folder, and the template takes one path.
                 $sqlClientAssembly = $loadedassemblies | Where-Object {
-                    $_.FullName -like "*SqlClient*" -and
+                    $_.FullName -like "Microsoft.Data.SqlClient,*" -and
                     $sniPath -like "*$([System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName($_.Location))))*"
-                }
+                } | Select-Object -First 1
 
                 if (-not $sqlClientAssembly) {
                     # Fallback: try to find SqlClient in parent directories of SNI path
