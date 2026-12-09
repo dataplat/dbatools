@@ -810,7 +810,7 @@ function Restore-DbaDatabase {
                     continue
                 }
                 $RestoreComplete = $true
-                $RecoverSql = "RESTORE DATABASE [$Database] WITH RECOVERY"
+                $RecoverSql = "RESTORE DATABASE [$("$Database".Replace("]", "]]"))] WITH RECOVERY"
                 Write-Message -Message "Recovery Sql Query - $RecoverSql" -level verbose
                 if ($OutputScriptOnly) {
                     # The statement only, as the restore returns its statements: the database stays in RESTORING.
@@ -934,7 +934,9 @@ function Restore-DbaDatabase {
             }
             $DbVerfied = ($FilteredBackupHistory | Where-Object { $_.IsVerified -eq $True } | Sort-Object -Property Database -Unique).Database -join ','
             Write-Message -Message "$DbVerfied passed testing" -Level Verbose
-            if ((@($FilteredBackupHistory | Where-Object { $_.IsVerified -eq $True })).count -lt $FilteredBackupHistory.count) {
+            # Asks for an unverified record directly: Windows PowerShell 5.1 has no Count of a single object, so a comparison
+            # with the count of the history missed the one backup that failed.
+            if (@($FilteredBackupHistory | Where-Object { $_.IsVerified -ne $true }).Count -gt 0) {
                 $DbUnVerified = ($FilteredBackupHistory | Where-Object { $_.IsVerified -eq $False } | Sort-Object -Property Database -Unique).Database -join ','
                 Stop-Function -Message "Database $DbUnverified unable to be restored, see warnings for details"
                 # A page restore would go on with a tail-log backup WITH NORECOVERY, a restore of it and the recovery: the

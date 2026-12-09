@@ -734,6 +734,48 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "Test recovery of a database with a closing bracket in its name" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $bracketDbName = "dbatoolsci_rec]$(Get-Random)"
+            $splatBracketRestore = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                Path                  = "$($TestConfig.appveyorlabrepo)\singlerestore\singlerestore.bak"
+                DatabaseName          = $bracketDbName
+                DestinationFilePrefix = "dbatoolsci_recbracket"
+                NoRecovery            = $true
+                WithReplace           = $true
+            }
+            $null = Restore-DbaDatabase @splatBracketRestore
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $bracketDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Doubles the closing bracket in the statement of -OutputScriptOnly" {
+            $bracketScript = Restore-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Recover -DatabaseName $bracketDbName -OutputScriptOnly
+
+            $bracketScript | Should -Be "RESTORE DATABASE [$($bracketDbName.Replace("]", "]]"))] WITH RECOVERY"
+            (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $bracketDbName).Status | Should -Be "Restoring"
+        }
+
+        It "Recovers the database" {
+            $bracketResults = Restore-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Recover -DatabaseName $bracketDbName
+
+            $WarnVar | Should -BeNullOrEmpty
+            $bracketResults.RestoreComplete | Should -BeTrue
+            (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $bracketDbName).Status | Should -Be "Normal"
+        }
+    }
+
 
     Context "Checking we cope with a port number (#244)" {
         It "Should have restored everything successfully" {
@@ -1097,6 +1139,61 @@ INSERT dbo.Customers (Name) SELECT TOP (1000) REPLICATE(N'x', 100) FROM sys.all_
                 $staleResult = $verifiedHistory | Restore-DbaDatabase @splatStaleHistory
 
                 $staleResult | Should -BeNullOrEmpty
+                @($WarnVar | Where-Object { "$PSItem" -like "*$pageDbName unable to be restored*" }) | Should -HaveCount 1
+                @(Get-ChildItem -Path $pageBackupPath -File | Where-Object Name -notin $filesBefore) | Should -BeNullOrEmpty
+                (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName).Status | Should -Be "Normal"
+            }
+        }
+
+        Context "Backup history of a single full backup whose file is gone" {
+            BeforeAll {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                # A history of one backup: Windows PowerShell 5.1 has no Count of a single object.
+                $fullOnlyHistory = Get-DbaDbBackupHistory -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -LastFull
+                $fullFile = "$pageBackupPath\full.bak"
+                $movedFullFile = "$pageBackupPath\full.bak.moved"
+                Rename-Item -Path $fullFile -NewName "full.bak.moved"
+                # The instance can still see a file of the share for a few seconds after it is gone.
+                $waitCount = 0
+                while ((Test-DbaPath -SqlInstance $TestConfig.InstanceSingle -Path $fullFile) -and $waitCount -lt 30) {
+                    Start-Sleep -Seconds 1
+                    $waitCount++
+                }
+
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+
+            AfterAll {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                Rename-Item -Path $movedFullFile -NewName "full.bak"
+                $waitCount = 0
+                while (-not (Test-DbaPath -SqlInstance $TestConfig.InstanceSingle -Path $fullFile) -and $waitCount -lt 30) {
+                    Start-Sleep -Seconds 1
+                    $waitCount++
+                }
+
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+
+            It "Has the history of one backup whose file the instance cannot read" {
+                @($fullOnlyHistory) | Should -HaveCount 1
+                Test-DbaPath -SqlInstance $TestConfig.InstanceSingle -Path $fullFile | Should -BeFalse
+            }
+
+            It "Stops before the tail-log backup, because the verification of the one backup fails" {
+                $filesBefore = @((Get-ChildItem -Path $pageBackupPath -File).Name)
+                $splatFullOnly = @{
+                    SqlInstance           = $TestConfig.InstanceSingle
+                    PageRestore           = $suspectPage
+                    PageRestoreTailFolder = $pageBackupPath
+                    TrustDbBackupHistory  = $true
+                    WarningAction         = "SilentlyContinue"
+                }
+                $fullOnlyResult = $fullOnlyHistory | Restore-DbaDatabase @splatFullOnly
+
+                $fullOnlyResult | Should -BeNullOrEmpty
                 @($WarnVar | Where-Object { "$PSItem" -like "*$pageDbName unable to be restored*" }) | Should -HaveCount 1
                 @(Get-ChildItem -Path $pageBackupPath -File | Where-Object Name -notin $filesBefore) | Should -BeNullOrEmpty
                 (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName).Status | Should -Be "Normal"
