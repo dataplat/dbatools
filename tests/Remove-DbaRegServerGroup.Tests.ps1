@@ -260,10 +260,12 @@ Describe $CommandName -Tag IntegrationTests {
             # makes case sensitive. Where it cannot, the folder keeps one file and the test is skipped.
             $caseFolder = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath "RegServerGroupCase-$(Get-Random)"
             $null = New-Item -Path $caseFolder -ItemType Directory
-            $null = fsutil.exe file setCaseSensitiveInfo $caseFolder enable 2>&1
+            if ($PSVersionTable.Platform -ne "Unix") {
+                $null = fsutil.exe file setCaseSensitiveInfo $caseFolder enable 2>&1
+            }
             $caseStoreTemplate = Join-Path -Path (Get-Module -Name dbatools | Where-Object ModuleType -eq "Script").ModuleBase -ChildPath "bin\RegSrvr.xml"
             $caseStoreFiles = foreach ($caseStoreName in "Prod", "prod") {
-                $caseStoreFile = "$caseFolder\$caseStoreName.xml"
+                $caseStoreFile = Join-Path -Path $caseFolder -ChildPath "$caseStoreName.xml"
                 Copy-Item -Path $caseStoreTemplate -Destination $caseStoreFile
                 $caseStoreFile
             }
@@ -309,6 +311,67 @@ Describe $CommandName -Tag IntegrationTests {
             $caseFileResults.Status | Should -Be @("Dropped", "Dropped")
             Test-GroupInCaseFile -Path $caseStoreFiles[0] -GroupName "dbatoolsci-ops" | Should -BeFalse
             Test-GroupInCaseFile -Path $caseStoreFiles[1] -GroupName "dbatoolsci-ops" | Should -BeFalse
+        }
+    }
+
+    Context "Local stores in two files whose names differ only in the Unicode form" {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Cafe.xml with an e with acute as one character (U+00E9) and with an e and a combining accent (U+0301) are two
+            # files in any NTFS folder, but -ceq takes the two names for the same. Where the file system keeps one file, the
+            # test is skipped.
+            $unicodeFolder = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath "RegServerGroupUnicode-$(Get-Random)"
+            $null = New-Item -Path $unicodeFolder -ItemType Directory
+            $unicodeStoreTemplate = Join-Path -Path (Get-Module -Name dbatools | Where-Object ModuleType -eq "Script").ModuleBase -ChildPath "bin\RegSrvr.xml"
+            $unicodeStoreFiles = foreach ($unicodeStoreName in "Caf$([char]0x00E9)", "Cafe$([char]0x0301)") {
+                $unicodeStoreFile = Join-Path -Path $unicodeFolder -ChildPath "$unicodeStoreName.xml"
+                Copy-Item -LiteralPath $unicodeStoreTemplate -Destination $unicodeStoreFile
+                $unicodeStoreFile
+            }
+            $unicodeTwoFiles = @(Get-ChildItem -LiteralPath $unicodeFolder -File).Count -eq 2
+            if ($unicodeTwoFiles) {
+                # One store per file with a group of the same name, so the two groups have the same URN.
+                $unicodeStoreClass = [Microsoft.SqlServer.Management.RegisteredServers.RegisteredServersStore]
+                $unicodeGroups = foreach ($unicodeStoreFile in $unicodeStoreFiles) {
+                    $unicodeStore = $unicodeStoreClass::InitializeLocalRegisteredServersStore($unicodeStoreFile)
+                    $unicodeGroup = New-Object -TypeName Microsoft.SqlServer.Management.RegisteredServers.ServerGroup -ArgumentList $unicodeStore.DatabaseEngineServerGroup, "dbatoolsci-ops"
+                    $unicodeGroup.Create()
+                    $unicodeGroup
+                }
+            }
+
+            function Test-GroupInUnicodeFile {
+                param (
+                    [string]$Path,
+                    [string]$GroupName
+                )
+                (Get-Content -LiteralPath $Path -Raw) -cmatch ">$([regex]::Escape($GroupName))</RegisteredServers:Name>"
+            }
+
+            # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            Remove-Item -LiteralPath $unicodeFolder -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        It "Drops the group of the same name in both files" {
+            if (-not $unicodeTwoFiles) {
+                Set-ItResult -Skipped -Because "the file system of the temp folder keeps only one of the two names"
+                return
+            }
+            Test-GroupInUnicodeFile -Path $unicodeStoreFiles[0] -GroupName "dbatoolsci-ops" | Should -BeTrue
+            Test-GroupInUnicodeFile -Path $unicodeStoreFiles[1] -GroupName "dbatoolsci-ops" | Should -BeTrue
+
+            $unicodeFileResults = Remove-DbaRegServerGroup -InputObject $unicodeGroups
+            $WarnVar | Should -BeNullOrEmpty
+            @($unicodeFileResults).Count | Should -Be 2
+            $unicodeFileResults.Status | Should -Be @("Dropped", "Dropped")
+            Test-GroupInUnicodeFile -Path $unicodeStoreFiles[0] -GroupName "dbatoolsci-ops" | Should -BeFalse
+            Test-GroupInUnicodeFile -Path $unicodeStoreFiles[1] -GroupName "dbatoolsci-ops" | Should -BeFalse
         }
     }
 }

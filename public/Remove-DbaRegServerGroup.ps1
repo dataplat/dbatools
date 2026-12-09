@@ -134,7 +134,9 @@ function Remove-DbaRegServerGroup {
                     $storeKey = "file:" + "$($groupStore.DomainInstanceName)"
                 }
                 $groupUrn = "$($regservergroup.Urn)"
-                $droppedWith = @($droppedGroups | Where-Object { $PSItem.StoreKey -ceq $storeKey -and ($groupUrn -ceq $PSItem.Urn -or $groupUrn.StartsWith("$($PSItem.Urn)/", [System.StringComparison]::Ordinal)) })[0]
+                # Ordinal, not -ceq: -ceq takes an e with acute as one character (U+00E9) and an e with a combining accent
+                # (U+0301) for the same letter, but they make two names of files and groups.
+                $droppedWith = @($droppedGroups | Where-Object { [string]::Equals($PSItem.StoreKey, $storeKey, [System.StringComparison]::Ordinal) -and ([string]::Equals($groupUrn, "$($PSItem.Urn)", [System.StringComparison]::Ordinal) -or $groupUrn.StartsWith("$($PSItem.Urn)/", [System.StringComparison]::Ordinal)) })[0]
 
                 if ($droppedWith) {
                     Write-Message -Level Verbose -Message "Group $($regservergroup.Name) on $target was dropped together with group $($droppedWith.Name)."
