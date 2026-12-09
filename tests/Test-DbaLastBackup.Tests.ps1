@@ -619,4 +619,57 @@ Describe $CommandName -Tag IntegrationTests {
             @(Get-ChildItem -Path $sameNameCopyPath -File) | Should -BeNullOrEmpty
         }
     }
+
+    Context "Backups appended to one file with -CopyFile" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A full backup and two log backups appended to one file. -CopyFile copies that file once, not once per backup.
+            $appendedDb = "dbatoolsci_appended$random"
+            $server = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            $server.Query("CREATE DATABASE [$appendedDb]")
+            $server.Query("ALTER DATABASE [$appendedDb] SET RECOVERY FULL WITH NO_WAIT")
+            $appendedFolder = "$backupPath\$appendedDb"
+            $null = New-Item -Path $appendedFolder -ItemType Directory
+            foreach ($appendedType in "Full", "Log", "Log") {
+                $splatAppendedBackup = @{
+                    SqlInstance = $TestConfig.InstanceSingle
+                    Database    = $appendedDb
+                    Type        = $appendedType
+                    Path        = $appendedFolder
+                    FilePath    = "appended.bak"
+                }
+                $null = Backup-DbaDatabase @splatAppendedBackup
+            }
+            $appendedCopyPath = "$backupPath\appendedcopy$random"
+            $null = New-Item -Path $appendedCopyPath -ItemType Directory
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $appendedDb, "dbatools-testrestore-$appendedDb" | Remove-DbaDatabase
+            Remove-Item -Path $appendedCopyPath -Recurse -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Should copy the file once and restore every backup from the copy" {
+            $splatAppendedTest = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $appendedDb
+                CopyFile    = $true
+                CopyPath    = $appendedCopyPath
+            }
+            $appendedResults = Test-DbaLastBackup @splatAppendedTest
+            $WarnVar | Should -BeNullOrEmpty
+            $appendedResults.RestoreResult | Should -Be "Success"
+            $appendedResults.DbccResult | Should -Be "Success"
+            @($appendedResults.BackupFiles) | Should -HaveCount 3
+            @($appendedResults.BackupFiles | Select-Object -Unique) | Should -HaveCount 1
+            @(Get-ChildItem -Path $appendedCopyPath -File) | Should -BeNullOrEmpty
+        }
+    }
 }

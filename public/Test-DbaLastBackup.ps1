@@ -686,6 +686,7 @@ function Test-DbaLastBackup {
                 try {
                     Write-Message -Level Verbose -Message "Gathering information for file copy."
                     $removearray = @()
+                    $stagedCopies = @{ }
 
                     foreach ($backup in $lastbackup) {
                         foreach ($file in $backup.Path) {
@@ -693,6 +694,15 @@ function Test-DbaLastBackup {
                             Write-Message -Level Verbose -Message "Processing $filename."
 
                             $sourcefile = Join-AdminUnc -servername $instance.ComputerName -filepath $file
+
+                            # Backups appended to one file, a full backup and its log backups, all refer to that file. It is
+                            # copied once, and each backup reads its own position from the copy.
+                            if ($stagedCopies.ContainsKey($file)) {
+                                Write-Message -Level Verbose -Message "$sourcefile is already copied to $($stagedCopies[$file])."
+                                $backup.Path = $backup.Path.Replace($file, $stagedCopies[$file])
+                                $backup.FullName = $backup.Path.Replace($file, $stagedCopies[$file])
+                                continue
+                            }
 
                             if (-not $Destination.IsLocalHost) {
                                 $remotedestdirectory = Join-AdminUnc -servername $Destination.ComputerName -filepath $copyPath
@@ -718,6 +728,7 @@ function Test-DbaLastBackup {
                                 $backup.Path = $backup.Path.Replace($file, $localdestfile)
                                 $backup.FullName = $backup.Path.Replace($file, $localdestfile)
                                 $removearray += $remotedestfile
+                                $stagedCopies[$file] = $localdestfile
                             } catch {
                                 $backup.Path = $backup.Path.Replace($file, $sourcefile)
                                 $backup.FullName = $backup.Path.Replace($file, $sourcefile)
