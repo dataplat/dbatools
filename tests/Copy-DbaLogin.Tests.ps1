@@ -2782,4 +2782,193 @@ SELECT CONVERT(VARCHAR(514), CAST(LOGINPROPERTY(N'$cu12LoginName', 'PasswordHash
             $cu12DestHashAfterUpdateForce | Should -Be $cu12DestHashBefore
         }
     }
+
+    Context "Syncing the name of sa" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $saNameQuery = "SELECT name FROM sys.server_principals WHERE principal_id = 1"
+            $sourceSaName = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query $saNameQuery).name
+            $destSaName = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $saNameQuery).name
+            # An apostrophe and a closing bracket, so the renames below have to quote the name to get it through.
+            $renamedSaName = "dbatoolsci_sa_O'Brien]_$(Get-Random)"
+
+            # The login exists on both instances, so without -Force the copy skips it.
+            $skippedLoginName = "dbatoolsci_saskip_$(Get-Random)"
+            $createSkippedLogin = @"
+CREATE LOGIN [$skippedLoginName] WITH PASSWORD = N'dbatools.IO_$(Get-Random)', CHECK_POLICY = OFF
+"@
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Query $createSkippedLogin
+
+            # Gives sa (principal 1) the name @NewName, whatever its name is now. The new name is a parameter and both names
+            # go through QUOTENAME, so a name with an apostrophe or a bracket gets through, also the one sa had before.
+            $renameSaQuery = @"
+DECLARE @saName sysname = (SELECT name FROM sys.server_principals WHERE principal_id = 1);
+DECLARE @renameSa nvarchar(max) = N'ALTER LOGIN ' + QUOTENAME(@saName) + N' WITH NAME = ' + QUOTENAME(@NewName);
+IF @saName <> @NewName EXEC (@renameSa);
+"@
+            # Puts the sa of the destination back under its name.
+            $splatRestoreSa = @{
+                SqlInstance     = $TestConfig.InstanceCopy2
+                Query           = $renameSaQuery
+                SqlParameter    = @{
+                    NewName = $destSaName
+                }
+                EnableException = $true
+            }
+            # Puts the sa of the source back under its name.
+            $splatRestoreSourceSa = @{
+                SqlInstance     = $TestConfig.InstanceCopy1
+                Query           = $renameSaQuery
+                SqlParameter    = @{
+                    NewName = $sourceSaName
+                }
+                EnableException = $true
+            }
+            $splatSaSync = @{
+                Source      = $TestConfig.InstanceCopy1
+                Destination = $TestConfig.InstanceCopy2
+                Login       = $skippedLoginName
+                SyncSaName  = $true
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Invoke-DbaQuery @splatRestoreSa
+            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Login $skippedLoginName -Force
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "renames sa on the destination also when every login is skipped" {
+            try {
+                $splatRenameDestSa = @{
+                    SqlInstance     = $TestConfig.InstanceCopy2
+                    Query           = $renameSaQuery
+                    SqlParameter    = @{
+                        NewName = $renamedSaName
+                    }
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatRenameDestSa
+                (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $saNameQuery).name | Should -Be $renamedSaName
+
+                $resultsSaSync = Copy-DbaLogin @splatSaSync
+                $resultsSaSync.Status | Should -Be "Skipped"
+                $WarnVar | Should -BeNullOrEmpty
+                (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $saNameQuery).name | Should -Be $sourceSaName
+            } finally {
+                $null = Invoke-DbaQuery @splatRestoreSa
+            }
+        }
+
+        It "warns when sa cannot be renamed" {
+            # The sa of the source gets a name of its own, and a login of that name on the destination makes the rename
+            # fail. Only that login is dropped again, and only when this test created it: a login that the destination had
+            # before keeps its place.
+            $blockedSourceSaName = "dbatoolsci_sablock_$(Get-Random)"
+            $blockerCreated = $false
+            try {
+                $splatRenameSourceSa = @{
+                    SqlInstance     = $TestConfig.InstanceCopy1
+                    Query           = $renameSaQuery
+                    SqlParameter    = @{
+                        NewName = $blockedSourceSaName
+                    }
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatRenameSourceSa
+                $splatBlocker = @{
+                    SqlInstance     = $TestConfig.InstanceCopy2
+                    Query           = "CREATE LOGIN [$blockedSourceSaName] WITH PASSWORD = N'dbatools.IO_$(Get-Random)', CHECK_POLICY = OFF"
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatBlocker
+                $blockerCreated = $true
+
+                $resultsSaBlocked = Copy-DbaLogin @splatSaSync -WarningAction SilentlyContinue
+                $resultsSaBlocked.Status | Should -Be "Skipped"
+                $WarnVar | Should -Match "Could not change sa username to match source"
+            } finally {
+                $null = Invoke-DbaQuery @splatRestoreSourceSa
+                if ($blockerCreated) {
+                    $splatDropBlocker = @{
+                        SqlInstance     = $TestConfig.InstanceCopy2
+                        Query           = "DROP LOGIN [$blockedSourceSaName]"
+                        EnableException = $true
+                    }
+                    $null = Invoke-DbaQuery @splatDropBlocker
+                }
+                $null = Invoke-DbaQuery @splatRestoreSa
+            }
+        }
+
+        It "gives the database and the job of a dropped login to sa under the name that -SyncSaName gave it" {
+            # The sa of the source gets a name that comes first among the logins of the copy. So the copy skips it first and
+            # renames the sa of the destination, and only then drops the login that owns a database and a job there.
+            $renamedSourceSaName = "dbatoolsci_a_sa_$(Get-Random)"
+            $ownerLoginName = "dbatoolsci_z_owner_$(Get-Random)"
+            $ownerObjectName = "dbatoolsci_saowner_$(Get-Random)"
+
+            try {
+                $splatRenameSourceSa = @{
+                    SqlInstance     = $TestConfig.InstanceCopy1
+                    Query           = $renameSaQuery
+                    SqlParameter    = @{
+                        NewName = $renamedSourceSaName
+                    }
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatRenameSourceSa
+                $splatOwnerLogin = @{
+                    SqlInstance     = $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2
+                    Query           = "CREATE LOGIN [$ownerLoginName] WITH PASSWORD = N'dbatools.IO_$(Get-Random)', CHECK_POLICY = OFF"
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatOwnerLogin
+                $splatOwnerDb = @{
+                    SqlInstance     = $TestConfig.InstanceCopy2
+                    Name            = $ownerObjectName
+                    Owner           = $ownerLoginName
+                    EnableException = $true
+                }
+                $null = New-DbaDatabase @splatOwnerDb
+                $splatOwnerJob = @{
+                    SqlInstance     = $TestConfig.InstanceCopy2
+                    Job             = $ownerObjectName
+                    OwnerLogin      = $ownerLoginName
+                    EnableException = $true
+                }
+                $null = New-DbaAgentJob @splatOwnerJob
+
+                @((Get-DbaLogin -SqlInstance $TestConfig.InstanceCopy1 -Login $renamedSourceSaName, $ownerLoginName).Name)[0] | Should -Be $renamedSourceSaName
+
+                $splatOwnerCopy = @{
+                    Source      = $TestConfig.InstanceCopy1
+                    Destination = $TestConfig.InstanceCopy2
+                    Login       = $renamedSourceSaName, $ownerLoginName
+                    Force       = $true
+                    SyncSaName  = $true
+                }
+                $resultsOwnerCopy = Copy-DbaLogin @splatOwnerCopy
+                @($resultsOwnerCopy).Count | Should -Be 1
+                $resultsOwnerCopy.Name | Should -Be $ownerLoginName
+                $resultsOwnerCopy.Status | Should -Be "Successful"
+                $WarnVar | Should -BeNullOrEmpty
+                (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $saNameQuery).name | Should -Be $renamedSourceSaName
+                (Get-DbaDatabase -SqlInstance $TestConfig.InstanceCopy2 -Database $ownerObjectName).Owner | Should -Be $renamedSourceSaName
+                (Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $ownerObjectName).OwnerLoginName | Should -Be $renamedSourceSaName
+            } finally {
+                $null = Invoke-DbaQuery @splatRestoreSourceSa
+                $null = Invoke-DbaQuery @splatRestoreSa
+                $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $ownerObjectName | Remove-DbaAgentJob -EnableException
+                $null = Get-DbaDatabase -SqlInstance $TestConfig.InstanceCopy2 -Database $ownerObjectName | Remove-DbaDatabase -EnableException
+                $null = Get-DbaLogin -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Login $ownerLoginName | Remove-DbaLogin -Force -EnableException
+            }
+        }
+    }
 }
