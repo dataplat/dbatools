@@ -31,15 +31,20 @@ git show refs/remotes/pr/<number>:bin/dbatools-buildref-index.json | Set-Content
 - **No output** - the pull request has every build, with the values of Microsoft. Report it and stop.
 - **Missing or Differs** - look up the rows on the page of Microsoft, then say so on the pull request, with the page as the source. Example: #10920 listed 15.0.4520 (2019 CU32 + GDR) with KB5136061, the KB of the GDR build 15.0.2220; Microsoft lists KB5136060.
 
-A maintainer can push the fix to the branch of the contributor instead of waiting for it, when the pull request allows edits from maintainers:
+A maintainer can push the fix to the branch of the contributor instead of waiting for it, when the pull request allows edits from maintainers. Run the script of your own `development` checkout against a worktree of the pull request, never the copy of the script in the pull request: its branch can change the script as well, and the script would run with your rights. For the same reason, a pull request that changes more files than `bin/dbatools-buildref-index.json` is no plain buildref pull request - review it like any other instead.
 
 ```powershell
-gh pr view <number> --repo dataplat/dbatools --json headRepositoryOwner,headRefName,maintainerCanModify
-git checkout -b pr-<number>-fix refs/remotes/pr/<number>
-# -Apply for Missing rows, a hand edit for a wrong value; then the script must report nothing
-git commit    # message with the (do Build) marker, see step 7
-git push https://github.com/<headRepositoryOwner>/dbatools.git pr-<number>-fix:<headRefName>
+gh pr view <number> --repo dataplat/dbatools --json headRepositoryOwner,headRefName,maintainerCanModify,files
+git worktree add -b pr-<number>-fix ../dbatools-pr-<number> refs/remotes/pr/<number>
+$fixIndex = (Resolve-Path -Path ../dbatools-pr-<number>/bin/dbatools-buildref-index.json).Path
+./.github/scripts/Sync-BuildReferenceIndex.ps1 -Path $fixIndex -Apply    # Missing rows; a wrong value is a hand edit of $fixIndex
+./.github/scripts/Sync-BuildReferenceIndex.ps1 -Path $fixIndex           # must report nothing now
+git -C ../dbatools-pr-<number> commit -a    # message with the (do Build) marker, see step 7
+git -C ../dbatools-pr-<number> push https://github.com/<headRepositoryOwner>/dbatools.git pr-<number>-fix:<headRefName>
+git worktree remove ../dbatools-pr-<number>
 ```
+
+A fix that only corrects values adds no build, so `LastUpdated` does not move by itself - move it by hand, see "A correction only" in step 4.
 
 When the contributor pushed in the meantime, the push is rejected. Fetch the pull request again and check it again; never force the push.
 
@@ -92,6 +97,8 @@ The diff must show only new entries and the moved `LastUpdated`. Each entry look
 ```
 
 `LastUpdated` moves to the newest release date added, as the hand-made updates do. It must not be in the future, and `Get-DbaBuild.Tests.ps1` fails for everybody once it is older than 45 days.
+
+**A correction only.** A change that fixes a KB number, CU name or release date but adds no build leaves `LastUpdated` where it is - and then nobody gets the correction: `Update-DbaBuildReference` and `Get-DbaBuild -Update` replace their copy only with an index whose `LastUpdated` is newer. Move it by hand to the time of the correction, with hour and minute, because the last update can be from the same day: `"LastUpdated": "2026-12-09T14:30:00",`. A later `-Apply` moves it on to the next release date as usual.
 
 ## 5. What the script does not do
 
@@ -151,18 +158,20 @@ gh pr create --base development --title "Security updates for SQL 2025, 2022, 20
 
 `Update-DbaBuildReference` and `Get-DbaBuild -Update` download the index from the website, `https://dataplat.github.io/assets/dbatools-buildref-index.json`, not from the repository. The workflow `updateassets.yml` in dataplat/dataplat.github.io copies `bin/dbatools-buildref-index.json` from `development` there. Its schedule says 09:00 UTC, but GitHub starts scheduled runs late - in the three weeks before December 9, 2026 most of them started between 16:30 and 22:30 UTC - so users would get the new builds up to a day after the merge.
 
-Start the workflow by hand instead; that needs push rights on dataplat/dataplat.github.io. raw.githubusercontent.com caches the file for up to five minutes, so first make sure it serves the merged index, or the run copies the old one and commits nothing:
+Start the workflow by hand instead; that needs push rights on dataplat/dataplat.github.io. raw.githubusercontent.com caches the file for up to five minutes, so first make sure it serves the merged index, or the run copies the old one and commits nothing. Compare the content, not only `LastUpdated`: a second change on the same day can leave the date as it was.
 
 ```powershell
-(Invoke-RestMethod -Uri "https://raw.githubusercontent.com/dataplat/dbatools/development/bin/dbatools-buildref-index.json").LastUpdated
+git fetch origin development
+$merged = (git show origin/development:bin/dbatools-buildref-index.json) -join "`n" | ConvertFrom-Json | ConvertTo-Json -Depth 10 -Compress
+(Invoke-RestMethod -Uri "https://raw.githubusercontent.com/dataplat/dbatools/development/bin/dbatools-buildref-index.json" | ConvertTo-Json -Depth 10 -Compress) -ceq $merged    # must be True
 gh workflow run updateassets.yml --repo dataplat/dataplat.github.io
 gh run list --repo dataplat/dataplat.github.io --limit 3    # update-assets, then pages-build-deployment
 ```
 
-When both runs are finished, the website must serve the new `LastUpdated`:
+When both runs are finished, the website must serve the merged index:
 
 ```powershell
-(Invoke-RestMethod -Uri "https://dataplat.github.io/assets/dbatools-buildref-index.json?nocache=$(Get-Random)").LastUpdated
+(Invoke-RestMethod -Uri "https://dataplat.github.io/assets/dbatools-buildref-index.json?nocache=$(Get-Random)" | ConvertTo-Json -Depth 10 -Compress) -ceq $merged    # must be True
 ```
 
 No dbatools release and no second pull request is needed.
