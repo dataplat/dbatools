@@ -41,4 +41,499 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             ($results -join " ") | Should -BeLike "*tempdb*"
         }
     }
+
+    Context "When replaying into a database whose name has a space" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The command builds the command line of sqlcmd itself, so an argument with a space has to reach sqlcmd as one.
+            $spacedDatabase = "dbatoolsci replay $(Get-Random)"
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $spacedDatabase
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $batch = [PSCustomObject]@{
+                Name       = "sql_batch_completed"
+                batch_text = "SELECT DB_NAME() AS dbatoolsci_replay_db"
+            }
+            $spacedResults = $batch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle -Database $spacedDatabase
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $spacedDatabase
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "runs the batch in that database, without a warning" {
+            $WarnVar | Should -BeNullOrEmpty
+            ($spacedResults -join " ") | Should -BeLike "*$spacedDatabase*"
+        }
+    }
+
+    Context "Replaying the events it is given" {
+        BeforeAll {
+            # An event that is not in -Event is skipped, and the events after it are still replayed. The replay runs in a
+            # loop of its own, so a skip that leaves the command instead of the event shows as a round that never completed.
+            $events = @(
+                [PSCustomObject]@{
+                    Name      = "rpc_completed"
+                    statement = "SELECT 1 AS dbatoolsci_replay_rpc"
+                }
+                [PSCustomObject]@{
+                    Name       = "error_reported"
+                    batch_text = "SELECT 1 AS dbatoolsci_replay_skipped"
+                }
+                [PSCustomObject]@{
+                    Name       = "sql_batch_completed"
+                    batch_text = "SELECT 1 AS dbatoolsci_replay_batch"
+                }
+            )
+            $roundsCompleted = 0
+            foreach ($round in 1..1) {
+                $results = $events | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle
+                $roundsCompleted++
+            }
+        }
+
+        It "completes the pipeline of the caller" {
+            $roundsCompleted | Should -Be 1
+        }
+
+        It "replays rpc_completed events by default" {
+            ($results -join " ") | Should -BeLike "*dbatoolsci_replay_rpc*"
+        }
+
+        It "replays the events after one that is not in -Event" {
+            ($results -join " ") | Should -BeLike "*dbatoolsci_replay_batch*"
+        }
+
+        It "does not replay an event that is not in -Event" {
+            ($results -join " ") | Should -Not -BeLike "*dbatoolsci_replay_skipped*"
+        }
+    }
+
+    Context "Filtering the output of sqlcmd" {
+        BeforeAll {
+            $batch = [PSCustomObject]@{
+                Name       = "sql_batch_completed"
+                batch_text = "SELECT 1 AS dbatoolsci_first, 2 AS dbatoolsci_second"
+            }
+            $results = $batch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle
+
+            # Rows can be dashes as well, and they stay.
+            $dashBatch = [PSCustomObject]@{
+                Name       = "sql_batch_completed"
+                batch_text = "SELECT dbatoolsci_value FROM (VALUES ('a'), ('-'), ('- -')) AS t (dbatoolsci_value)"
+            }
+            $dashResults = $dashBatch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle
+
+            # The underline of a column wider than 84 characters is left out.
+            $wideBatch = [PSCustomObject]@{
+                Name       = "sql_batch_completed"
+                batch_text = "SELECT CAST(REPLICATE('x', 100) AS varchar(100)) AS dbatoolsci_wide"
+            }
+            $wideResults = $wideBatch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle
+
+            # An empty cell gives an empty line as well, which does not end the result set.
+            $emptyCellBatch = [PSCustomObject]@{
+                Name       = "sql_batch_completed"
+                batch_text = "SELECT v AS dbatoolsci_cell FROM (VALUES (1, 'a'), (2, ''), (3, 'b'), (4, '-')) AS t (n, v) ORDER BY n"
+            }
+            $emptyCellResults = $emptyCellBatch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle
+
+            # A message of dashes right after another message.
+            $messageBatch = [PSCustomObject]@{
+                Name       = "sql_batch_completed"
+                batch_text = "PRINT 'dbatoolsci_message'; PRINT '---';"
+            }
+            $messageResults = $messageBatch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle
+        }
+
+        It "keeps the column headers" {
+            ($results -join " ") | Should -BeLike "*dbatoolsci_first*dbatoolsci_second*"
+        }
+
+        It "leaves out the underline of a wide column" {
+            ($wideResults -join " ") | Should -BeLike "*dbatoolsci_wide*"
+            @($wideResults | Where-Object { $PSItem -eq ("x" * 100) }) | Should -HaveCount 1
+            $wideResults | Where-Object { $PSItem -match "-{84}" } | Should -BeNullOrEmpty
+        }
+
+        It "keeps the rows that are dashes" {
+            @($dashResults | Where-Object { $PSItem -eq "-" }) | Should -HaveCount 1
+            @($dashResults | Where-Object { $PSItem -eq "- -" }) | Should -HaveCount 1
+        }
+
+        It "keeps a row of dashes after an empty cell" {
+            @($emptyCellResults | Where-Object { $PSItem -eq "b" }) | Should -HaveCount 1
+            @($emptyCellResults | Where-Object { $PSItem -eq "-" }) | Should -HaveCount 1
+        }
+
+        It "keeps a message of dashes after another message" {
+            @($messageResults | Where-Object { $PSItem -eq "dbatoolsci_message" }) | Should -HaveCount 1
+            @($messageResults | Where-Object { $PSItem -eq "---" }) | Should -HaveCount 1
+        }
+    }
+
+    Context "Stopping the replay when the caller stops reading" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $stopTable = "dbatoolsci_replay_stop_$(Get-Random)"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "CREATE TABLE dbo.$stopTable (Id int NOT NULL);"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            # sqlcmd hands over the output of a batch as soon as the batch ends, so the lines of the first batch reach the
+            # caller while sqlcmd waits in the second batch, which would write a row five seconds later. The first batch
+            # writes only a few lines: a sqlcmd that writes more than the pipe holds after the caller stopped reading
+            # fails on the full or closed pipe, and would never reach the second batch, with or without the command
+            # stopping it.
+            $stopEvents = @(
+                [PSCustomObject]@{
+                    Name       = "sql_batch_completed"
+                    batch_text = "SELECT TOP (3) REPLICATE('x', 20) AS dbatoolsci_replay_first FROM sys.objects"
+                }
+                [PSCustomObject]@{
+                    Name       = "sql_batch_completed"
+                    batch_text = "WAITFOR DELAY '00:00:05'; INSERT tempdb.dbo.$stopTable (Id) VALUES (1);"
+                }
+            )
+            $stopTempPath = ([System.IO.Path]::GetTempPath()).TrimEnd("\")
+            $stopFilesBefore = @((Get-ChildItem -Path $stopTempPath -Filter "dbatools-replay-*.sql").FullName)
+            $firstLine = $stopEvents | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle | Select-Object -First 1
+            $stopWarn = $WarnVar
+            $stopFilesLeft = @(Get-ChildItem -Path $stopTempPath -Filter "dbatools-replay-*.sql" | Where-Object FullName -notin $stopFilesBefore)
+            # By now the second batch would have written its row.
+            Start-Sleep -Seconds 8
+            $sqlcmdLeft = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $PID" | Where-Object Name -eq "sqlcmd.exe")
+            $rowsWritten = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "SELECT COUNT(*) AS RowsWritten FROM dbo.$stopTable").RowsWritten
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            foreach ($leftProcess in $sqlcmdLeft) {
+                Stop-Process -Id $leftProcess.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+            if ($stopFilesLeft) {
+                Remove-Item -Path $stopFilesLeft.FullName -ErrorAction SilentlyContinue
+            }
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "IF OBJECT_ID(N'dbo.$stopTable') IS NOT NULL DROP TABLE dbo.$stopTable;"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "returns the first line to the caller" {
+            $firstLine | Should -Not -BeNullOrEmpty
+        }
+
+        It "stops sqlcmd" {
+            $sqlcmdLeft | Should -BeNullOrEmpty
+        }
+
+        It "does not run the batches that follow" {
+            $rowsWritten | Should -Be 0
+        }
+
+        It "removes the replay file without a warning" {
+            $stopFilesLeft | Should -BeNullOrEmpty
+            $stopWarn | Should -BeNullOrEmpty
+        }
+    }
+
+    Context "Replaying statements with characters outside ASCII" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Every sqlcmd has to read the replay file as it was written, in both editions of PowerShell. The name of a
+            # table carries the characters, so they are read back on the server and not from the console output of
+            # sqlcmd. They are built from their code points, so the encoding of this test file plays no part.
+            $tablePrefix = "dbatoolsci_replay_$(Get-Random)_"
+            $tableName = $tablePrefix + [char]0x00E4 + [char]0x00F6 + [char]0x00FC + [char]0x20AC + [char]0x6F22 + [char]0x5B57
+            $lookupParameter = @{
+                prefix = "$tablePrefix%"
+            }
+            $splatTableLookup = @{
+                SqlInstance  = $TestConfig.InstanceSingle
+                Database     = "tempdb"
+                Query        = "SELECT name FROM sys.tables WHERE name LIKE @prefix"
+                SqlParameter = $lookupParameter
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $batch = [PSCustomObject]@{
+                Name       = "sql_batch_completed"
+                batch_text = "CREATE TABLE tempdb.dbo.[$tableName] (Id int);"
+            }
+            $null = $batch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle
+            $createdTables = @((Invoke-DbaQuery @splatTableLookup).name)
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Whatever name the replay gave the table, it starts with the prefix.
+            foreach ($createdTable in (Invoke-DbaQuery @splatTableLookup).name) {
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "DROP TABLE dbo.[$createdTable];"
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "creates the table with the name it was given" {
+            $createdTables | Should -BeExactly $tableName
+        }
+    }
+
+    Context "Removing the replay file" {
+        BeforeAll {
+            # The replay file holds the captured statements, so it is removed also when the replay fails, here because the
+            # instance does not exist and -EnableException turns the failure into an exception.
+            $tempPath = ([System.IO.Path]::GetTempPath()).TrimEnd("\")
+            $replayFilesBefore = @((Get-ChildItem -Path $tempPath -Filter "dbatools-replay-*.sql").FullName)
+            $batch = [PSCustomObject]@{
+                Name       = "sql_batch_completed"
+                batch_text = "SELECT 1 AS dbatoolsci_replay_cleanup"
+            }
+            $replayError = $null
+            try {
+                $null = $batch | Invoke-DbaXEReplay -SqlInstance "dbatoolsci-nohost-$(Get-Random)" -EnableException
+            } catch {
+                $replayError = $PSItem
+            }
+            $replayFilesLeft = @(Get-ChildItem -Path $tempPath -Filter "dbatools-replay-*.sql" | Where-Object FullName -notin $replayFilesBefore)
+        }
+
+        AfterAll {
+            if ($replayFilesLeft) {
+                Remove-Item -Path $replayFilesLeft.FullName -ErrorAction SilentlyContinue
+            }
+        }
+
+        It "fails for an instance that does not exist" {
+            $replayError | Should -Not -BeNullOrEmpty
+        }
+
+        It "removes the replay file after the failure" {
+            $replayFilesLeft | Should -BeNullOrEmpty
+        }
+    }
+
+    Context "Reporting a replay that sqlcmd cannot run" {
+        BeforeAll {
+            # Connect-DbaInstance does not open the database, sqlcmd does, so a database that does not exist lets the
+            # connection of dbatools succeed and sqlcmd exit with a code other than 0 without replaying anything.
+            $missingDatabase = "dbatoolsci_nodb_$(Get-Random)"
+            $batch = [PSCustomObject]@{
+                Name       = "sql_batch_completed"
+                batch_text = "SELECT 1 AS dbatoolsci_replay_nodb"
+            }
+            $null = $batch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle -Database $missingDatabase -WarningAction SilentlyContinue
+            $replayWarning = $WarnVar
+            $replayException = $null
+            try {
+                $null = $batch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle -Database $missingDatabase -EnableException
+            } catch {
+                $replayException = $PSItem
+            }
+        }
+
+        It "warns that sqlcmd could not replay the file, with the reason that sqlcmd gave" {
+            # The ODBC sqlcmd writes the reason to its error output, the Go sqlcmd to its output.
+            ($replayWarning -join " ") | Should -BeLike "*sqlcmd could not replay the file*$missingDatabase*exit code*"
+            ($replayWarning -join " ") | Should -Match "exit code \d+\. \S"
+        }
+
+        It "throws the same with -EnableException" {
+            $replayException.Exception.Message | Should -BeLike "*sqlcmd could not replay the file*$missingDatabase*exit code*"
+            $replayException.Exception.Message | Should -Match "exit code \d+\. \S"
+        }
+    }
+
+    Context "Replaying as a SQL login" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # sqlcmd gets the password through the environment variable SQLCMDPASSWORD, so it never shows on the command
+            # line of sqlcmd, where every user of the computer can read it. A second runspace collects the command lines of
+            # the sqlcmd processes that this process starts, while the replayed batch waits for three seconds.
+            $replayLogin = "dbatoolsci_replay_$(Get-Random)"
+            $replayPassword = "P@ssw0rd$(Get-Random)!"
+            $securePassword = ConvertTo-SecureString -String $replayPassword -AsPlainText -Force
+            $null = New-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $replayLogin -SecurePassword $securePassword
+            $replayCredential = New-Object System.Management.Automation.PSCredential($replayLogin, $securePassword)
+            $trustsCertificate = (Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle).ConnectionContext.TrustServerCertificate
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            # A value of the caller, which the command has to put back.
+            $sessionPasswordBeforeContext = [Environment]::GetEnvironmentVariable("SQLCMDPASSWORD")
+            $callerPassword = "dbatoolsci_caller_value"
+            [Environment]::SetEnvironmentVariable("SQLCMDPASSWORD", $callerPassword)
+
+            # The environment of this process is the one of all its runspaces, so the watcher also records every value
+            # that SQLCMDPASSWORD has in the session while the replay runs.
+            $watcher = [powershell]::Create()
+            $null = $watcher.AddScript( {
+                    param($ParentId)
+                    $commandLines = @()
+                    $sessionPasswords = @()
+                    $waitUntil = (Get-Date).AddSeconds(30)
+                    while ((Get-Date) -lt $waitUntil) {
+                        $sessionPasswords += [Environment]::GetEnvironmentVariable("SQLCMDPASSWORD")
+                        $running = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $ParentId" | Where-Object Name -eq "sqlcmd.exe")
+                        foreach ($process in $running) {
+                            $commandLines += $process.CommandLine
+                        }
+                        if ($commandLines.Count -gt 0 -and $running.Count -eq 0) {
+                            break
+                        }
+                        Start-Sleep -Milliseconds 100
+                    }
+                    [PSCustomObject]@{
+                        CommandLines     = @($commandLines | Select-Object -Unique)
+                        SessionPasswords = @($sessionPasswords | Select-Object -Unique)
+                    }
+                }).AddArgument($PID)
+            $watcherHandle = $watcher.BeginInvoke()
+
+            $batch = [PSCustomObject]@{
+                Name       = "sql_batch_completed"
+                batch_text = "DECLARE @delay datetime = DATEADD(SECOND, 3, 0); WAITFOR DELAY @delay; SELECT SUSER_SNAME() AS dbatoolsci_login;"
+            }
+            $results = $batch | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle -SqlCredential $replayCredential
+            $passwordAfter = [Environment]::GetEnvironmentVariable("SQLCMDPASSWORD")
+            $watcherResult = @($watcher.EndInvoke($watcherHandle))[0]
+            $sqlcmdCommandLines = @($watcherResult.CommandLines)
+            $sessionPasswords = @($watcherResult.SessionPasswords)
+            $watcher.Dispose()
+        }
+
+        AfterAll {
+            # Back to the value the session had before this context, also when that was one of its own.
+            [Environment]::SetEnvironmentVariable("SQLCMDPASSWORD", $sessionPasswordBeforeContext)
+
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The command connected as the login through the connection pool, so -Force ends that session first.
+            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $replayLogin -Force
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "replays as the login" {
+            ($results -join " ") | Should -BeLike "*$replayLogin*"
+        }
+
+        It "does not put the password on the command line of sqlcmd" {
+            $sqlcmdCommandLines | Should -Not -BeNullOrEmpty
+            ($sqlcmdCommandLines -join " ") | Should -Not -Match ([regex]::Escape($replayPassword))
+        }
+
+        It "lets sqlcmd trust the server certificate exactly when the connection of dbatools does" {
+            ($sqlcmdCommandLines -join " ") -match "\s-C(\s|$)" | Should -Be $trustsCertificate
+        }
+
+        It "leaves SQLCMDPASSWORD of the session at the value of the caller, also while the replay runs" {
+            $sessionPasswords | Should -Not -BeNullOrEmpty
+            $sessionPasswords | Where-Object { $PSItem -cne $callerPassword } | Should -BeNullOrEmpty
+            $passwordAfter | Should -BeExactly $callerPassword
+        }
+    }
+
+    Context "Replaying as two SQL logins at the same time" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Two replays in two runspaces of this process, each as a login of its own, whose batches overlap for three
+            # seconds. Each sqlcmd has to log in with the password of its own login.
+            $parallelCredentials = foreach ($number in 1, 2) {
+                $parallelLogin = "dbatoolsci_replaypar$($number)_$(Get-Random)"
+                $parallelPassword = ConvertTo-SecureString -String "P@ssw0rd$(Get-Random)!" -AsPlainText -Force
+                $null = New-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $parallelLogin -SecurePassword $parallelPassword
+                New-Object System.Management.Automation.PSCredential($parallelLogin, $parallelPassword)
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $passwordBefore = [Environment]::GetEnvironmentVariable("SQLCMDPASSWORD")
+            $modulePath = (Get-Module -Name dbatools | Where-Object ModuleType -eq "Script").Path
+            # Every runspace imports dbatools first, which takes a while, so both wait for the start signal, which comes
+            # once both are ready.
+            $readyReplays = [hashtable]::Synchronized(@{ })
+            $startSignal = New-Object System.Threading.ManualResetEvent($false)
+            $parallelReplays = foreach ($parallelCredential in $parallelCredentials) {
+                $replayShell = [powershell]::Create()
+                $null = $replayShell.AddScript( {
+                        param($ModulePath, $Instance, $Credential, $Ready, $StartSignal)
+                        Import-Module -Name $ModulePath
+                        $Ready[$Credential.UserName] = $true
+                        $null = $StartSignal.WaitOne(300000)
+                        $batch = [PSCustomObject]@{
+                            Name       = "sql_batch_completed"
+                            batch_text = "DECLARE @delay datetime = DATEADD(SECOND, 3, 0); WAITFOR DELAY @delay; SELECT SUSER_SNAME() AS dbatoolsci_login;"
+                        }
+                        $replayOutput = $batch | Invoke-DbaXEReplay -SqlInstance $Instance -SqlCredential $Credential -WarningVariable replayWarnings -WarningAction SilentlyContinue
+                        [PSCustomObject]@{
+                            Output   = $replayOutput -join " "
+                            Warnings = $replayWarnings -join " "
+                        }
+                    })
+                $null = $replayShell.AddArgument($modulePath).AddArgument($TestConfig.InstanceSingle).AddArgument($parallelCredential)
+                $null = $replayShell.AddArgument($readyReplays).AddArgument($startSignal)
+                [PSCustomObject]@{
+                    Login  = $parallelCredential.UserName
+                    Shell  = $replayShell
+                    Handle = $replayShell.BeginInvoke()
+                }
+            }
+
+            $readyUntil = (Get-Date).AddMinutes(5)
+            while ($readyReplays.Count -lt 2 -and (Get-Date) -lt $readyUntil) {
+                Start-Sleep -Milliseconds 200
+            }
+            $null = $startSignal.Set()
+
+            $parallelResults = foreach ($parallelReplay in $parallelReplays) {
+                $replayResult = @($parallelReplay.Shell.EndInvoke($parallelReplay.Handle))[0]
+                [PSCustomObject]@{
+                    Login    = $parallelReplay.Login
+                    Output   = $replayResult.Output
+                    Warnings = $replayResult.Warnings
+                }
+                $parallelReplay.Shell.Dispose()
+            }
+            $startSignal.Dispose()
+            $passwordAfterParallel = [Environment]::GetEnvironmentVariable("SQLCMDPASSWORD")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The command connected as the logins through the connection pool, so -Force ends those sessions first.
+            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $parallelCredentials.UserName -Force
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "started both replays at the same time" {
+            $readyReplays.Count | Should -Be 2
+        }
+
+        It "replays each batch as its own login, without a warning" {
+            foreach ($parallelResult in $parallelResults) {
+                $parallelResult.Warnings | Should -BeNullOrEmpty
+                $parallelResult.Output | Should -BeLike "*$($parallelResult.Login)*"
+            }
+        }
+
+        It "leaves SQLCMDPASSWORD of the session as it was" {
+            $passwordAfterParallel | Should -BeExactly $passwordBefore
+        }
+    }
 }
