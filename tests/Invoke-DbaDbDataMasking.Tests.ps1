@@ -1461,6 +1461,415 @@ VALUES (0), (5);
         }
     }
 
+    Context "When the dictionary compares the values of a deterministic column of a unique index" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $equalPath = "$tempPath\equal"
+            $null = New-Item -Path $equalPath -ItemType Directory
+
+            # Locker: AB and AB with a trailing space are two values for PowerShell and one key for SQL Server, under two
+            # tenants, so the unique index takes both. They got two new values, and the dictionary refused the second
+            # one with a warning while the table was masked all the same. Memo: a value longer than the 900 characters
+            # of a key of the dictionary cannot be saved there, and the table was masked without it.
+            # The key is Unicode now and holds 850 characters from SQL Server 2016 on, so 950 is still too long.
+            $equalSql = @"
+CREATE TABLE dbo.Locker
+(
+    Id     INT IDENTITY PRIMARY KEY,
+    Tenant INT NOT NULL,
+    Code   VARCHAR(5) NOT NULL,
+    CONSTRAINT UQ_Locker_Tenant_Code UNIQUE (Tenant, Code)
+);
+INSERT INTO dbo.Locker (Tenant, Code)
+VALUES (1, 'AB'), (2, 'AB ');
+CREATE TABLE dbo.Memo
+(
+    Id   INT IDENTITY PRIMARY KEY,
+    Note VARCHAR(1000) NOT NULL CONSTRAINT UQ_Memo_Note UNIQUE
+);
+INSERT INTO dbo.Memo (Note)
+VALUES (REPLICATE('A', 950));
+"@
+            $splatEqualSetup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = $equalSql
+            }
+            $null = Invoke-DbaQuery @splatEqualSetup
+
+            $equalConfigPaths = @{ }
+            foreach ($equalTable in "Locker", "Memo") {
+                $equalColumnName = @{
+                    Locker = "Code"
+                    Memo   = "Note"
+                }[$equalTable]
+                $splatEqualConfig = @{
+                    SqlInstance = $TestConfig.InstanceSingle
+                    Database    = $dbName
+                    Table       = $equalTable
+                    Column      = $equalColumnName
+                    Path        = $equalPath
+                }
+                $equalConfigFile = New-DbaDbMaskingConfig @splatEqualConfig
+                $equalConfig = Get-Content -Path $equalConfigFile.FullName -Raw | ConvertFrom-Json
+                $equalColumn = $equalConfig.Tables[0].Columns | Where-Object Name -eq $equalColumnName
+                $equalColumn.MaskingType = "Random"
+                $equalColumn.SubType = "KeepFormat"
+                $equalColumn.Deterministic = $true
+                $equalConfigPaths[$equalTable] = "$equalPath\$equalTable.json"
+                $equalConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $equalConfigPaths[$equalTable]
+            }
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $lockerExportPath = "$equalPath\export"
+            $splatLockerMasking = @{
+                SqlInstance          = $TestConfig.InstanceSingle
+                Database             = $dbName
+                FilePath             = $equalConfigPaths["Locker"]
+                DictionaryExportPath = $lockerExportPath
+            }
+            $lockerResults = @(Invoke-DbaDbDataMasking @splatLockerMasking)
+            $lockerWarning = $WarnVar
+            $lockerExportFile = Get-ChildItem -Path $lockerExportPath -Filter "*.Dictionary.csv"
+            $lockerExport = @(Import-Csv -Path $lockerExportFile.FullName)
+            $splatLockerData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT Id, Tenant, RTRIM(Code) AS Code FROM dbo.Locker ORDER BY Id"
+            }
+            $lockerData = @(Invoke-DbaQuery @splatLockerData)
+
+            $splatMemoMasking = @{
+                SqlInstance   = $TestConfig.InstanceSingle
+                Database      = $dbName
+                FilePath      = $equalConfigPaths["Memo"]
+                WarningAction = "SilentlyContinue"
+            }
+            $memoResults = @(Invoke-DbaDbDataMasking @splatMemoMasking)
+            $memoWarning = $WarnVar
+            $splatMemoData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT Id, Note FROM dbo.Memo ORDER BY Id"
+            }
+            $memoData = @(Invoke-DbaQuery @splatMemoData)
+        }
+
+        It "Masks the table without a warning" {
+            $lockerWarning | Should -BeNullOrEmpty
+            @($lockerResults | Where-Object Table -eq "Locker").Status | Should -Be "Successful"
+        }
+
+        It "Gives the values that SQL Server takes for the same key the same new value" {
+            $lockerData.Count | Should -Be 2
+            $lockerData[0].Code | Should -MatchExactly "^[A-Z]{2}$"
+            $lockerData[0].Code | Should -Not -Be "AB"
+            $lockerData[1].Code | Should -BeExactly $lockerData[0].Code
+        }
+
+        It "Adds the key to the dictionary once, with the new value of both rows" {
+            $lockerExport.Count | Should -Be 1
+            $lockerExport[0].ValueKey | Should -BeExactly "AB"
+            $lockerExport[0].NewValue | Should -BeExactly $lockerData[0].Code
+        }
+
+        It "Stops before it updates the table when the dictionary does not take a value" {
+            ($memoWarning -join " ") | Should -BeLike "*Could not save a deterministic value of *Memo*"
+            ($memoWarning -join " ") | Should -BeLike "*SQL Server error*"
+            $memoResults | Where-Object Table -eq "Memo" | Should -BeNullOrEmpty
+        }
+
+        It "Keeps the value of the row out of the warning" {
+            ($memoWarning -join " ") | Should -Not -BeLike "*AAAAAAAAAA*"
+        }
+
+        It "Leaves the table as it was when the dictionary does not take a value" {
+            $memoData.Count | Should -Be 1
+            $memoData[0].Note | Should -BeExactly ("A" * 950)
+        }
+    }
+
+    Context "When two tenants share the bit of a deterministic column of a unique index" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $bitPath = "$tempPath\bit"
+            $null = New-Item -Path $bitPath -ItemType Directory
+
+            # The look up wrote the true bit as varchar, True, and the insert for the column, 1. The second tenant did
+            # not find the key of the first one, its insert was refused, and the table was not masked.
+            # Banner and Ribbon get a dictionary whose key 1 has no new value, which comes in as NULL: Banner through
+            # the preparation of its unique index, Ribbon through the masking of the rows. A NULL counted as no key, and
+            # the row tried to add the key again.
+            $bitSql = @"
+CREATE TABLE dbo.Pennant
+(
+    Id     INT IDENTITY PRIMARY KEY,
+    Tenant INT NOT NULL,
+    Flag   BIT NULL,
+    CONSTRAINT UQ_Pennant_Tenant_Flag UNIQUE (Tenant, Flag)
+);
+INSERT INTO dbo.Pennant (Tenant, Flag)
+VALUES (1, 1), (2, 1);
+CREATE TABLE dbo.Banner
+(
+    Id     INT IDENTITY PRIMARY KEY,
+    Tenant INT NOT NULL,
+    Flag   BIT NULL,
+    CONSTRAINT UQ_Banner_Tenant_Flag UNIQUE (Tenant, Flag)
+);
+INSERT INTO dbo.Banner (Tenant, Flag)
+VALUES (1, 1), (2, 1);
+CREATE TABLE dbo.Ribbon
+(
+    Id   INT IDENTITY PRIMARY KEY,
+    Flag BIT NULL
+);
+INSERT INTO dbo.Ribbon (Flag)
+VALUES (1), (1);
+"@
+            $splatBitSetup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = $bitSql
+            }
+            $null = Invoke-DbaQuery @splatBitSetup
+
+            $splatBitConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "Pennant"
+                Column      = "Flag"
+                Path        = $bitPath
+            }
+            $bitConfigFile = New-DbaDbMaskingConfig @splatBitConfig
+            $bitConfig = Get-Content -Path $bitConfigFile.FullName -Raw | ConvertFrom-Json
+            $bitColumn = $bitConfig.Tables[0].Columns | Where-Object Name -eq "Flag"
+            $bitColumn.MaskingType = "Random"
+            $bitColumn.SubType = "Bool"
+            $bitColumn.Deterministic = $true
+            $bitConfigPath = "$bitPath\pennant.json"
+            $bitConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $bitConfigPath
+
+            $splatNullKeyConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "Banner", "Ribbon"
+                Column      = "Flag"
+                Path        = $bitPath
+            }
+            $nullKeyConfigFile = New-DbaDbMaskingConfig @splatNullKeyConfig
+            $nullKeyConfig = Get-Content -Path $nullKeyConfigFile.FullName -Raw | ConvertFrom-Json
+            foreach ($nullKeyColumn in ($nullKeyConfig.Tables.Columns | Where-Object Name -eq "Flag")) {
+                $nullKeyColumn.MaskingType = "Random"
+                $nullKeyColumn.SubType = "Bool"
+                $nullKeyColumn.Deterministic = $true
+            }
+            $nullKeyConfigPath = "$bitPath\nullkey.json"
+            $nullKeyConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $nullKeyConfigPath
+            $nullKeyDictionaryPath = "$bitPath\nullkey.csv"
+            $nullKeyDictionary = @(
+                "ValueKey,NewValue",
+                "1,"
+            )
+            Set-Content -Path $nullKeyDictionaryPath -Value $nullKeyDictionary
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $bitExportPath = "$bitPath\export"
+            $splatBitMasking = @{
+                SqlInstance          = $TestConfig.InstanceSingle
+                Database             = $dbName
+                FilePath             = $bitConfigPath
+                DictionaryExportPath = $bitExportPath
+            }
+            $bitResults = @(Invoke-DbaDbDataMasking @splatBitMasking)
+            $bitWarning = $WarnVar
+            $bitExportFile = Get-ChildItem -Path $bitExportPath -Filter "*.Dictionary.csv"
+            $bitExport = @(Import-Csv -Path $bitExportFile.FullName)
+            $splatBitData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT Id, Tenant, Flag FROM dbo.Pennant ORDER BY Id"
+            }
+            $bitData = @(Invoke-DbaQuery @splatBitData)
+
+            $splatNullKeyMasking = @{
+                SqlInstance        = $TestConfig.InstanceSingle
+                Database           = $dbName
+                FilePath           = $nullKeyConfigPath
+                DictionaryFilePath = $nullKeyDictionaryPath
+            }
+            $nullKeyResults = @(Invoke-DbaDbDataMasking @splatNullKeyMasking)
+            $nullKeyWarning = $WarnVar
+            $splatNullKeyData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT 'Banner' AS TableName, Id, Flag FROM dbo.Banner UNION ALL SELECT 'Ribbon', Id, Flag FROM dbo.Ribbon ORDER BY TableName, Id"
+            }
+            $nullKeyData = @(Invoke-DbaQuery @splatNullKeyData)
+        }
+
+        It "Masks the table without a warning" {
+            $bitWarning | Should -BeNullOrEmpty
+            @($bitResults | Where-Object Table -eq "Pennant").Status | Should -Be "Successful"
+        }
+
+        It "Gives both tenants the same new value" {
+            # The generator gives true or false, and false is written as NULL for a column that takes NULL. Both rows
+            # get what the first one got.
+            $bitData.Count | Should -Be 2
+            "$($bitData[1].Flag)" | Should -BeExactly "$($bitData[0].Flag)"
+        }
+
+        It "Adds the key to the dictionary once, as the insert writes a bit" {
+            $bitExport.Count | Should -Be 1
+            $bitExport[0].ValueKey | Should -BeExactly "1"
+        }
+
+        It "Takes a key without a new value for a key, with and without a unique index" {
+            $nullKeyWarning | Should -BeNullOrEmpty
+            $nullKeyResults.Count | Should -Be 2
+            $nullKeyResults.Status | Should -Be @("Successful", "Successful")
+        }
+
+        It "Gives every row of such a key NULL as its new value" {
+            $nullKeyData.Count | Should -Be 4
+            foreach ($nullKeyRow in $nullKeyData) {
+                $nullKeyRow.Flag | Should -BeOfType [System.DBNull]
+            }
+        }
+    }
+
+    Context "When a deterministic column holds letters that the code page of tempdb does not have" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $cyrillicPath = "$tempPath\cyrillic"
+            $null = New-Item -Path $cyrillicPath -ItemType Directory
+
+            $cyrillicDbName = "dbatoolsci_masker_cyrillic_$(Get-Random)"
+            $splatCyrillicDb = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Name        = $cyrillicDbName
+                Collation   = "Cyrillic_General_CI_AS"
+            }
+            $null = New-DbaDatabase @splatCyrillicDb
+
+            # Two Cyrillic names of four letters in columns that are not Unicode, the first one twice. NCHAR builds
+            # them, so that this file stays ASCII for Windows PowerShell. Courier goes through the preparation of its
+            # unique index, under two tenants, and Guest through the masking of the rows. The dictionary was VARCHAR in
+            # a tempdb with a Latin code page: both names were the key ????, and the next row with a name got ???? as
+            # its new value.
+            $cyrillicSql = @"
+DECLARE @ivan NVARCHAR(10) = NCHAR(1048) + NCHAR(1074) + NCHAR(1072) + NCHAR(1085);
+DECLARE @petr NVARCHAR(10) = NCHAR(1055) + NCHAR(1077) + NCHAR(1090) + NCHAR(1088);
+CREATE TABLE dbo.Courier
+(
+    Id     INT IDENTITY PRIMARY KEY,
+    Tenant INT NOT NULL,
+    Name   VARCHAR(10) NOT NULL,
+    CONSTRAINT UQ_Courier_Tenant_Name UNIQUE (Tenant, Name)
+);
+INSERT INTO dbo.Courier (Tenant, Name)
+VALUES (1, @ivan), (2, @ivan), (1, @petr);
+CREATE TABLE dbo.Guest
+(
+    Id   INT IDENTITY PRIMARY KEY,
+    Name VARCHAR(10) NOT NULL
+);
+INSERT INTO dbo.Guest (Name)
+VALUES (@ivan), (@ivan), (@petr);
+"@
+            $splatCyrillicSetup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $cyrillicDbName
+                Query       = $cyrillicSql
+            }
+            $null = Invoke-DbaQuery @splatCyrillicSetup
+
+            $splatCyrillicConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $cyrillicDbName
+                Table       = "Courier", "Guest"
+                Column      = "Name"
+                Path        = $cyrillicPath
+            }
+            $cyrillicConfigFile = New-DbaDbMaskingConfig @splatCyrillicConfig
+            $cyrillicConfig = Get-Content -Path $cyrillicConfigFile.FullName -Raw | ConvertFrom-Json
+            foreach ($cyrillicColumn in ($cyrillicConfig.Tables.Columns | Where-Object Name -eq "Name")) {
+                $cyrillicColumn.MaskingType = "Random"
+                $cyrillicColumn.SubType = "Shuffle"
+                $cyrillicColumn.Deterministic = $true
+            }
+            $cyrillicConfigPath = "$cyrillicPath\cyrillic.json"
+            $cyrillicConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $cyrillicConfigPath
+
+            $cyrillicDataQuery = @"
+SELECT 'Courier' AS TableName, Id, CONVERT(NVARCHAR(10), Name) AS Name FROM dbo.Courier
+UNION ALL
+SELECT 'Guest', Id, CONVERT(NVARCHAR(10), Name) FROM dbo.Guest
+ORDER BY TableName, Id
+"@
+            $splatCyrillicData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $cyrillicDbName
+                Query       = $cyrillicDataQuery
+            }
+            $cyrillicDataBefore = @(Invoke-DbaQuery @splatCyrillicData)
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatCyrillicMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $cyrillicDbName
+                FilePath    = $cyrillicConfigPath
+            }
+            $cyrillicResults = @(Invoke-DbaDbDataMasking @splatCyrillicMasking)
+            $cyrillicWarning = $WarnVar
+            $cyrillicData = @(Invoke-DbaQuery @splatCyrillicData)
+            $ivanName = -join [char[]](1048, 1074, 1072, 1085)
+            $petrName = -join [char[]](1055, 1077, 1090, 1088)
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $splatCyrillicRemove = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $cyrillicDbName
+            }
+            $null = Remove-DbaDatabase @splatCyrillicRemove -ErrorAction SilentlyContinue
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Masks both tables without a warning" {
+            $cyrillicWarning | Should -BeNullOrEmpty
+            $cyrillicResults.Count | Should -Be 2
+            $cyrillicResults.Status | Should -Be @("Successful", "Successful")
+        }
+
+        It "Keeps the letters of every name and writes no question marks" {
+            $cyrillicData.Count | Should -Be $cyrillicDataBefore.Count
+            for ($i = 0; $i -lt $cyrillicData.Count; $i++) {
+                $cyrillicData[$i].Name.Contains("?") | Should -BeFalse
+                $lettersAfter = ($cyrillicData[$i].Name.ToCharArray() | Sort-Object) -join ""
+                $lettersBefore = ($cyrillicDataBefore[$i].Name.ToCharArray() | Sort-Object) -join ""
+                $lettersAfter | Should -BeExactly $lettersBefore
+            }
+        }
+
+        It "Gives every row with the same name the same new name, in both tables" {
+            $ivanRows = @(for ($i = 0; $i -lt $cyrillicDataBefore.Count; $i++) { if ($cyrillicDataBefore[$i].Name -ceq $ivanName) { $cyrillicData[$i].Name } })
+            $ivanRows.Count | Should -Be 4
+            @($ivanRows | Select-Object -Unique).Count | Should -Be 1
+            $ivanRows[0] | Should -Not -BeExactly $ivanName
+        }
+
+        It "Gives two names that share a length two new names" {
+            $petrRows = @(for ($i = 0; $i -lt $cyrillicDataBefore.Count; $i++) { if ($cyrillicDataBefore[$i].Name -ceq $petrName) { $cyrillicData[$i].Name } })
+            $petrRows.Count | Should -Be 2
+            @($petrRows | Select-Object -Unique).Count | Should -Be 1
+            $lettersOfPetr = ($petrName.ToCharArray() | Sort-Object) -join ""
+            (($petrRows[0].ToCharArray() | Sort-Object) -join "") | Should -BeExactly $lettersOfPetr
+        }
+    }
+
     Context "When a row has no value for a generator that works on the value" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
