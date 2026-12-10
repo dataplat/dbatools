@@ -372,6 +372,7 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
 
             # A value of the caller, which the command has to put back.
+            $sessionPasswordBeforeContext = [Environment]::GetEnvironmentVariable("SQLCMDPASSWORD")
             $callerPassword = "dbatoolsci_caller_value"
             [Environment]::SetEnvironmentVariable("SQLCMDPASSWORD", $callerPassword)
 
@@ -414,7 +415,8 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
         }
 
         AfterAll {
-            [Environment]::SetEnvironmentVariable("SQLCMDPASSWORD", $null)
+            # Back to the value the session had before this context, also when that was one of its own.
+            [Environment]::SetEnvironmentVariable("SQLCMDPASSWORD", $sessionPasswordBeforeContext)
 
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
