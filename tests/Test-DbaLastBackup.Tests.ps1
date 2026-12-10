@@ -618,6 +618,19 @@ Describe $CommandName -Tag IntegrationTests {
             $sameNameSkipResults.RestoreResult | Should -Be "Success"
             @(Get-ChildItem -Path $sameNameCopyPath -File) | Should -BeNullOrEmpty
         }
+
+        It "Should remove every copy when it stops with -EnableException, also on the next run" {
+            # With -EnableException the stop at the existing test database of the first database throws, and the restore
+            # loop never reaches the second one. Its copy has to go anyway, or every run leaves one more.
+            if (-not (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $sameNameExistingTestDb)) {
+                $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $sameNameExistingTestDb -EnableException
+            }
+            $sameNameCopiesLeft = foreach ($sameNameRun in 1, 2) {
+                { Test-DbaLastBackup @splatSameNameTest -EnableException } | Should -Throw "*$sameNameExistingTestDb already exists*"
+                @(Get-ChildItem -Path $sameNameCopyPath -File).Count
+            }
+            $sameNameCopiesLeft | Should -Be @(0, 0)
+        }
     }
 
     Context "Backups appended to one file with -CopyFile" {
