@@ -335,13 +335,26 @@ function Invoke-DbaAdvancedRestore {
         $databases = $internalHistory.Database | Select-Object -Unique
         foreach ($database in $databases) {
             $databaseRestoreStartTime = Get-Date
+            # The access mode the database had before the preparation below put it in RESTRICTED_USER, and whether any
+            # backup file was restored since. When none was, the database is still the original one, and the finally
+            # after the restore puts its access mode back.
+            $originalUserAccess = $null
+            $backupRestored = $false
             if ($database -in $server.Databases.Name) {
                 if (-not $OutputScriptOnly -and -not $VerifyOnly -and $server.DatabaseEngineEdition -ne "SqlManagedInstance") {
-                    if ($Pscmdlet.ShouldProcess("Killing processes in $database on $SqlInstance as it exists and WithReplace specified  `n", "Cannot proceed if processes exist, ", "Database Exists and WithReplace specified, need to kill processes to restore")) {
+                    # A page restore leaves the database as it is: an online page restore keeps it online and for the offline
+                    # one it is already restoring. Taking it offline and putting it in RESTRICTED_USER would only leave the
+                    # database restricted for good after the restore (#10898).
+                    if ($null -eq $Pages -and $Pscmdlet.ShouldProcess("Killing processes in $database on $SqlInstance as it exists and WithReplace specified  `n", "Cannot proceed if processes exist, ", "Database Exists and WithReplace specified, need to kill processes to restore")) {
                         try {
                             Write-Message -Level Verbose -Message "Killing processes on $database"
                             $null = Stop-DbaProcess -SqlInstance $server -Database $database -WarningAction Silentlycontinue
-                            $null = $server.Query("ALTER DATABASE $database SET OFFLINE WITH ROLLBACK IMMEDIATE; ALTER DATABASE $database SET RESTRICTED_USER; ALTER DATABASE $database SET ONLINE WITH ROLLBACK IMMEDIATE", 'master')
+                            # With -Continue the database is restoring or in standby, where the ALTER DATABASE statements fail.
+                            if ($true -ne $Continue) {
+                                $quotedDatabase = "[" + $database.Replace("]", "]]") + "]"
+                                $originalUserAccess = $server.Query("SELECT user_access_desc FROM sys.databases WHERE name = N'$($database.Replace("'", "''"))'", "master").user_access_desc
+                                $null = $server.Query("ALTER DATABASE $quotedDatabase SET OFFLINE WITH ROLLBACK IMMEDIATE; ALTER DATABASE $quotedDatabase SET RESTRICTED_USER; ALTER DATABASE $quotedDatabase SET ONLINE WITH ROLLBACK IMMEDIATE", 'master')
+                            }
                             $server.ConnectionContext.Connect()
                         } catch {
                             Write-Message -Level Verbose -Message "No processes to kill in $database"
@@ -579,6 +592,8 @@ function Invoke-DbaAdvancedRestore {
                                 }
                                 Write-Progress -id 1 -Activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -percentcomplete $outerProgress -status ([System.String]::Format("Progress: {0:N2} %", $outerProgress))
                             }
+                            # Only reached when the restore statement above did not fail.
+                            $backupRestored = $true
                             if ($stopHandler -and -not $markNotReached.Value) {
                                 $stopPointReached = $true
                                 Write-Message -Level Verbose -Message "The stop point was reached in $($backup.FullName -join ", ")"
@@ -617,12 +632,28 @@ function Invoke-DbaAdvancedRestore {
                                 }
                             }
                         } catch {
+                            $restoreError = $_
                             Write-Message -Level Verbose -Message "Failed to restore $database"
                             $restoreComplete = $False
-                            $ExitError = $_.Exception.InnerException
+                            $ExitError = $restoreError.Exception.InnerException
+                            # A failed batch does not undo its EXECUTE AS LOGIN, so the connection would go on as that login,
+                            # which may not be allowed to give the database its access mode back in the finally below. The
+                            # login is checked rather than $executeAsLogin, which is only set for the first backup file,
+                            # while the impersonation it started lasts for the backup files after it. SQL Server compares
+                            # the login: it takes a name for EXECUTE AS LOGIN that differs from the one SUSER_SNAME() returns
+                            # (trailing spaces, or whatever the server collation ignores), which a comparison here would miss.
+                            # The name is compared as well, for a Windows user that has no login of its own.
+                            if ($ExecuteAs -ne "") {
+                                try {
+                                    $revertLogin = $ExecuteAs.Replace("'", "''")
+                                    $null = $server.ConnectionContext.ExecuteNonQuery("IF (SUSER_ID() = SUSER_ID(N'$revertLogin') OR SUSER_SNAME() = N'$revertLogin') AND SUSER_SNAME() <> ORIGINAL_LOGIN() REVERT")
+                                } catch {
+                                    Write-Message -Level Verbose -Message "Could not revert the EXECUTE AS LOGIN of $ExecuteAs after the failed restore" -ErrorRecord $_
+                                }
+                            }
                             # No -Continue: it continued with the next backup file of this database, so the break that
                             # stops the database and goes on with the next one was never reached.
-                            Stop-Function -Message "Failed to restore db $database, stopping" -ErrorRecord $_
+                            Stop-Function -Message "Failed to restore db $database, stopping" -ErrorRecord $restoreError
                             break
                         } finally {
                             # The bar of this backup file ends with the file, also when its restore failed or was stopped.
@@ -698,6 +729,24 @@ function Invoke-DbaAdvancedRestore {
                 }
             } finally {
                 Write-Progress -Id 1 -Activity "Finished" -Completed
+                # When no backup file was restored, because the first restore failed (the backup file became unavailable,
+                # for example) or was declined, the original database is still there and online. The preparation left it in
+                # RESTRICTED_USER, which locks out its users although nothing was replaced, so it gets its access mode back.
+                if ($null -ne $originalUserAccess -and "RESTRICTED_USER" -ne $originalUserAccess -and -not $backupRestored) {
+                    try {
+                        $currentDatabaseState = $server.Query("SELECT state_desc, user_access_desc FROM sys.databases WHERE name = N'$($database.Replace("'", "''"))'", "master")
+                        if ($currentDatabaseState.state_desc -eq "ONLINE" -and $currentDatabaseState.user_access_desc -eq "RESTRICTED_USER") {
+                            Write-Message -Level Verbose -Message "Nothing was restored to $database, setting it back to $originalUserAccess"
+                            if ($originalUserAccess -eq "SINGLE_USER") {
+                                $null = $server.Query("ALTER DATABASE $quotedDatabase SET SINGLE_USER WITH ROLLBACK IMMEDIATE", "master")
+                            } else {
+                                $null = $server.Query("ALTER DATABASE $quotedDatabase SET $originalUserAccess", "master")
+                            }
+                        }
+                    } catch {
+                        Write-Message -Level Warning -Message "Nothing was restored to $database, but it could not be set back to $originalUserAccess and stays in RESTRICTED_USER" -ErrorRecord $_
+                    }
+                }
             }
         }
 

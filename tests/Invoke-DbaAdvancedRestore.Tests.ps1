@@ -481,4 +481,308 @@ Describe $CommandName -Tag IntegrationTests {
             $openIds | Should -BeNullOrEmpty
         }
     }
+
+    Context "A page restore leaves the database as it is (#10898)" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # An online page restore needs the Enterprise features, which Developer and Evaluation editions have as well.
+            # Everything else cannot do one, so the test is skipped there. The edition is read here, while the tests run,
+            # so a failing connection fails the test instead of skipping it.
+            $pageRestoreServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            $canRestorePageOnline = $pageRestoreServer.EngineEdition -eq "EnterpriseOrDeveloper"
+            if ($canRestorePageOnline) {
+                $pageDbName = "dbatoolsci_advpage_$(Get-Random)"
+                $pageBackupPath = "$backupPath\page"
+                $null = New-Item -Path $pageBackupPath -ItemType Directory
+                $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $pageDbName -RecoveryModel Full
+                $splatCreateTable = @{
+                    SqlInstance = $TestConfig.InstanceSingle
+                    Database    = $pageDbName
+                    Query       = "CREATE TABLE dbo.testpage (filler char(8000)); INSERT dbo.testpage VALUES (REPLICATE('a', 8000)); INSERT dbo.testpage VALUES (REPLICATE('b', 8000))"
+                }
+                $null = Invoke-DbaQuery @splatCreateTable
+                $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -BackupDirectory $pageBackupPath -Type Full
+                $splatFindPage = @{
+                    SqlInstance = $TestConfig.InstanceSingle
+                    Database    = $pageDbName
+                    Query       = "SELECT TOP 1 allocated_page_file_id AS FileId, allocated_page_page_id AS PageId FROM sys.dm_db_database_page_allocations(DB_ID(), OBJECT_ID('dbo.testpage'), 0, NULL, 'DETAILED') WHERE page_type = 1"
+                }
+                $testPage = Invoke-DbaQuery @splatFindPage
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Query "INSERT dbo.testpage VALUES (REPLICATE('c', 8000))"
+                $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -BackupDirectory $pageBackupPath -Type Log
+
+                $pageHistory = Get-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -Path $pageBackupPath |
+                    Select-DbaBackupInformation |
+                    Format-DbaBackupInformation |
+                    Test-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -WithReplace
+
+                $splatPageRestore = @{
+                    SqlInstance = $TestConfig.InstanceSingle
+                    PageRestore = @([PSCustomObject]@{ FileId = $testPage.FileId; PageID = $testPage.PageId })
+                }
+                $null = $pageHistory | Invoke-DbaAdvancedRestore @splatPageRestore
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            if ($pageDbName) {
+                $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -ErrorAction SilentlyContinue
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "does not leave the database in RESTRICTED_USER" {
+            if (-not $canRestorePageOnline) {
+                Set-ItResult -Skipped -Because "an online page restore needs Enterprise or Developer edition, $($pageRestoreServer.EngineEdition) cannot do one"
+                return
+            }
+            $splatAccess = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Query       = "SELECT user_access_desc, state_desc FROM sys.databases WHERE name = N'$pageDbName'"
+            }
+            $databaseState = Invoke-DbaQuery @splatAccess
+            $databaseState.user_access_desc | Should -Be "MULTI_USER"
+            $databaseState.state_desc | Should -Be "ONLINE"
+        }
+    }
+
+    Context "A restore over an existing database with a name that needs quoting" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $quotedDbName = "dbatoolsci adv]quote $(Get-Random)"
+            $quotedBackupPath = "$backupPath\quoted"
+            $null = New-Item -Path $quotedBackupPath -ItemType Directory
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $quotedDbName
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $quotedDbName -BackupDirectory $quotedBackupPath -Type Full
+            $quotedHistory = Get-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -Path $quotedBackupPath |
+                Select-DbaBackupInformation |
+                Format-DbaBackupInformation |
+                Test-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -WithReplace
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $quotedDbName -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "takes the sessions off the database without a failing ALTER DATABASE" {
+            $splatQuotedRestore = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                WithReplace     = $true
+                EnableException = $true
+            }
+            $restoreOutput = $quotedHistory | Invoke-DbaAdvancedRestore @splatQuotedRestore -Verbose 4>&1
+            $restoreOutput | Where-Object { $PSItem -is [System.Management.Automation.VerboseRecord] -and $PSItem.Message -like "*No processes to kill*" } | Should -BeNullOrEmpty
+            (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "SELECT user_access_desc FROM sys.databases WHERE name = N'$($quotedDbName.Replace("'", "''"))'").user_access_desc | Should -Be "MULTI_USER"
+        }
+    }
+
+    Context "A restore that fails before it replaces the database gives the database its access mode back" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A name that needs quoting, so the preparation that puts the database in RESTRICTED_USER succeeds.
+            $unavailableDbName = "dbatoolsci adv]unavailable $(Get-Random)"
+            $unavailableBackupPath = "$backupPath\unavailable"
+            $null = New-Item -Path $unavailableBackupPath -ItemType Directory
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $unavailableDbName
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $unavailableDbName -Query "CREATE TABLE dbo.kept (id int); INSERT dbo.kept VALUES (1)"
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $unavailableDbName -BackupDirectory $unavailableBackupPath -Type Full
+            $unavailableHistory = Get-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -Path $unavailableBackupPath |
+                Select-DbaBackupInformation |
+                Format-DbaBackupInformation |
+                Test-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -WithReplace
+
+            # The backup file goes away after the backup information was read, so SQL Server refuses the restore before
+            # it replaces anything.
+            Remove-Item -Path $unavailableBackupPath -Recurse
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $unavailableResult = $unavailableHistory | Invoke-DbaAdvancedRestore -SqlInstance $TestConfig.InstanceSingle -WithReplace -WarningAction SilentlyContinue
+            $unavailableWarning = $WarnVar
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $unavailableDbName -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "reports the failed restore" {
+            $unavailableResult.RestoreComplete | Should -BeFalse
+            @($unavailableWarning | Where-Object { $PSItem -like "*Failed to restore db $unavailableDbName, stopping*" }).Count | Should -Be 1
+        }
+
+        It "leaves the original database online, with its data and in MULTI_USER" {
+            $splatUnavailableState = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Query       = "SELECT state_desc, user_access_desc FROM sys.databases WHERE name = N'$($unavailableDbName.Replace("'", "''"))'"
+            }
+            $unavailableState = Invoke-DbaQuery @splatUnavailableState
+            $unavailableState.state_desc | Should -Be "ONLINE"
+            $unavailableState.user_access_desc | Should -Be "MULTI_USER"
+            (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $unavailableDbName -Query "SELECT COUNT(*) AS Kept FROM dbo.kept").Kept | Should -Be 1
+        }
+    }
+
+    Context "A restore with -ExecuteAs that fails gives the database its access mode back" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A login that may not restore anything, so the restore run as that login fails before it replaces the
+            # database. The EXECUTE AS LOGIN of the failed batch stays in force, and as that login the finally could not
+            # give the database its access mode back.
+            $executeAsLoginName = "dbatoolsci_advexecas_$(Get-Random)"
+            $splatExecuteAsLogin = @{
+                SqlInstance    = $TestConfig.InstanceSingle
+                Login          = $executeAsLoginName
+                SecurePassword = (ConvertTo-SecureString -String "dbatools.IO$(Get-Random)!" -AsPlainText -Force)
+            }
+            $null = New-DbaLogin @splatExecuteAsLogin
+
+            $executeAsDbName = "dbatoolsci_advexecas_$(Get-Random)"
+            $executeAsBackupPath = "$backupPath\executeas"
+            $null = New-Item -Path $executeAsBackupPath -ItemType Directory
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $executeAsDbName
+            $splatExecuteAsData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $executeAsDbName
+                Query       = "CREATE TABLE dbo.kept (id int); INSERT dbo.kept VALUES (1)"
+            }
+            $null = Invoke-DbaQuery @splatExecuteAsData
+            $splatExecuteAsBackup = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = $executeAsDbName
+                BackupDirectory = $executeAsBackupPath
+                Type            = "Full"
+            }
+            $null = Backup-DbaDatabase @splatExecuteAsBackup
+            $executeAsHistory = Get-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -Path $executeAsBackupPath |
+                Select-DbaBackupInformation |
+                Format-DbaBackupInformation |
+                Test-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -WithReplace
+
+            # The connection of the caller, which the command keeps open (#10554), so it shows whether the impersonation
+            # was undone.
+            $executeAsServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle -NonPooledConnection
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatExecuteAsRestore = @{
+                SqlInstance   = $executeAsServer
+                WithReplace   = $true
+                ExecuteAs     = $executeAsLoginName
+                WarningAction = "SilentlyContinue"
+            }
+            $executeAsResult = $executeAsHistory | Invoke-DbaAdvancedRestore @splatExecuteAsRestore
+            $executeAsWarning = $WarnVar
+
+            # SQL Server takes the login with a trailing space as well, but SUSER_SNAME() returns it without one.
+            $splatExecuteAsRestore.ExecuteAs = "$executeAsLoginName "
+            $executeAsSpaceResult = $executeAsHistory | Invoke-DbaAdvancedRestore @splatExecuteAsRestore
+            $executeAsSpaceWarning = $WarnVar
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $executeAsServer.ConnectionContext.Disconnect()
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $executeAsDbName -ErrorAction SilentlyContinue
+            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $executeAsLoginName -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "reports the failed restore" {
+            $executeAsResult.RestoreComplete | Should -BeFalse
+            @($executeAsWarning | Where-Object { $PSItem -like "*Failed to restore db $executeAsDbName, stopping*" }).Count | Should -Be 1
+        }
+
+        It "leaves the original database online, with its data and in MULTI_USER" {
+            $executeAsState = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "SELECT state_desc, user_access_desc FROM sys.databases WHERE name = N'$executeAsDbName'"
+            $executeAsState.state_desc | Should -Be "ONLINE"
+            $executeAsState.user_access_desc | Should -Be "MULTI_USER"
+            $splatExecuteAsKept = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $executeAsDbName
+                Query       = "SELECT COUNT(*) AS Kept FROM dbo.kept"
+            }
+            (Invoke-DbaQuery @splatExecuteAsKept).Kept | Should -Be 1
+        }
+
+        It "does not warn that the database stays in RESTRICTED_USER" {
+            @($executeAsWarning | Where-Object { $PSItem -like "*stays in RESTRICTED_USER*" }).Count | Should -Be 0
+        }
+
+        It "undoes the impersonation of a login that is named with a trailing space as well" {
+            $executeAsSpaceResult.RestoreComplete | Should -BeFalse
+            @($executeAsSpaceWarning | Where-Object { $PSItem -like "*User does not have permission to RESTORE*" }).Count | Should -Be 1
+            @($executeAsSpaceWarning | Where-Object { $PSItem -like "*stays in RESTRICTED_USER*" }).Count | Should -Be 0
+        }
+
+        It "leaves the connection of the caller as its own login" {
+            $executeAsServer.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()") | Should -Be $executeAsServer.ConnectionContext.ExecuteScalar("SELECT ORIGINAL_LOGIN()")
+        }
+    }
+
+    Context "A restore with -Continue does not try to prepare the restoring database" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $continueDbName = "dbatoolsci_advcontinue_$(Get-Random)"
+            $continueBackupPath = "$backupPath\continue"
+            $null = New-Item -Path $continueBackupPath -ItemType Directory
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $continueDbName -RecoveryModel Full
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $continueDbName -BackupDirectory $continueBackupPath -Type Full
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $continueDbName -BackupDirectory $continueBackupPath -Type Log
+            $continueHistory = Get-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -Path $continueBackupPath |
+                Select-DbaBackupInformation |
+                Format-DbaBackupInformation |
+                Test-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -WithReplace
+            $continueFull = $continueHistory | Where-Object Type -eq "Database"
+            $continueLog = $continueHistory | Where-Object Type -eq "Transaction Log"
+            $null = $continueFull | Invoke-DbaAdvancedRestore -SqlInstance $TestConfig.InstanceSingle -WithReplace -NoRecovery
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            # The ALTER DATABASE statements of the preparation fail on a restoring database. The command caught that error,
+            # so the restore went on, but the error stayed in $Error. $Error is cleared first, because it keeps only the last
+            # 256 errors and a full one would not show a new error by its count.
+            $Error.Clear()
+            $continueResult = $continueLog | Invoke-DbaAdvancedRestore -SqlInstance $TestConfig.InstanceSingle -Continue
+            $continueErrors = @($Error | Where-Object { "$PSItem" -match "ALTER DATABASE" })
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $continueDbName -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "recovers the database" {
+            $continueResult.RestoreComplete | Should -BeTrue
+            (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "SELECT state_desc FROM sys.databases WHERE name = N'$continueDbName'").state_desc | Should -Be "ONLINE"
+        }
+
+        It "does not fail an ALTER DATABASE on the way" {
+            $continueErrors | Should -BeNullOrEmpty
+        }
+    }
 }
