@@ -191,7 +191,7 @@ function Test-DbaLastBackup {
         - SourceServer (string) - Name of the source SQL Server instance where the backup originated
         - TestServer (string) - Name of the destination SQL Server instance where the restore was tested
         - Database (string) - Name of the database being tested
-        - FileExists (boolean) - Whether the backup files were found and accessible ($true, $false, or $null)
+        - FileExists (boolean) - Whether the backup files were found and accessible ($true, $false, or $null); a backup at a URL (S3, Azure Blob Storage) is not checked before the restore and reports $true
         - Size (dbasize) - Total size of the backup files; dbasize object convertible to Bytes, KB, MB, GB, TB
         - RestoreResult (string) - Result of the restore operation: "Success", "Failure", "Skipped", or error message
         - DbccResult (string) - Result of the DBCC CHECKDB operation: "Success", "Failure", "Skipped", or detailed error
@@ -335,6 +335,12 @@ function Test-DbaLastBackup {
         }
 
         $workItems = New-Object System.Collections.Generic.List[hashtable]
+        # Every file that -CopyFile copies gets a name of its own, see the copy below.
+        $copyToken = Get-Random
+        $copyNumber = 0
+        # Every copy of this run, until the restore loop removes it. A stop with -EnableException, an error or a pipeline
+        # that stops early leaves the loops before that, and the finally at their end removes what is left.
+        $stagedBackupFiles = @{ }
         $databaseFilters = @()
         $excludeDatabaseFilters = @()
         $hasExactDatabaseFiltersOnly = $true
@@ -533,436 +539,487 @@ function Test-DbaLastBackup {
             }
         }
 
-        foreach ($db in $InputObject) {
-            if ($db.Name -eq "tempdb") {
-                continue
-            }
-
-            $sourceserver = $db.Parent
-            $source = $db.Parent.Name
-            $instance = [DbaInstanceParameter]$source
-            $copysuccess = $true
-            $dbName = $db.Name
-            $restoreresult = $null
-
-            if (-not (Test-Bound -ParameterName Destination)) {
-                $destination = $sourceserver.Name
-                $DestinationSqlCredential = $SqlCredential
-            }
-
-            if ($db.LastFullBackup.Year -eq 1) {
-                [PSCustomObject]@{
-                    SourceServer   = $source
-                    TestServer     = $destination
-                    Database       = $dbName
-                    FileExists     = $false
-                    Size           = $null
-                    RestoreResult  = "Skipped"
-                    DbccResult     = "Skipped"
-                    RestoreStart   = $null
-                    RestoreEnd     = $null
-                    RestoreElapsed = $null
-                    DbccMaxDop     = $null
-                    DbccStart      = $null
-                    DbccEnd        = $null
-                    DbccElapsed    = $null
-                    DbccOutput     = $null
-                    BackupDates    = $null
-                    BackupFiles    = $null
+        try {
+            foreach ($db in $InputObject) {
+                if ($db.Name -eq "tempdb") {
+                    continue
                 }
-                continue
-            }
 
-            try {
-                $destserver = Connect-DbaInstance -SqlInstance $Destination -SqlCredential $DestinationSqlCredential
-            } catch {
-                Stop-Function -Message "Failure" -Category ConnectionError -ErrorRecord $_ -Target $Destination -Continue
-            }
+                $sourceserver = $db.Parent
+                $source = $db.Parent.Name
+                $instance = [DbaInstanceParameter]$source
+                $copysuccess = $true
+                $dbName = $db.Name
+                $restoreresult = $null
 
-            if ($destserver.VersionMajor -lt $sourceserver.VersionMajor) {
-                Stop-Function -Message "$Destination is a lower version than $instance. Backups would be incompatible." -Continue
-            }
-
-            if ($destserver.VersionMajor -eq $sourceserver.VersionMajor -and $destserver.VersionMinor -lt $sourceserver.VersionMinor) {
-                Stop-Function -Message "$Destination is a lower version than $instance. Backups would be incompatible." -Continue
-            }
-
-            if ($CopyPath) {
-                $testpath = Test-DbaPath -SqlInstance $destserver -Path $CopyPath
-                if (-not $testpath) {
-                    Stop-Function -Message "$destserver cannot access $CopyPath." -Continue
+                if (-not (Test-Bound -ParameterName Destination)) {
+                    $destination = $sourceserver.Name
+                    $DestinationSqlCredential = $SqlCredential
                 }
-            } else {
-                # If not CopyPath is specified, use the destination server default backup directory
-                $copyPath = $destserver.BackupDirectory
-            }
 
-            if ($instance -ne $destination -and -not $CopyFile) {
-                $sourcerealname = $sourceserver.ComputerNetBiosName
-                $destrealname = $destserver.ComputerNetBiosName
+                if ($db.LastFullBackup.Year -eq 1) {
+                    [PSCustomObject]@{
+                        SourceServer   = $source
+                        TestServer     = $destination
+                        Database       = $dbName
+                        FileExists     = $false
+                        Size           = $null
+                        RestoreResult  = "Skipped"
+                        DbccResult     = "Skipped"
+                        RestoreStart   = $null
+                        RestoreEnd     = $null
+                        RestoreElapsed = $null
+                        DbccMaxDop     = $null
+                        DbccStart      = $null
+                        DbccEnd        = $null
+                        DbccElapsed    = $null
+                        DbccOutput     = $null
+                        BackupDates    = $null
+                        BackupFiles    = $null
+                    }
+                    continue
+                }
+
+                try {
+                    $destserver = Connect-DbaInstance -SqlInstance $Destination -SqlCredential $DestinationSqlCredential
+                } catch {
+                    Stop-Function -Message "Failure" -Category ConnectionError -ErrorRecord $_ -Target $Destination -Continue
+                }
+
+                if ($destserver.VersionMajor -lt $sourceserver.VersionMajor) {
+                    Stop-Function -Message "$Destination is a lower version than $instance. Backups would be incompatible." -Continue
+                }
+
+                if ($destserver.VersionMajor -eq $sourceserver.VersionMajor -and $destserver.VersionMinor -lt $sourceserver.VersionMinor) {
+                    Stop-Function -Message "$Destination is a lower version than $instance. Backups would be incompatible." -Continue
+                }
 
                 if ($CopyPath) {
-                    if ($CopyPath.StartsWith("\\") -eq $false -and $sourcerealname -ne $destrealname) {
-                        Stop-Function -Message "CopyFolder must be a network share if the source and destination servers are not the same." -Continue
+                    $testpath = Test-DbaPath -SqlInstance $destserver -Path $CopyPath
+                    if (-not $testpath) {
+                        Stop-Function -Message "$destserver cannot access $CopyPath." -Continue
                     }
+                } else {
+                    # If not CopyPath is specified, use the destination server default backup directory
+                    $copyPath = $destserver.BackupDirectory
                 }
-            }
 
-            if ($DataDirectory) {
-                if (-not (Test-DbaPath -SqlInstance $destserver -Path $DataDirectory)) {
-                    $serviceAccount = $destserver.ServiceAccount
-                    Stop-Function -Message "Can't access $DataDirectory Please check if $serviceAccount has permissions." -Continue
-                }
-                $effectiveDataDirectory = $DataDirectory
-            } else {
-                $effectiveDataDirectory = Get-SqlDefaultPaths -SqlInstance $destserver -FileType mdf
-            }
+                if ($instance -ne $destination -and -not $CopyFile) {
+                    $sourcerealname = $sourceserver.ComputerNetBiosName
+                    $destrealname = $destserver.ComputerNetBiosName
 
-            if ($LogDirectory) {
-                if (-not (Test-DbaPath -SqlInstance $destserver -Path $LogDirectory)) {
-                    $serviceAccount = $destserver.ServiceAccount
-                    Stop-Function -Message "$Destination can't access its local directory $LogDirectory. Please check if $serviceAccount has permissions." -Continue
-                }
-                $effectiveLogDirectory = $LogDirectory
-            } else {
-                $effectiveLogDirectory = Get-SqlDefaultPaths -SqlInstance $destserver -FileType ldf
-            }
-
-            if ((Test-Bound -ParameterName StorageCredential) -and (Test-Bound -ParameterName CopyFile)) {
-                Stop-Function -Message "Cannot use CopyFile with cloud storage backups (Azure/S3)." -Continue
-            }
-
-            Write-Message -Level Verbose -Message "Getting recent backup history for $dbName on $instance."
-
-            if (Test-Bound "IgnoreLogBackup") {
-                Write-Message -Level Verbose -Message "Skipping Log backups as requested."
-                $lastbackup = @()
-                $lastbackup += $full = Get-DbaDbBackupHistory -SqlInstance $sourceserver -Database $dbName -IncludeCopyOnly:$IncludeCopyOnly -LastFull -DeviceType $DeviceType -WarningAction SilentlyContinue
-                if (-not (Test-Bound "IgnoreDiffBackup")) {
-                    $diff = Get-DbaDbBackupHistory -SqlInstance $sourceserver -Database $dbName -IncludeCopyOnly:$IncludeCopyOnly -LastDiff -DeviceType $DeviceType -WarningAction SilentlyContinue
-                }
-                if ($full.start -le $diff.start) {
-                    $lastbackup += $diff
-                }
-            } else {
-                $lastbackup = Get-DbaDbBackupHistory -SqlInstance $sourceserver -Database $dbName -IncludeCopyOnly:$IncludeCopyOnly -Last -DeviceType $DeviceType -WarningAction SilentlyContinue -IgnoreDiffBackup:$IgnoreDiffBackup
-            }
-
-            if (-not $lastbackup) {
-                Write-Message -Level Verbose -Message "No backups exist for this database."
-                # This code should never be executed as there is already a test for databases without backup in line 241.
-                continue
-            }
-
-            $totalSizeMB = ($lastbackup.TotalSize.Megabyte | Measure-Object -Sum).Sum
-            if ($MaxSize -and $MaxSize -lt $totalSizeMB) {
-                [PSCustomObject]@{
-                    SourceServer   = $source
-                    TestServer     = $destination
-                    Database       = $dbName
-                    FileExists     = $null
-                    Size           = [dbasize](($lastbackup.TotalSize | Measure-Object -Sum).Sum)
-                    RestoreResult  = "The backup size for $dbName ($totalSizeMB MB) exceeds the specified maximum size ($MaxSize MB)."
-                    DbccResult     = "Skipped"
-                    RestoreStart   = $null
-                    RestoreEnd     = $null
-                    RestoreElapsed = $null
-                    DbccMaxDop     = $null
-                    DbccStart      = $null
-                    DbccEnd        = $null
-                    DbccElapsed    = $null
-                    DbccOutput     = $null
-                    BackupDates    = [dbadatetime[]]($lastbackup.Start)
-                    BackupFiles    = $lastbackup.FullName
-                }
-                continue
-            }
-
-            $removearray = @()
-            if ($CopyFile) {
-                try {
-                    Write-Message -Level Verbose -Message "Gathering information for file copy."
-                    $removearray = @()
-
-                    foreach ($backup in $lastbackup) {
-                        foreach ($file in $backup.Path) {
-                            $filename = Split-Path -Path $file -Leaf
-                            Write-Message -Level Verbose -Message "Processing $filename."
-
-                            $sourcefile = Join-AdminUnc -servername $instance.ComputerName -filepath $file
-
-                            if (-not $Destination.IsLocalHost) {
-                                $remotedestdirectory = Join-AdminUnc -servername $Destination.ComputerName -filepath $copyPath
-                            } else {
-                                $remotedestdirectory = $copyPath
-                            }
-
-                            $remotedestfile = "$remotedestdirectory\$filename"
-                            $localdestfile = "$copyPath\$filename"
-                            Write-Message -Level Verbose -Message "Destination directory is $destdirectory."
-                            Write-Message -Level Verbose -Message "Destination filename is $remotedestfile."
-
-                            try {
-                                Write-Message -Level Verbose -Message "Copying $sourcefile to $remotedestfile."
-                                Copy-Item -Path $sourcefile -Destination $remotedestfile -ErrorAction Stop
-                                $backup.Path = $backup.Path.Replace($file, $localdestfile)
-                                $backup.FullName = $backup.Path.Replace($file, $localdestfile)
-                                $removearray += $remotedestfile
-                            } catch {
-                                $backup.Path = $backup.Path.Replace($file, $sourcefile)
-                                $backup.FullName = $backup.Path.Replace($file, $sourcefile)
-                            }
+                    if ($CopyPath) {
+                        if ($CopyPath.StartsWith("\\") -eq $false -and $sourcerealname -ne $destrealname) {
+                            Stop-Function -Message "CopyFolder must be a network share if the source and destination servers are not the same." -Continue
                         }
                     }
-                    $copysuccess = $true
-                } catch {
-                    Write-Message -Level Warning -Message "Failed to copy backups for $dbName on $instance - $_."
-                    $copysuccess = $false
                 }
-            }
 
-            $fileexists = $true
-            $skipRestoreResult = $null
-            $skipDbccResult = $null
-
-            if (-not $copysuccess) {
-                Write-Message -Level Verbose -Message "Failed to copy backups."
-                $lastbackup = @{
-                    Path = "Failed to copy backups"
+                if ($DataDirectory) {
+                    if (-not (Test-DbaPath -SqlInstance $destserver -Path $DataDirectory)) {
+                        $serviceAccount = $destserver.ServiceAccount
+                        Stop-Function -Message "Can't access $DataDirectory Please check if $serviceAccount has permissions." -Continue
+                    }
+                    $effectiveDataDirectory = $DataDirectory
+                } else {
+                    $effectiveDataDirectory = Get-SqlDefaultPaths -SqlInstance $destserver -FileType mdf
                 }
-                $fileexists = $false
-                $skipRestoreResult = "Skipped"
-                $skipDbccResult = "Skipped"
-            } elseif (-not ($lastbackup | Where-Object { $_.type -eq "Full" })) {
-                Write-Message -Level Verbose -Message "No full backup returned from lastbackup."
-                $lastbackup = @{
-                    Path = "Not found"
-                }
-                $fileexists = $false
-                $skipRestoreResult = "Skipped"
-                $skipDbccResult = "Skipped"
-            } elseif ($source -ne $destination -and $lastbackup[0].Path.StartsWith("\\") -eq $false -and $lastbackup[0].Path -notlike "http*" -and $lastbackup[0].Path -notlike "s3*" -and -not $CopyFile) {
-                Write-Message -Level Verbose -Message "Path not UNC or cloud storage and source does not match destination. Use -CopyFile to move the backup file."
-                $fileexists = "Skipped"
-                $skipRestoreResult = "Restore not located on shared location"
-                $skipDbccResult = "Skipped"
-            } elseif (($lastbackup[0].Path | ForEach-Object { Test-DbaPath -SqlInstance $destserver -Path $_ }) -eq $false) {
-                Write-Message -Level Verbose -Message "SQL Server cannot find backup."
-                $fileexists = $false
-                $skipRestoreResult = "Skipped"
-                $skipDbccResult = "Skipped"
-            }
 
-            if (-not $skipRestoreResult -and ($lastbackup[0].Path -like "http*" -or $lastbackup[0].Path -like "s3*")) {
-                Write-Message -Level Verbose -Message "Looking good."
+                if ($LogDirectory) {
+                    if (-not (Test-DbaPath -SqlInstance $destserver -Path $LogDirectory)) {
+                        $serviceAccount = $destserver.ServiceAccount
+                        Stop-Function -Message "$Destination can't access its local directory $LogDirectory. Please check if $serviceAccount has permissions." -Continue
+                    }
+                    $effectiveLogDirectory = $LogDirectory
+                } else {
+                    $effectiveLogDirectory = Get-SqlDefaultPaths -SqlInstance $destserver -FileType ldf
+                }
+
+                if ((Test-Bound -ParameterName StorageCredential) -and (Test-Bound -ParameterName CopyFile)) {
+                    Stop-Function -Message "Cannot use CopyFile with cloud storage backups (Azure/S3)." -Continue
+                }
+
+                Write-Message -Level Verbose -Message "Getting recent backup history for $dbName on $instance."
+
+                if (Test-Bound "IgnoreLogBackup") {
+                    Write-Message -Level Verbose -Message "Skipping Log backups as requested."
+                    $lastbackup = @()
+                    $lastbackup += $full = Get-DbaDbBackupHistory -SqlInstance $sourceserver -Database $dbName -IncludeCopyOnly:$IncludeCopyOnly -LastFull -DeviceType $DeviceType -WarningAction SilentlyContinue
+                    if (-not (Test-Bound "IgnoreDiffBackup")) {
+                        $diff = Get-DbaDbBackupHistory -SqlInstance $sourceserver -Database $dbName -IncludeCopyOnly:$IncludeCopyOnly -LastDiff -DeviceType $DeviceType -WarningAction SilentlyContinue
+                    }
+                    if ($full.start -le $diff.start) {
+                        $lastbackup += $diff
+                    }
+                } else {
+                    $lastbackup = Get-DbaDbBackupHistory -SqlInstance $sourceserver -Database $dbName -IncludeCopyOnly:$IncludeCopyOnly -Last -DeviceType $DeviceType -WarningAction SilentlyContinue -IgnoreDiffBackup:$IgnoreDiffBackup
+                }
+
+                if (-not $lastbackup) {
+                    Write-Message -Level Verbose -Message "No backups exist for this database."
+                    # This code should never be executed as there is already a test for databases without backup in line 241.
+                    continue
+                }
+
+                $totalSizeMB = ($lastbackup.TotalSize.Megabyte | Measure-Object -Sum).Sum
+                if ($MaxSize -and $MaxSize -lt $totalSizeMB) {
+                    [PSCustomObject]@{
+                        SourceServer   = $source
+                        TestServer     = $destination
+                        Database       = $dbName
+                        FileExists     = $null
+                        Size           = [dbasize](($lastbackup.TotalSize | Measure-Object -Sum).Sum)
+                        RestoreResult  = "The backup size for $dbName ($totalSizeMB MB) exceeds the specified maximum size ($MaxSize MB)."
+                        DbccResult     = "Skipped"
+                        RestoreStart   = $null
+                        RestoreEnd     = $null
+                        RestoreElapsed = $null
+                        DbccMaxDop     = $null
+                        DbccStart      = $null
+                        DbccEnd        = $null
+                        DbccElapsed    = $null
+                        DbccOutput     = $null
+                        BackupDates    = [dbadatetime[]]($lastbackup.Start)
+                        BackupFiles    = $lastbackup.FullName
+                    }
+                    continue
+                }
+
+                $removearray = @()
+                if ($CopyFile) {
+                    try {
+                        Write-Message -Level Verbose -Message "Gathering information for file copy."
+                        $removearray = @()
+                        $stagedCopies = @{ }
+
+                        foreach ($backup in $lastbackup) {
+                            foreach ($file in $backup.Path) {
+                                $filename = Split-Path -Path $file -Leaf
+                                Write-Message -Level Verbose -Message "Processing $filename."
+
+                                $sourcefile = Join-AdminUnc -servername $instance.ComputerName -filepath $file
+
+                                # Backups appended to one file, a full backup and its log backups, all refer to that file. It is
+                                # copied once, and each backup reads its own position from the copy.
+                                if ($stagedCopies.ContainsKey($file)) {
+                                    Write-Message -Level Verbose -Message "$sourcefile is already copied to $($stagedCopies[$file])."
+                                    $backup.Path = $backup.Path.Replace($file, $stagedCopies[$file])
+                                    $backup.FullName = $backup.Path.Replace($file, $stagedCopies[$file])
+                                    continue
+                                }
+
+                                if (-not $Destination.IsLocalHost) {
+                                    $remotedestdirectory = Join-AdminUnc -servername $Destination.ComputerName -filepath $copyPath
+                                } else {
+                                    $remotedestdirectory = $copyPath
+                                }
+
+                                # The files of all databases go to the same folder, and the restores only start when all of them
+                                # are there. Backup files of two databases, or of one database in two folders, can have the same
+                                # name, and the second copy replaced the first: a database was restored from the backup of another,
+                                # or the removal of one copy took the file of another database. So every copy gets a name of its
+                                # own.
+                                $copyNumber++
+                                $stagedFilename = "$copyToken-$copyNumber-$filename"
+                                $remotedestfile = "$remotedestdirectory\$stagedFilename"
+                                $localdestfile = "$copyPath\$stagedFilename"
+                                Write-Message -Level Verbose -Message "Destination directory is $destdirectory."
+                                Write-Message -Level Verbose -Message "Destination filename is $remotedestfile."
+
+                                try {
+                                    Write-Message -Level Verbose -Message "Copying $sourcefile to $remotedestfile."
+                                    Copy-Item -Path $sourcefile -Destination $remotedestfile -ErrorAction Stop
+                                    $backup.Path = $backup.Path.Replace($file, $localdestfile)
+                                    $backup.FullName = $backup.Path.Replace($file, $localdestfile)
+                                    $removearray += $remotedestfile
+                                    $stagedBackupFiles[$remotedestfile] = $true
+                                    $stagedCopies[$file] = $localdestfile
+                                } catch {
+                                    $backup.Path = $backup.Path.Replace($file, $sourcefile)
+                                    $backup.FullName = $backup.Path.Replace($file, $sourcefile)
+                                }
+                            }
+                        }
+                        $copysuccess = $true
+                    } catch {
+                        Write-Message -Level Warning -Message "Failed to copy backups for $dbName on $instance - $_."
+                        $copysuccess = $false
+                    }
+                }
+
                 $fileexists = $true
+                $skipRestoreResult = $null
+                $skipDbccResult = $null
+                # The files of the full backup. A striped backup has several, and the restore needs every one of them.
+                $fullBackupFiles = @($lastbackup[0].Path)
+                # A backup at a URL is in S3 or Azure Blob Storage, where every instance with the credential reads it. Test-DbaPath
+                # asks the instance for a file on its disks and answers "not found" for every URL, so a backup at a URL skips that
+                # check. The restore below shows whether the instance can read it.
+                $isUrlBackup = $fullBackupFiles[0] -like "http*" -or $fullBackupFiles[0] -like "s3*"
+
+                if (-not $copysuccess) {
+                    Write-Message -Level Verbose -Message "Failed to copy backups."
+                    $lastbackup = @{
+                        Path = "Failed to copy backups"
+                    }
+                    $fileexists = $false
+                    $skipRestoreResult = "Skipped"
+                    $skipDbccResult = "Skipped"
+                } elseif (-not ($lastbackup | Where-Object { $_.type -eq "Full" })) {
+                    Write-Message -Level Verbose -Message "No full backup returned from lastbackup."
+                    $lastbackup = @{
+                        Path = "Not found"
+                    }
+                    $fileexists = $false
+                    $skipRestoreResult = "Skipped"
+                    $skipDbccResult = "Skipped"
+                } elseif ($source -ne $destination -and $lastbackup[0].Path.StartsWith("\\") -eq $false -and -not $isUrlBackup -and -not $CopyFile) {
+                    Write-Message -Level Verbose -Message "Path not UNC or cloud storage and source does not match destination. Use -CopyFile to move the backup file."
+                    $fileexists = "Skipped"
+                    $skipRestoreResult = "Restore not located on shared location"
+                    $skipDbccResult = "Skipped"
+                } elseif (-not $isUrlBackup -and @($fullBackupFiles | ForEach-Object { Test-DbaPath -SqlInstance $destserver -Path $PSItem }) -contains $false) {
+                    # One answer per file. -eq would filter the answers of a striped backup instead of comparing them, and a
+                    # backup with one of two files missing would go on to the restore.
+                    Write-Message -Level Verbose -Message "SQL Server cannot find backup."
+                    $fileexists = $false
+                    $skipRestoreResult = "Skipped"
+                    $skipDbccResult = "Skipped"
+                }
+
+                $null = $workItems.Add(@{
+                        DbName                    = $dbName
+                        LastBackup                = $lastbackup
+                        Source                    = $source
+                        DestServer                = $destserver
+                        DestinationName           = $destination
+                        DestinationCredential     = $DestinationSqlCredential
+                        FileExists                = $fileexists
+                        SkipRestoreResult         = $skipRestoreResult
+                        SkipDbccResult            = $skipDbccResult
+                        TrustDbBackupHistory      = $true
+                        IgnoreDiffBackupInRestore = $false
+                        RemoveArray               = $removearray
+                        EffectiveDataDirectory    = $effectiveDataDirectory
+                        EffectiveLogDirectory     = $effectiveLogDirectory
+                    })
             }
 
-            $null = $workItems.Add(@{
-                    DbName                    = $dbName
-                    LastBackup                = $lastbackup
-                    Source                    = $source
-                    DestServer                = $destserver
-                    DestinationName           = $destination
-                    DestinationCredential     = $DestinationSqlCredential
-                    FileExists                = $fileexists
-                    SkipRestoreResult         = $skipRestoreResult
-                    SkipDbccResult            = $skipDbccResult
-                    TrustDbBackupHistory      = $true
-                    IgnoreDiffBackupInRestore = $false
-                    RemoveArray               = $removearray
-                    EffectiveDataDirectory    = $effectiveDataDirectory
-                    EffectiveLogDirectory     = $effectiveLogDirectory
-                })
-        }
-
-        # Shared restore loop - processes work items from both -Path and -InputObject paths
-        foreach ($workItem in $workItems) {
-            $dbName = $workItem.DbName
-            $lastbackup = $workItem.LastBackup
-            $source = $workItem.Source
-            $destserver = $workItem.DestServer
-            $destinationName = $workItem.DestinationName
-            $fileexists = $workItem.FileExists
-            $ogdbname = $dbName
-            $prefixedDbName = "$prefix$dbName"
-
-            $restoreresult = $null
-            $dbccresult = $null
-            $success = $null
-            $errormsg = $null
-            $dbccElapsed = $restoreElapsed = $startRestore = $endRestore = $startDbcc = $endDbcc = $dbccOutput = $null
-
-            if ($workItem.SkipRestoreResult) {
-                $success = $workItem.SkipRestoreResult
-                $dbccresult = $workItem.SkipDbccResult
-            } else {
-                $destdb = $destserver.Databases[$prefixedDbName]
-
-                if ($destdb) {
-                    Stop-Function -Message "$prefixedDbName already exists on $destinationName - skipping." -Continue
-                }
-
-                if ($Pscmdlet.ShouldProcess($destinationName, "Restoring $ogdbname as $prefixedDbName.")) {
-                    Write-Message -Level Verbose -Message "Performing restore."
-                    $startRestore = Get-Date
+            # Removes the backup files that -CopyFile copied for a work item. The restore loop calls it also when the restore is
+            # skipped: a striped backup with a missing file, for example, has its other files copied before the check for the
+            # missing one, and they stayed on the destination.
+            $removeCopiedBackupFiles = {
+                param (
+                    $CopiedWorkItem
+                )
+                if ($CopiedWorkItem.RemoveArray) {
+                    Write-Message -Level Verbose -Message "Removing copied backup file from $($CopiedWorkItem.DestinationName)."
                     try {
-                        if ($ReuseSourceFolderStructure) {
-                            $restoreSplat = @{
-                                SqlInstance                = $destserver
-                                RestoredDatabaseNamePrefix = $prefix
-                                DestinationFilePrefix      = $Prefix
-                                IgnoreLogBackup            = $IgnoreLogBackup
-                                StorageCredential          = $StorageCredential
-                                ReuseSourceFolderStructure = $true
-                                EnableException            = $true
-                            }
-                        } else {
-                            $restoreSplat = @{
-                                SqlInstance                = $destserver
-                                RestoredDatabaseNamePrefix = $prefix
-                                DestinationFilePrefix      = $Prefix
-                                DestinationDataDirectory   = $workItem.EffectiveDataDirectory
-                                DestinationLogDirectory    = $workItem.EffectiveLogDirectory
-                                IgnoreLogBackup            = $IgnoreLogBackup
-                                StorageCredential          = $StorageCredential
-                                EnableException            = $true
-                            }
-                        }
-
-                        if ($workItem.TrustDbBackupHistory) {
-                            $restoreSplat.Add("TrustDbBackupHistory", $true)
-                        }
-                        if (Test-Bound "MaxTransferSize") {
-                            $restoreSplat.Add("MaxTransferSize", $MaxTransferSize)
-                        }
-                        if (Test-Bound "BufferCount") {
-                            $restoreSplat.Add("BufferCount", $BufferCount)
-                        }
-                        if (Test-Bound "FileStreamDirectory") {
-                            $restoreSplat.Add("DestinationFileStreamDirectory", $FileStreamDirectory)
-                        }
-                        if (Test-Bound "Checksum") {
-                            $restoreSplat.Add("Checksum", $Checksum)
-                        }
-                        if ($workItem.IgnoreDiffBackupInRestore) {
-                            $restoreSplat.Add("IgnoreDiffBackup", $true)
-                        }
-
-                        if ($verifyonly) {
-                            $restoreresult = $lastbackup | Restore-DbaDatabase @restoreSplat -VerifyOnly
-                        } else {
-                            $restoreresult = $lastbackup | Restore-DbaDatabase @restoreSplat
-                            Write-Message -Level Verbose -Message " Restore-DbaDatabase -SqlInstance $destserver -RestoredDatabaseNamePrefix $prefix -DestinationFilePrefix $Prefix -DestinationDataDirectory $($workItem.EffectiveDataDirectory) -DestinationLogDirectory $($workItem.EffectiveLogDirectory) -IgnoreLogBackup:$IgnoreLogBackup -StorageCredential $StorageCredential -TrustDbBackupHistory:$($workItem.TrustDbBackupHistory)"
-                        }
+                        $CopiedWorkItem.RemoveArray | Remove-Item -ErrorAction Stop
                     } catch {
-                        $errormsg = Get-ErrorMessage -Record $_
+                        Write-Message -Level Warning -Message $_ -ErrorRecord $_ -Target $CopiedWorkItem.Source
                     }
-
-                    $endRestore = Get-Date
-                    $restorets = New-TimeSpan -Start $startRestore -End $endRestore
-                    $ts = [timespan]::fromseconds($restorets.TotalSeconds)
-                    $restoreElapsed = "{0:HH:mm:ss}" -f ([datetime]$ts.Ticks)
-
-                    if ($restoreresult.RestoreComplete -eq $true) {
-                        $success = "Success"
-                    } elseif ($errormsg) {
-                        $success = $errormsg
-                    } else {
-                        $success = "Failure"
+                    # Removed or not, the finally at the end of the loops does not try these files again.
+                    foreach ($copiedFile in $CopiedWorkItem.RemoveArray) {
+                        $stagedBackupFiles.Remove($copiedFile)
                     }
                 }
+            }
 
-                $destserver = Connect-DbaInstance -SqlInstance $destinationName -SqlCredential $workItem.DestinationCredential
+            # Shared restore loop - processes work items from both -Path and -InputObject paths
+            foreach ($workItem in $workItems) {
+                $dbName = $workItem.DbName
+                $lastbackup = $workItem.LastBackup
+                $source = $workItem.Source
+                $destserver = $workItem.DestServer
+                $destinationName = $workItem.DestinationName
+                $fileexists = $workItem.FileExists
+                $ogdbname = $dbName
+                $prefixedDbName = "$prefix$dbName"
 
-                if (-not $NoCheck -and -not $VerifyOnly) {
-                    # shouldprocess is taken care of in Start-DbccCheck
-                    if ($ogdbname -eq "master") {
-                        $dbccresult = "DBCC CHECKDB skipped for restored master ($prefixedDbName) database. The master database cannot be copied off of a server and have a successful DBCC CHECKDB. See https://www.itprotoday.com/my-master-database-really-corrupt for more information."
-                    } else {
-                        if ($success -eq "Success") {
-                            Write-Message -Level Verbose -Message "Starting DBCC."
+                $restoreresult = $null
+                $dbccresult = $null
+                $success = $null
+                $errormsg = $null
+                $dbccElapsed = $restoreElapsed = $startRestore = $endRestore = $startDbcc = $endDbcc = $dbccOutput = $null
 
-                            $startDbcc = Get-Date
-                            $dbccCheckResult = Start-DbccCheck -Server $destserver -DbName $prefixedDbName -MaxDop $MaxDop -DetailedOutput 3>$null
-                            $dbccresult = $dbccCheckResult.Status
-                            $dbccOutput = $dbccCheckResult.Output
-                            $endDbcc = Get-Date
+                if ($workItem.SkipRestoreResult) {
+                    $success = $workItem.SkipRestoreResult
+                    $dbccresult = $workItem.SkipDbccResult
+                } else {
+                    $destdb = $destserver.Databases[$prefixedDbName]
 
-                            $dbccts = New-TimeSpan -Start $startDbcc -End $endDbcc
-                            $ts = [timespan]::fromseconds($dbccts.TotalSeconds)
-                            $dbccElapsed = "{0:HH:mm:ss}" -f ([datetime]$ts.Ticks)
-                        } else {
-                            $dbccresult = "Skipped"
-                        }
+                    if ($destdb) {
+                        & $removeCopiedBackupFiles $workItem
+                        Stop-Function -Message "$prefixedDbName already exists on $destinationName - skipping." -Continue
                     }
-                }
 
-                if ($VerifyOnly) {
-                    $dbccresult = "Skipped"
-                }
-
-                if (-not $NoDrop -and $null -ne $destserver.Databases[$prefixedDbName]) {
-                    if ($PSCmdlet.ShouldProcess($prefixedDbName, "Dropping Database $prefixedDbName on $destinationName")) {
-                        Write-Message -Level Verbose -Message "Dropping database."
-
-                        ## Drop the database
+                    if ($Pscmdlet.ShouldProcess($destinationName, "Restoring $ogdbname as $prefixedDbName.")) {
+                        Write-Message -Level Verbose -Message "Performing restore."
+                        $startRestore = Get-Date
                         try {
-                            #Variable $removeresult marked as unused by PSScriptAnalyzer replace with $null to catch output
-                            $null = Remove-DbaDatabase -SqlInstance $destserver -Database $prefixedDbName -Confirm:$false
-                            Write-Message -Level Verbose -Message "Dropped $prefixedDbName Database on $destinationName."
+                            if ($ReuseSourceFolderStructure) {
+                                $restoreSplat = @{
+                                    SqlInstance                = $destserver
+                                    RestoredDatabaseNamePrefix = $prefix
+                                    DestinationFilePrefix      = $Prefix
+                                    IgnoreLogBackup            = $IgnoreLogBackup
+                                    StorageCredential          = $StorageCredential
+                                    ReuseSourceFolderStructure = $true
+                                    EnableException            = $true
+                                }
+                            } else {
+                                $restoreSplat = @{
+                                    SqlInstance                = $destserver
+                                    RestoredDatabaseNamePrefix = $prefix
+                                    DestinationFilePrefix      = $Prefix
+                                    DestinationDataDirectory   = $workItem.EffectiveDataDirectory
+                                    DestinationLogDirectory    = $workItem.EffectiveLogDirectory
+                                    IgnoreLogBackup            = $IgnoreLogBackup
+                                    StorageCredential          = $StorageCredential
+                                    EnableException            = $true
+                                }
+                            }
+
+                            if ($workItem.TrustDbBackupHistory) {
+                                $restoreSplat.Add("TrustDbBackupHistory", $true)
+                            }
+                            if (Test-Bound "MaxTransferSize") {
+                                $restoreSplat.Add("MaxTransferSize", $MaxTransferSize)
+                            }
+                            if (Test-Bound "BufferCount") {
+                                $restoreSplat.Add("BufferCount", $BufferCount)
+                            }
+                            if (Test-Bound "FileStreamDirectory") {
+                                $restoreSplat.Add("DestinationFileStreamDirectory", $FileStreamDirectory)
+                            }
+                            if (Test-Bound "Checksum") {
+                                $restoreSplat.Add("Checksum", $Checksum)
+                            }
+                            if ($workItem.IgnoreDiffBackupInRestore) {
+                                $restoreSplat.Add("IgnoreDiffBackup", $true)
+                            }
+
+                            if ($verifyonly) {
+                                $restoreresult = $lastbackup | Restore-DbaDatabase @restoreSplat -VerifyOnly
+                            } else {
+                                $restoreresult = $lastbackup | Restore-DbaDatabase @restoreSplat
+                                Write-Message -Level Verbose -Message " Restore-DbaDatabase -SqlInstance $destserver -RestoredDatabaseNamePrefix $prefix -DestinationFilePrefix $Prefix -DestinationDataDirectory $($workItem.EffectiveDataDirectory) -DestinationLogDirectory $($workItem.EffectiveLogDirectory) -IgnoreLogBackup:$IgnoreLogBackup -StorageCredential $StorageCredential -TrustDbBackupHistory:$($workItem.TrustDbBackupHistory)"
+                            }
                         } catch {
-                            $destserver.Databases.Refresh()
-                            if ($destserver.Databases[$prefixedDbName]) {
-                                Write-Message -Level Warning -Message "Failed to Drop database $prefixedDbName on $destinationName."
+                            $errormsg = Get-ErrorMessage -Record $_
+                        }
+
+                        $endRestore = Get-Date
+                        $restorets = New-TimeSpan -Start $startRestore -End $endRestore
+                        $ts = [timespan]::fromseconds($restorets.TotalSeconds)
+                        $restoreElapsed = "{0:HH:mm:ss}" -f ([datetime]$ts.Ticks)
+
+                        if ($restoreresult.RestoreComplete -eq $true) {
+                            $success = "Success"
+                        } elseif ($errormsg) {
+                            $success = $errormsg
+                        } else {
+                            $success = "Failure"
+                        }
+                    }
+
+                    $destserver = Connect-DbaInstance -SqlInstance $destinationName -SqlCredential $workItem.DestinationCredential
+
+                    if (-not $NoCheck -and -not $VerifyOnly) {
+                        # shouldprocess is taken care of in Start-DbccCheck
+                        if ($ogdbname -eq "master") {
+                            $dbccresult = "DBCC CHECKDB skipped for restored master ($prefixedDbName) database. The master database cannot be copied off of a server and have a successful DBCC CHECKDB. See https://www.itprotoday.com/my-master-database-really-corrupt for more information."
+                        } else {
+                            if ($success -eq "Success") {
+                                Write-Message -Level Verbose -Message "Starting DBCC."
+
+                                $startDbcc = Get-Date
+                                $dbccCheckResult = Start-DbccCheck -Server $destserver -DbName $prefixedDbName -MaxDop $MaxDop -DetailedOutput 3>$null
+                                $dbccresult = $dbccCheckResult.Status
+                                $dbccOutput = $dbccCheckResult.Output
+                                $endDbcc = Get-Date
+
+                                $dbccts = New-TimeSpan -Start $startDbcc -End $endDbcc
+                                $ts = [timespan]::fromseconds($dbccts.TotalSeconds)
+                                $dbccElapsed = "{0:HH:mm:ss}" -f ([datetime]$ts.Ticks)
+                            } else {
+                                $dbccresult = "Skipped"
                             }
                         }
                     }
-                }
 
-                #Cleanup BackupFiles if -CopyFile and backup was moved to destination
+                    if ($VerifyOnly) {
+                        $dbccresult = "Skipped"
+                    }
 
-                $destserver.Databases.Refresh()
-                if ($destserver.Databases[$prefixedDbName] -and -not $NoDrop) {
-                    Write-Message -Level Warning -Message "$prefixedDbName was not dropped."
-                }
+                    if (-not $NoDrop -and $null -ne $destserver.Databases[$prefixedDbName]) {
+                        if ($PSCmdlet.ShouldProcess($prefixedDbName, "Dropping Database $prefixedDbName on $destinationName")) {
+                            Write-Message -Level Verbose -Message "Dropping database."
 
-                if ($workItem.RemoveArray) {
-                    Write-Message -Level Verbose -Message "Removing copied backup file from $destinationName."
-                    try {
-                        $workItem.RemoveArray | Remove-Item -ErrorAction Stop
-                    } catch {
-                        Write-Message -Level Warning -Message $_ -ErrorRecord $_ -Target $workItem.Source
+                            ## Drop the database
+                            try {
+                                #Variable $removeresult marked as unused by PSScriptAnalyzer replace with $null to catch output
+                                $null = Remove-DbaDatabase -SqlInstance $destserver -Database $prefixedDbName -Confirm:$false
+                                Write-Message -Level Verbose -Message "Dropped $prefixedDbName Database on $destinationName."
+                            } catch {
+                                $destserver.Databases.Refresh()
+                                if ($destserver.Databases[$prefixedDbName]) {
+                                    Write-Message -Level Warning -Message "Failed to Drop database $prefixedDbName on $destinationName."
+                                }
+                            }
+                        }
+                    }
+
+                    #Cleanup BackupFiles if -CopyFile and backup was moved to destination
+
+                    $destserver.Databases.Refresh()
+                    if ($destserver.Databases[$prefixedDbName] -and -not $NoDrop) {
+                        Write-Message -Level Warning -Message "$prefixedDbName was not dropped."
                     }
                 }
-            }
 
-            if ($Pscmdlet.ShouldProcess("console", "Showing results")) {
-                [PSCustomObject]@{
-                    SourceServer   = $source
-                    TestServer     = $destinationName
-                    Database       = $ogdbname
-                    FileExists     = $fileexists
-                    Size           = [dbasize](($lastbackup.TotalSize | Measure-Object -Sum).Sum)
-                    RestoreResult  = $success
-                    DbccResult     = $dbccresult
-                    RestoreStart   = [dbadatetime]$startRestore
-                    RestoreEnd     = [dbadatetime]$endRestore
-                    RestoreElapsed = $restoreElapsed
-                    DbccMaxDop     = [int]$MaxDop
-                    DbccStart      = [dbadatetime]$startDbcc
-                    DbccEnd        = [dbadatetime]$endDbcc
-                    DbccElapsed    = $dbccElapsed
-                    DbccOutput     = $dbccOutput
-                    BackupDates    = [dbadatetime[]]($lastbackup.Start)
-                    BackupFiles    = $lastbackup.FullName
+                # Also when the restore was skipped.
+                & $removeCopiedBackupFiles $workItem
+
+                if ($Pscmdlet.ShouldProcess("console", "Showing results")) {
+                    [PSCustomObject]@{
+                        SourceServer   = $source
+                        TestServer     = $destinationName
+                        Database       = $ogdbname
+                        FileExists     = $fileexists
+                        Size           = [dbasize](($lastbackup.TotalSize | Measure-Object -Sum).Sum)
+                        RestoreResult  = $success
+                        DbccResult     = $dbccresult
+                        RestoreStart   = [dbadatetime]$startRestore
+                        RestoreEnd     = [dbadatetime]$endRestore
+                        RestoreElapsed = $restoreElapsed
+                        DbccMaxDop     = [int]$MaxDop
+                        DbccStart      = [dbadatetime]$startDbcc
+                        DbccEnd        = [dbadatetime]$endDbcc
+                        DbccElapsed    = $dbccElapsed
+                        DbccOutput     = $dbccOutput
+                        BackupDates    = [dbadatetime[]]($lastbackup.Start)
+                        BackupFiles    = $lastbackup.FullName
+                    }
+                }
+
+                if ($Wait) {
+                    Write-Message -Level Verbose -Message "Waiting $Wait seconds before processing next database."
+                    Start-Sleep -Seconds $Wait
                 }
             }
-
-            if ($Wait) {
-                Write-Message -Level Verbose -Message "Waiting $Wait seconds before processing next database."
-                Start-Sleep -Seconds $Wait
+        } finally {
+            # Each run gives its copies names of their own, so the next run never overwrites a copy left behind: without this
+            # removal every stopped run left another full copy of the backups in the folder.
+            foreach ($stagedBackupFile in @($stagedBackupFiles.Keys)) {
+                try {
+                    Remove-Item -LiteralPath $stagedBackupFile -ErrorAction Stop
+                } catch {
+                    Write-Message -Level Warning -Message "Failed to remove the copied backup file $stagedBackupFile - $_"
+                }
             }
+            $stagedBackupFiles.Clear()
         }
     }
 }
