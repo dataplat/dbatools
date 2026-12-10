@@ -251,9 +251,25 @@ END
                 } while ($cleanupError -and $restoreAttempt -lt 3)
             }
 
-            $failureMessage = "Failed to drop database $db on $server"
+            $splatStop = @{
+                Message     = "Failed to drop database $db on $server"
+                ErrorRecord = $dropError
+                # The target is the name, not the SMO object: the logging runspace writes the target to the error log, and for a database object
+                # it reads the whole object tree over a connection of its own, which sits in the database that could not be dropped.
+                Target      = $db.Name
+                Continue    = $true
+            }
             if ($cleanupError) {
-                $failureMessage = "$failureMessage. Could not set it back to $userAccessBefore either: $(Get-ErrorMessage -Record $cleanupError)"
+                # Stop-Function builds the exception it throws with -EnableException from the drop error alone, so a caller that catches it would
+                # not learn that the database stays in SINGLE_USER. This exception names both failures. Its message is also the one the warning
+                # shows after the message above, so neither failure is named twice. It has no inner exception, because the message transform of
+                # the module replaces an exception by the first SqlException among its inner exceptions, which would be the drop error again.
+                # The two errors are in its Data instead.
+                $combinedMessage = "$(Get-ErrorMessage -Record $dropError) Could not set it back to $userAccessBefore either, so it stays in SINGLE_USER: $(Get-ErrorMessage -Record $cleanupError)"
+                $combinedException = New-Object System.Exception -ArgumentList $combinedMessage
+                $combinedException.Data["DropError"] = $dropError.Exception
+                $combinedException.Data["CleanupError"] = $cleanupError.Exception
+                $splatStop.Exception = $combinedException
             }
 
             [PSCustomObject]@{
@@ -264,9 +280,7 @@ END
                 Status       = (Get-ErrorMessage -Record $dropError)
             }
 
-            # The target is the name, not the SMO object: the logging runspace writes the target to the error log, and for a database object
-            # it reads the whole object tree over a connection of its own, which sits in the database that could not be dropped.
-            Stop-Function -Message $failureMessage -ErrorRecord $dropError -Target $db.Name -Continue
+            Stop-Function @splatStop
         }
     }
 }

@@ -83,10 +83,26 @@ Describe $CommandName -Tag IntegrationTests {
                 Database    = $dbName
             }
             $dbInfo = Get-DbaDatabase @splatDbInfo
-            $snapshotFile = Join-Path -Path (Split-Path -Path $dbInfo.PrimaryFilePath) -ChildPath "$snapshotName.ss"
+            # The snapshot file goes to the data directory of the instance, which its service account can write to. The path is built with the
+            # separator of the instance, not of the machine that runs the tests: Join-Path on Linux would join D:\SQLData with a slash.
+            $dataPath = (Get-DbaDefaultPath -SqlInstance $TestConfig.InstanceSingle).Data.TrimEnd("\", "/")
+            $pathSeparator = if ($dataPath.Contains("/") -and -not $dataPath.Contains("\")) { "/" } else { "\" }
+            $snapshotFile = "$dataPath$pathSeparator$snapshotName.ss"
             $logicalName = $dbInfo.FileGroups[0].Files[0].Name
             # A database that has a snapshot cannot be dropped, whatever method is tried.
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "CREATE DATABASE [$snapshotName] ON (NAME = [$logicalName], FILENAME = N'$snapshotFile') AS SNAPSHOT OF [$dbName]"
+
+            # A login that may alter and drop databases but not end the sessions of others, for the test of a cleanup that fails as well.
+            $limitedLoginName = "dbatoolsci_rmlimited_$(Get-Random)"
+            $limitedPassword = ConvertTo-SecureString -String "dbatools.IO$(Get-Random)!" -AsPlainText -Force
+            $limitedCredential = New-Object System.Management.Automation.PSCredential ($limitedLoginName, $limitedPassword)
+            $null = New-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $limitedLoginName -SecurePassword $limitedPassword
+            $splatLimitedRole = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                ServerRole  = "dbcreator"
+                Login       = $limitedLoginName
+            }
+            $null = Add-DbaServerRoleMember @splatLimitedRole
 
             # Prompts can only be answered on a console, so the tests that decline a method run the command in a child process and answer on its standard input.
             $childScript = Join-Path -Path $TestConfig.Temp -ChildPath "Remove-DbaDatabase-prompted-$(Get-Random).ps1"
@@ -103,7 +119,18 @@ Import-Module `$ModulePath
 if (`$env:DBATOOLSCI_USER) {
     `$splatRemove.SqlCredential = New-Object System.Management.Automation.PSCredential (`$env:DBATOOLSCI_USER, (ConvertTo-SecureString `$env:DBATOOLSCI_PASSWORD -AsPlainText -Force))
 }
-`$result = Remove-DbaDatabase @splatRemove
+if (`$env:DBATOOLSCI_ENABLEEXCEPTION) {
+    `$splatRemove.EnableException = `$true
+    try {
+        `$result = Remove-DbaDatabase @splatRemove
+    } catch {
+        "THROWN:`$(`$PSItem.Exception.Message)"
+        "DROPERROR:`$(`$PSItem.Exception.Data[`"DropError`"].Message)"
+        "CLEANUPERROR:`$(`$PSItem.Exception.Data[`"CleanupError`"].Message)"
+    }
+} else {
+    `$result = Remove-DbaDatabase @splatRemove
+}
 "STATUS:`$(`$result.Status)"
 "WARNING:`$childWarning"
 "@
@@ -111,16 +138,24 @@ if (`$env:DBATOOLSCI_USER) {
             $childModulePath = Join-Path -Path (Get-Module -Name dbatools | Where-Object ModuleType -eq "Script").ModuleBase -ChildPath "dbatools.psd1"
 
             function Start-PromptedRemove {
+                param(
+                    # The login the child connects with, instead of the one of the tests.
+                    [System.Management.Automation.PSCredential]$Credential = $TestConfig.SqlCred,
+                    [switch]$EnableException
+                )
                 $startInfo = New-Object System.Diagnostics.ProcessStartInfo
                 $startInfo.FileName = (Get-Process -Id $PID).Path
                 $startInfo.Arguments = "-NoProfile -NoLogo -ExecutionPolicy Bypass -File `"$childScript`" `"$childModulePath`" `"$($TestConfig.InstanceSingle)`" `"$dbName`""
                 $startInfo.UseShellExecute = $false
                 $startInfo.RedirectStandardInput = $true
                 $startInfo.RedirectStandardOutput = $true
-                if ($TestConfig.SqlCred) {
+                if ($Credential) {
                     # Only the child process gets the credential.
-                    $startInfo.EnvironmentVariables["DBATOOLSCI_USER"] = $TestConfig.SqlCred.UserName
-                    $startInfo.EnvironmentVariables["DBATOOLSCI_PASSWORD"] = $TestConfig.SqlCred.GetNetworkCredential().Password
+                    $startInfo.EnvironmentVariables["DBATOOLSCI_USER"] = $Credential.UserName
+                    $startInfo.EnvironmentVariables["DBATOOLSCI_PASSWORD"] = $Credential.GetNetworkCredential().Password
+                }
+                if ($EnableException) {
+                    $startInfo.EnvironmentVariables["DBATOOLSCI_ENABLEEXCEPTION"] = "1"
                 }
                 $process = [System.Diagnostics.Process]::Start($startInfo)
                 [PSCustomObject]@{
@@ -155,6 +190,7 @@ if (`$env:DBATOOLSCI_USER) {
             Remove-Item -Path $childScript -ErrorAction SilentlyContinue
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "IF DB_ID(N'$snapshotName') IS NOT NULL DROP DATABASE [$snapshotName]"
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "IF DB_ID(N'$dbName') IS NOT NULL BEGIN ALTER DATABASE [$dbName] SET MULTI_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$dbName] END"
+            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $limitedLoginName -ErrorAction SilentlyContinue
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
@@ -295,6 +331,53 @@ if (`$env:DBATOOLSCI_USER) {
             $childText | Should -Match "WARNING:.*Failed to drop database"
             $childText | Should -Not -Match "Could not set it back"
             $accessAfter | Should -Be "MULTI_USER"
+        }
+
+        It "Should name both failures in the exception when the user access cannot be given back either" {
+            # The child connects with the login that may alter and drop databases but not end the sessions of others, so the KILL of the
+            # cleanup finds no session to end. While the command waits at the second prompt, a session of the tests takes the only slot, so
+            # every attempt to give back the user access fails with error 5064. The T-SQL fallback and the SMO drop are declined, and the
+            # command stops with -EnableException.
+            $splatConnectionString = @{
+                SqlInstance         = $TestConfig.InstanceSingle
+                Credential          = $TestConfig.SqlCred
+                Database            = $dbName
+                NonPooledConnection = $true
+            }
+            $slotConnectionBuilder = New-Object Microsoft.Data.SqlClient.SqlConnectionStringBuilder (New-DbaConnectionString @splatConnectionString)
+            $slotConnectionBuilder["Connect Retry Count"] = 0
+            $slotConnection = New-Object Microsoft.Data.SqlClient.SqlConnection $slotConnectionBuilder.ConnectionString
+            $splatConnectionString.Database = "master"
+            $watchConnection = New-Object Microsoft.Data.SqlClient.SqlConnection (New-DbaConnectionString @splatConnectionString)
+            $watchCommand = $watchConnection.CreateCommand()
+            $watchCommand.CommandText = "SELECT user_access_desc FROM sys.databases WHERE name = N'$dbName'"
+            $child = Start-PromptedRemove -Credential $limitedCredential -EnableException
+            try {
+                $watchConnection.Open()
+                $child.Process.StandardInput.WriteLine("Y")
+                $deadline = (Get-Date).AddSeconds(120)
+                do {
+                    Start-Sleep -Milliseconds 250
+                    $accessAtPrompt = $watchCommand.ExecuteScalar()
+                } until ($accessAtPrompt -eq "SINGLE_USER" -or $child.Process.HasExited -or (Get-Date) -gt $deadline)
+                $accessAtPrompt | Should -Be "SINGLE_USER"
+                $slotConnection.Open()
+                # Decline the T-SQL fallback and the SMO drop.
+                $child.Process.StandardInput.WriteLine("N")
+                $child.Process.StandardInput.WriteLine("N")
+                $childText = Wait-PromptedRemove -Child $child
+                $accessAfter = $watchCommand.ExecuteScalar()
+            } finally {
+                Stop-PromptedRemove -Child $child
+                $slotConnection.Dispose()
+                $watchConnection.Dispose()
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "IF EXISTS (SELECT * FROM sys.databases WHERE name = N'$dbName' AND user_access_desc = 'SINGLE_USER') ALTER DATABASE [$dbName] SET MULTI_USER WITH ROLLBACK IMMEDIATE"
+            }
+            $accessAfter | Should -Be "SINGLE_USER"
+            # The drop failure and the failure to give back the user access, in the message and in the Data of the exception.
+            $childText | Should -Match "THROWN:.*snapshot.*Could not set it back to MULTI_USER either, so it stays in SINGLE_USER:.*single-user mode"
+            $childText | Should -Match "DROPERROR:.*Kill database failed"
+            $childText | Should -Match "CLEANUPERROR:.*single-user mode"
         }
     }
 }
