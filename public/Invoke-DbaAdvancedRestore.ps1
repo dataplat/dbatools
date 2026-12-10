@@ -632,12 +632,27 @@ function Invoke-DbaAdvancedRestore {
                                 }
                             }
                         } catch {
+                            $restoreError = $_
                             Write-Message -Level Verbose -Message "Failed to restore $database"
                             $restoreComplete = $False
-                            $ExitError = $_.Exception.InnerException
+                            $ExitError = $restoreError.Exception.InnerException
+                            # A failed batch does not undo its EXECUTE AS LOGIN, so the connection would go on as that login,
+                            # which may not be allowed to give the database its access mode back in the finally below. The
+                            # login is checked rather than $executeAsLogin, which is only set for the first backup file,
+                            # while the impersonation it started lasts for the backup files after it.
+                            if ($ExecuteAs -ne "") {
+                                try {
+                                    $loginContext = $server.ConnectionContext.ExecuteWithResults("SELECT SUSER_SNAME() AS CurrentLogin, ORIGINAL_LOGIN() AS OriginalLogin").Tables[0].Rows[0]
+                                    if ($loginContext.CurrentLogin -eq $ExecuteAs -and $loginContext.CurrentLogin -ne $loginContext.OriginalLogin) {
+                                        $null = $server.ConnectionContext.ExecuteNonQuery("REVERT")
+                                    }
+                                } catch {
+                                    Write-Message -Level Verbose -Message "Could not revert the EXECUTE AS LOGIN of $ExecuteAs after the failed restore" -ErrorRecord $_
+                                }
+                            }
                             # No -Continue: it continued with the next backup file of this database, so the break that
                             # stops the database and goes on with the next one was never reached.
-                            Stop-Function -Message "Failed to restore db $database, stopping" -ErrorRecord $_
+                            Stop-Function -Message "Failed to restore db $database, stopping" -ErrorRecord $restoreError
                             break
                         } finally {
                             # The bar of this backup file ends with the file, also when its restore failed or was stopped.
