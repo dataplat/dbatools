@@ -639,13 +639,14 @@ function Invoke-DbaAdvancedRestore {
                             # A failed batch does not undo its EXECUTE AS LOGIN, so the connection would go on as that login,
                             # which may not be allowed to give the database its access mode back in the finally below. The
                             # login is checked rather than $executeAsLogin, which is only set for the first backup file,
-                            # while the impersonation it started lasts for the backup files after it.
+                            # while the impersonation it started lasts for the backup files after it. SQL Server compares
+                            # the login: it takes a name for EXECUTE AS LOGIN that differs from the one SUSER_SNAME() returns
+                            # (trailing spaces, or whatever the server collation ignores), which a comparison here would miss.
+                            # The name is compared as well, for a Windows user that has no login of its own.
                             if ($ExecuteAs -ne "") {
                                 try {
-                                    $loginContext = $server.ConnectionContext.ExecuteWithResults("SELECT SUSER_SNAME() AS CurrentLogin, ORIGINAL_LOGIN() AS OriginalLogin").Tables[0].Rows[0]
-                                    if ($loginContext.CurrentLogin -eq $ExecuteAs -and $loginContext.CurrentLogin -ne $loginContext.OriginalLogin) {
-                                        $null = $server.ConnectionContext.ExecuteNonQuery("REVERT")
-                                    }
+                                    $revertLogin = $ExecuteAs.Replace("'", "''")
+                                    $null = $server.ConnectionContext.ExecuteNonQuery("IF (SUSER_ID() = SUSER_ID(N'$revertLogin') OR SUSER_SNAME() = N'$revertLogin') AND SUSER_SNAME() <> ORIGINAL_LOGIN() REVERT")
                                 } catch {
                                     Write-Message -Level Verbose -Message "Could not revert the EXECUTE AS LOGIN of $ExecuteAs after the failed restore" -ErrorRecord $_
                                 }

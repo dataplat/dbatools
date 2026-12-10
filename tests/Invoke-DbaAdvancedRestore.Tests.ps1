@@ -691,6 +691,11 @@ Describe $CommandName -Tag IntegrationTests {
             }
             $executeAsResult = $executeAsHistory | Invoke-DbaAdvancedRestore @splatExecuteAsRestore
             $executeAsWarning = $WarnVar
+
+            # SQL Server takes the login with a trailing space as well, but SUSER_SNAME() returns it without one.
+            $splatExecuteAsRestore.ExecuteAs = "$executeAsLoginName "
+            $executeAsSpaceResult = $executeAsHistory | Invoke-DbaAdvancedRestore @splatExecuteAsRestore
+            $executeAsSpaceWarning = $WarnVar
         }
 
         AfterAll {
@@ -722,6 +727,12 @@ Describe $CommandName -Tag IntegrationTests {
 
         It "does not warn that the database stays in RESTRICTED_USER" {
             @($executeAsWarning | Where-Object { $PSItem -like "*stays in RESTRICTED_USER*" }).Count | Should -Be 0
+        }
+
+        It "undoes the impersonation of a login that is named with a trailing space as well" {
+            $executeAsSpaceResult.RestoreComplete | Should -BeFalse
+            @($executeAsSpaceWarning | Where-Object { $PSItem -like "*User does not have permission to RESTORE*" }).Count | Should -Be 1
+            @($executeAsSpaceWarning | Where-Object { $PSItem -like "*stays in RESTRICTED_USER*" }).Count | Should -Be 0
         }
 
         It "leaves the connection of the caller as its own login" {
