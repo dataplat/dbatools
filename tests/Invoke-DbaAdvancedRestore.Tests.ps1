@@ -708,6 +708,9 @@ Describe $CommandName -Tag IntegrationTests {
             # The connection of the caller, which the command keeps open (#10554), so it shows whether the impersonation
             # was undone.
             $executeAsServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle -NonPooledConnection
+            # The login before the restore, not ORIGINAL_LOGIN(): on the Windows CI runner SUSER_SNAME() returned
+            # NT AUTHORITY\SYSTEM where ORIGINAL_LOGIN() returned the machine account (WORKGROUP\HOST$), for the same login.
+            $executeAsLoginBefore = $executeAsServer.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()")
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
 
@@ -764,7 +767,7 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         It "leaves the connection of the caller as its own login" {
-            $executeAsServer.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()") | Should -Be $executeAsServer.ConnectionContext.ExecuteScalar("SELECT ORIGINAL_LOGIN()")
+            $executeAsServer.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()") | Should -Be $executeAsLoginBefore
         }
     }
 
