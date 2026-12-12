@@ -211,12 +211,22 @@ try {
         AfterAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
-            Remove-Item -Path $childScript -ErrorAction SilentlyContinue
-            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "IF DB_ID(N'$snapshotName') IS NOT NULL DROP DATABASE [$snapshotName]"
-            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "IF DB_ID(N'$dbName') IS NOT NULL BEGIN ALTER DATABASE [$dbName] SET MULTI_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$dbName] END"
-            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $limitedLoginName -ErrorAction SilentlyContinue
-
-            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            # Each step runs even when a step before it throws, such as the ALTER DATABASE that fails with error 5064 while a session holds the
+            # single user slot of the database: the login and the test defaults are cleaned up all the same, and an error still fails the run.
+            try {
+                try {
+                    Remove-Item -Path $childScript -ErrorAction SilentlyContinue
+                    $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "IF DB_ID(N'$snapshotName') IS NOT NULL DROP DATABASE [$snapshotName]"
+                } finally {
+                    try {
+                        $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "IF DB_ID(N'$dbName') IS NOT NULL BEGIN ALTER DATABASE [$dbName] SET MULTI_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$dbName] END"
+                    } finally {
+                        $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $limitedLoginName -ErrorAction SilentlyContinue
+                    }
+                }
+            } finally {
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
         }
 
         It "Should warn and return the error as Status" {
@@ -514,6 +524,65 @@ try {
             $accessAfter | Should -Be "SINGLE_USER"
             $childText | Should -Not -Match "STATUS:"
             $childText | Should -Match "STOPPEDWARNING:.*stays in SINGLE_USER, could not set it back to MULTI_USER.*single-user mode"
+        }
+
+        It "Should leave a database that replaced the one it could not drop alone" {
+            # Confirm KillDatabase, which leaves the database in SINGLE_USER when its drop fails. While the command waits at the second prompt,
+            # another session drops the snapshot and the database, creates a new database with the same name and takes its single user slot for
+            # maintenance. Then decline the T-SQL fallback. The cleanup must not end that session or change the mode of the new database.
+            $splatConnectionString = @{
+                SqlInstance         = $TestConfig.InstanceSingle
+                Credential          = $TestConfig.SqlCred
+                Database            = "master"
+                NonPooledConnection = $true
+            }
+            $watchConnection = New-Object Microsoft.Data.SqlClient.SqlConnection (New-DbaConnectionString @splatConnectionString)
+            $watchCommand = $watchConnection.CreateCommand()
+            $watchCommand.CommandText = "SELECT user_access_desc FROM sys.databases WHERE name = N'$dbName'"
+            $slotConnectionBuilder = New-Object Microsoft.Data.SqlClient.SqlConnectionStringBuilder (New-DbaConnectionString @splatConnectionString)
+            # Without this, the connection would silently come back after it was ended.
+            $slotConnectionBuilder["Connect Retry Count"] = 0
+            $slotConnection = New-Object Microsoft.Data.SqlClient.SqlConnection $slotConnectionBuilder.ConnectionString
+            $slotCommand = $slotConnection.CreateCommand()
+            $slotCommand.CommandText = "SELECT user_access_desc FROM sys.databases WHERE database_id = DB_ID() AND name = N'$dbName'"
+            $child = Start-PromptedRemove
+            try {
+                $watchConnection.Open()
+                $child.Process.StandardInput.WriteLine("Y")
+                $deadline = (Get-Date).AddSeconds(120)
+                do {
+                    Start-Sleep -Milliseconds 250
+                    $accessAtPrompt = $watchCommand.ExecuteScalar()
+                } until ($accessAtPrompt -eq "SINGLE_USER" -or $child.Process.HasExited -or (Get-Date) -gt $deadline)
+                $accessAtPrompt | Should -Be "SINGLE_USER"
+                $replaceCommand = $watchConnection.CreateCommand()
+                $replaceCommand.CommandText = "DROP DATABASE [$snapshotName]; DROP DATABASE [$dbName]; CREATE DATABASE [$dbName]"
+                $null = $replaceCommand.ExecuteNonQuery()
+                # The session that sets SINGLE_USER holds the slot, so the maintenance session sets it itself and then goes into the database.
+                $slotConnection.Open()
+                $holdSlotCommand = $slotConnection.CreateCommand()
+                $holdSlotCommand.CommandText = "ALTER DATABASE [$dbName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; USE [$dbName]"
+                $null = $holdSlotCommand.ExecuteNonQuery()
+                $slotCommand.ExecuteScalar() | Should -Be "SINGLE_USER"
+                $child.Process.StandardInput.WriteLine("N")
+                $childText = Wait-PromptedRemove -Child $child
+                $accessAfter = $watchCommand.ExecuteScalar()
+                $slotAccessAfter = $slotCommand.ExecuteScalar()
+            } finally {
+                Stop-PromptedRemove -Child $child
+                $slotConnection.Dispose()
+                $watchConnection.Dispose()
+                # Put back the database with its snapshot for the tests after this one.
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "IF DB_ID(N'$snapshotName') IS NOT NULL DROP DATABASE [$snapshotName]"
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "IF DB_ID(N'$dbName') IS NOT NULL BEGIN ALTER DATABASE [$dbName] SET MULTI_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$dbName] END"
+                $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $dbName
+                # New-DbaDatabase names the data file as it did in BeforeAll, so the snapshot uses the same logical name. Reading it through SMO again
+                # would leave a pooled session in the database, and the drop in AfterAll would find the database in use.
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "CREATE DATABASE [$snapshotName] ON (NAME = [$logicalName], FILENAME = N'$snapshotFile') AS SNAPSHOT OF [$dbName]"
+            }
+            $childText | Should -Match "WARNING:.*Failed to drop database"
+            $slotAccessAfter | Should -Be "SINGLE_USER"
+            $accessAfter | Should -Be "SINGLE_USER"
         }
     }
 }

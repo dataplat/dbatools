@@ -127,6 +127,7 @@ function Remove-DbaDatabase {
             $dropAttempted = $false
             $attemptsEnded = $false
             $userAccessBefore = $null
+            $databaseIdentity = $null
             $cleanupError = $null
 
             # The finally gives the database back its user access when a drop was attempted and none succeeded. It also runs when the pipeline is
@@ -136,8 +137,11 @@ function Remove-DbaDatabase {
                     if ($Pscmdlet.ShouldProcess("$db on $server", "KillDatabase")) {
                         # Read the user access only now that the first drop is confirmed: while the prompt waited, another session could have changed it.
                         # Read it from the server, not from the SMO object, which a piped database can hold with a mode that another session changed since.
+                        # The identity of the database is read with it: while a later prompt waits, another session can drop it and create a new one
+                        # with the same name, even with the same database_id, and the cleanup below must leave that one alone.
                         try {
-                            $userAccessBefore = $server.Query("SELECT user_access_desc FROM sys.databases WHERE name = N'$dbNameLiteral'").user_access_desc
+                            $databaseIdentity = $server.Query("SELECT user_access_desc, database_id, CONVERT(varchar(23), create_date, 126) AS create_date, CONVERT(varchar(36), service_broker_guid) AS service_broker_guid FROM sys.databases WHERE name = N'$dbNameLiteral'")
+                            $userAccessBefore = $databaseIdentity.user_access_desc
                         } catch {
                             Write-Message -Level Verbose -Message "Could not read the user access of database $db on $server"
                         }
@@ -148,6 +152,17 @@ function Remove-DbaDatabase {
                                 Restricted = "RESTRICTED_USER"
                             }
                             $userAccessBefore = $userAccessFromSmo["$($db.UserAccess)"]
+                            # Without these, the user access is not given back after a failed drop, but the drop itself goes ahead.
+                            try {
+                                $databaseIdentity = [PSCustomObject]@{
+                                    database_id         = $db.ID
+                                    create_date         = $db.CreateDate.ToString("yyyy-MM-ddTHH:mm:ss.fff", [System.Globalization.CultureInfo]::InvariantCulture)
+                                    service_broker_guid = "$($db.ServiceBrokerGuid)"
+                                }
+                            } catch {
+                                $databaseIdentity = $null
+                                Write-Message -Level Verbose -Message "Could not read the identity of database $db on $server"
+                            }
                         }
                         $dropAttempted = $true
                         $server.KillDatabase($db.name)
@@ -195,9 +210,13 @@ function Remove-DbaDatabase {
                 # database that was not SINGLE_USER before: a mode that somebody else set in the meantime is left alone. Nothing here may write to
                 # the output stream: while the pipeline stops, that ends the finally at once.
                 if ($dropAttempted -and -not $dropped) {
-                    if ($userAccessBefore -in "MULTI_USER", "RESTRICTED_USER") {
+                    # Without the identity of the database, it cannot be told apart from a new one with the same name, so it is left as it is.
+                    if ($userAccessBefore -in "MULTI_USER", "RESTRICTED_USER" -and $databaseIdentity.database_id) {
+                        # The database must still be the one whose drop was confirmed, checked again before each step: a database that replaced it
+                        # keeps its sessions and its mode.
+                        $sameDatabase = "name = N'$dbNameLiteral' AND database_id = $($databaseIdentity.database_id) AND create_date = '$($databaseIdentity.create_date)' AND service_broker_guid = '$($databaseIdentity.service_broker_guid)'"
                         $restoreAccessQuery = @"
-IF EXISTS (SELECT * FROM sys.databases WHERE name = N'$dbNameLiteral' AND state = 0 AND user_access_desc = 'SINGLE_USER')
+IF EXISTS (SELECT * FROM sys.databases WHERE $sameDatabase AND state = 0 AND user_access_desc = 'SINGLE_USER')
 BEGIN
     -- Another session can hold the single user slot, and SQL Server then refuses the change with error 5064.
     -- End that session first; the drop that was asked for would have ended it as well.
@@ -205,7 +224,8 @@ BEGIN
     DECLARE @sessionId int;
     DECLARE @kill nvarchar(30);
     DECLARE sessionCursor CURSOR LOCAL FAST_FORWARD FOR
-        SELECT DISTINCT spid FROM sys.sysprocesses WHERE dbid = DB_ID(N'$dbNameLiteral') AND spid <> @@SPID;
+        SELECT DISTINCT spid FROM sys.sysprocesses WHERE dbid = $($databaseIdentity.database_id) AND spid <> @@SPID
+            AND EXISTS (SELECT * FROM sys.databases WHERE $sameDatabase);
     OPEN sessionCursor;
     FETCH NEXT FROM sessionCursor INTO @sessionId;
     WHILE @@FETCH_STATUS = 0
@@ -222,7 +242,8 @@ BEGIN
     DEALLOCATE sessionCursor;
     -- A session that is logging in to take the free slot can deadlock with the change. The high priority makes that session the victim;
     -- it is set inside EXEC, so it ends with that statement and the connection keeps its own priority.
-    EXEC (N'SET DEADLOCK_PRIORITY HIGH; ALTER DATABASE $dbNameBracketLiteral SET $userAccessBefore WITH ROLLBACK IMMEDIATE;');
+    IF EXISTS (SELECT * FROM sys.databases WHERE $sameDatabase)
+        EXEC (N'SET DEADLOCK_PRIORITY HIGH; ALTER DATABASE $dbNameBracketLiteral SET $userAccessBefore WITH ROLLBACK IMMEDIATE;');
 END
 "@
                         # A session that reconnects at once can still win the slot back between the KILL and the ALTER DATABASE, so the batch gets three attempts.
