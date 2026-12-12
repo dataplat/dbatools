@@ -557,6 +557,12 @@ function Restore-DbaDatabase {
 
         if ($RestoreInstance.DatabaseEngineEdition -eq "SqlManagedInstance") {
             Write-Message -Level Verbose -Message "Restore target is a Managed Instance, restricted feature set available"
+            # A managed instance restores whole databases only. The page restore below would first try to take a tail-log backup
+            # WITH NORECOVERY of the database it repairs, so it is refused before anything runs.
+            if ($PSCmdlet.ParameterSetName -eq "RestorePage") {
+                Stop-Function -Category InvalidArgument -Message "A page restore is not supported on Azure SQL Managed Instance" -Target $SqlInstance
+                return
+            }
             $MiParams = ("DestinationDataDirectory", "DestinationLogDirectory", "DestinationFileStreamDirectory", "XpDirTree", "FileMapping", "UseDestinationDefaultDirectories", "ReuseSourceFolderStructure", "DestinationFilePrefix", "StandbyDirecttory", "ReplaceDbNameInFile", "KeepCDC")
             ForEach ($MiParam in $MiParams) {
                 if (Test-Bound $MiParam) {

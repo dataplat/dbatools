@@ -173,6 +173,34 @@ Describe $CommandName -Tag UnitTests {
                 Should -Invoke Stop-Function -Times 0
             }
 
+            It "Should refuse a page restore on a managed instance before it stops sessions or drops the database" {
+                $script:mockServer.DatabaseEngineEdition = "SqlManagedInstance"
+                $script:mockServer.Databases = @([PSCustomObject]@{ Name = "RestoreAsDb" })
+                $script:interrupted = $false
+                try {
+                    # Like the real pair: once Stop-Function ran, Test-FunctionInterrupt tells the later blocks to stop.
+                    Mock Stop-Function { $script:interrupted = $true }
+                    Mock Test-FunctionInterrupt { $script:interrupted }
+                    Mock Stop-DbaProcess { } -RemoveParameterType SqlInstance
+                    Mock Remove-DbaDatabase { } -RemoveParameterType SqlInstance
+                    $splatManagedPageRestore = @{
+                        BackupHistory = $script:backupHistory
+                        SqlInstance   = "sql1"
+                        PageRestore   = @([PSCustomObject]@{ FileId = 1; PageID = 8 })
+                        WithReplace   = $true
+                        Confirm       = $false
+                    }
+                    $null = Invoke-DbaAdvancedRestore @splatManagedPageRestore
+
+                    Should -Invoke Stop-DbaProcess -Times 0 -Exactly
+                    Should -Invoke Remove-DbaDatabase -Times 0 -Exactly
+                    Should -Invoke Stop-Function -Times 1 -Exactly -ParameterFilter { $Message -like "*page restore is not supported on Azure SQL Managed Instance*" }
+                } finally {
+                    $script:mockServer.DatabaseEngineEdition = "SqlServer"
+                    $script:mockServer.Databases = @()
+                }
+            }
+
             It "Should reject invalid StopAtLsn values" {
                 Mock Stop-Function {
                     throw $Message
@@ -737,6 +765,168 @@ Describe $CommandName -Tag IntegrationTests {
 
         It "leaves the connection of the caller as its own login" {
             $executeAsServer.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()") | Should -Be $executeAsServer.ConnectionContext.ExecuteScalar("SELECT ORIGINAL_LOGIN()")
+        }
+    }
+
+    Context "A failed restore leaves an impersonation the caller started in place" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The caller passes in a connection that already runs as a login of its own, a sysadmin so the command can do
+            # its work as that login. A failed restore must give the connection back as that login: only an
+            # impersonation the command started itself is undone.
+            $callerLoginName = "dbatoolsci_advcaller_$(Get-Random)"
+            $restrictedLoginName = "dbatoolsci_advnorestore_$(Get-Random)"
+            foreach ($loginName in $callerLoginName, $restrictedLoginName) {
+                $splatImpersonationLogin = @{
+                    SqlInstance    = $TestConfig.InstanceSingle
+                    Login          = $loginName
+                    SecurePassword = (ConvertTo-SecureString -String "dbatools.IO$(Get-Random)!" -AsPlainText -Force)
+                }
+                $null = New-DbaLogin @splatImpersonationLogin
+            }
+            $null = Add-DbaServerRoleMember -SqlInstance $TestConfig.InstanceSingle -ServerRole sysadmin -Login $callerLoginName
+
+            $impersonationDbName = "dbatoolsci_advcaller_$(Get-Random)"
+            $impersonationBackupPath = "$backupPath\caller"
+            $null = New-Item -Path $impersonationBackupPath -ItemType Directory
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $impersonationDbName -RecoveryModel Full
+            $splatImpersonationData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $impersonationDbName
+                Query       = "CREATE TABLE dbo.kept (id int); INSERT dbo.kept VALUES (1)"
+            }
+            $null = Invoke-DbaQuery @splatImpersonationData
+            $splatImpersonationBackup = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = $impersonationDbName
+                BackupDirectory = $impersonationBackupPath
+                Type            = "Full"
+            }
+            $null = Backup-DbaDatabase @splatImpersonationBackup
+            $impersonationHistory = Get-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -Path $impersonationBackupPath |
+                Select-DbaBackupInformation |
+                Format-DbaBackupInformation |
+                Test-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -WithReplace
+
+            $callerServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle -NonPooledConnection
+            $null = $callerServer.ConnectionContext.ExecuteNonQuery("EXECUTE AS LOGIN = N'$callerLoginName'")
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            # A restore run as a login that may not restore fails, and the command undoes its own EXECUTE AS LOGIN.
+            $splatStackedRestore = @{
+                SqlInstance     = $callerServer
+                WithReplace     = $true
+                ExecuteAs       = $restrictedLoginName
+                WarningAction   = "SilentlyContinue"
+                WarningVariable = "stackedWarning"
+            }
+            $stackedResult = $impersonationHistory | Invoke-DbaAdvancedRestore @splatStackedRestore
+            $loginAfterStacked = $callerServer.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()")
+
+            # A page restore sends no EXECUTE AS LOGIN of its own. With -ExecuteAs naming the login the caller already
+            # runs as and the backup file gone, it fails, and nothing is to be undone.
+            Remove-Item -Path $impersonationBackupPath -Recurse
+            $splatPageRestoreGone = @{
+                SqlInstance     = $callerServer
+                PageRestore     = @([PSCustomObject]@{ FileId = 1; PageID = 1 })
+                ExecuteAs       = $callerLoginName
+                WarningAction   = "SilentlyContinue"
+                WarningVariable = "pageGoneWarning"
+            }
+            $pageGoneResult = $impersonationHistory | Invoke-DbaAdvancedRestore @splatPageRestoreGone
+            $loginAfterPage = $callerServer.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $callerServer.ConnectionContext.Disconnect()
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $impersonationDbName -ErrorAction SilentlyContinue
+            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $callerLoginName, $restrictedLoginName -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "reports the failed restore as the login without restore permission" {
+            $stackedResult.RestoreComplete | Should -BeFalse
+            @($stackedWarning | Where-Object { $PSItem -like "*Failed to restore db $impersonationDbName, stopping*" }).Count | Should -Be 1
+        }
+
+        It "undoes only its own impersonation after that restore fails" {
+            $loginAfterStacked | Should -Be $callerLoginName
+        }
+
+        It "reports the failed page restore" {
+            $pageGoneResult.RestoreComplete | Should -BeFalse
+            @($pageGoneWarning | Where-Object { $PSItem -like "*Failed to restore db $impersonationDbName, stopping*" }).Count | Should -Be 1
+        }
+
+        It "leaves the login of the caller in place after a failed page restore" {
+            $loginAfterPage | Should -Be $callerLoginName
+        }
+
+        It "leaves the database online, with its data" {
+            $splatImpersonationKept = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $impersonationDbName
+                Query       = "SELECT COUNT(*) AS Kept FROM dbo.kept"
+            }
+            (Invoke-DbaQuery @splatImpersonationKept).Kept | Should -Be 1
+        }
+    }
+
+    Context "A restore on a pooled connection runs as the -ExecuteAs login" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A pooled connection is reset between statements, so an EXECUTE AS LOGIN sent on its own would be gone before
+            # the restore statement. The new database's owner shows which login really restored it.
+            $pooledLoginName = "dbatoolsci_advpooled_$(Get-Random)"
+            $splatPooledLogin = @{
+                SqlInstance    = $TestConfig.InstanceSingle
+                Login          = $pooledLoginName
+                SecurePassword = (ConvertTo-SecureString -String "dbatools.IO$(Get-Random)!" -AsPlainText -Force)
+            }
+            $null = New-DbaLogin @splatPooledLogin
+            $null = Add-DbaServerRoleMember -SqlInstance $TestConfig.InstanceSingle -ServerRole sysadmin -Login $pooledLoginName
+
+            $pooledSourceDbName = "dbatoolsci_advpooledsrc_$(Get-Random)"
+            $pooledDbName = "dbatoolsci_advpooled_$(Get-Random)"
+            $pooledBackupPath = "$backupPath\pooled"
+            $null = New-Item -Path $pooledBackupPath -ItemType Directory
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $pooledSourceDbName
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pooledSourceDbName -BackupDirectory $pooledBackupPath -Type Full
+            $pooledHistory = Get-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -Path $pooledBackupPath |
+                Select-DbaBackupInformation |
+                Format-DbaBackupInformation -ReplaceDatabaseName $pooledDbName -ReplaceDbNameInFile |
+                Test-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $pooledResult = $pooledHistory | Invoke-DbaAdvancedRestore -SqlInstance $TestConfig.InstanceSingle -ExecuteAs $pooledLoginName
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pooledDbName, $pooledSourceDbName -ErrorAction SilentlyContinue
+            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $pooledLoginName -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "restores the database" {
+            $pooledResult.RestoreComplete | Should -BeTrue
+        }
+
+        It "makes the -ExecuteAs login the owner of the restored database" {
+            (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pooledDbName).Owner | Should -Be $pooledLoginName
+        }
+
+        It "shows the EXECUTE AS LOGIN in the script it reports" {
+            $pooledResult.Script | Should -BeLike "EXECUTE AS LOGIN='$pooledLoginName'*"
         }
     }
 

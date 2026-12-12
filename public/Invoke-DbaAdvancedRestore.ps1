@@ -311,6 +311,12 @@ function Invoke-DbaAdvancedRestore {
         }
 
         if ($null -ne $PageRestore) {
+            # A managed instance restores whole databases only. Its branch below drops an existing database before the
+            # restore, which is the database a page restore repairs, so the page restore is refused before anything runs.
+            if ($server.DatabaseEngineEdition -eq "SqlManagedInstance") {
+                Stop-Function -Category InvalidArgument -Message "A page restore is not supported on Azure SQL Managed Instance" -Target $SqlInstance
+                return
+            }
             Write-Message -Message "Doing Page Recovery" -Level Verbose
             $tmpPages = @()
             foreach ($Page in $PageRestore) {
@@ -333,6 +339,13 @@ function Invoke-DbaAdvancedRestore {
             $WithReplace = $True
         }
         $databases = $internalHistory.Database | Select-Object -Unique
+        # How many EXECUTE AS LOGIN of this command are in effect on the connection: one per database restored with
+        # -ExecuteAs, as nothing reverts them after a successful restore. On a connection that stays open, each is executed
+        # on its own, before the restore statement, so it only counts when the impersonation really started. A pooled
+        # connection is reset between statements, so there it stays in the same batch as the restore and counts nothing.
+        # A failed restore then undoes these and no other, such as one the caller had already started on a connection it
+        # passed in.
+        $impersonationCount = 0
         foreach ($database in $databases) {
             $databaseRestoreStartTime = Get-Date
             # The access mode the database had before the preparation below put it in RESTRICTED_USER, and whether any
@@ -532,12 +545,19 @@ function Invoke-DbaAdvancedRestore {
                                 } else {
                                     $script = $script.TrimEnd() + " WITH " + ($withOptions -join " , ")
                                 }
+                                $restoreScript = $script
                                 if ($null -ne $executeAsLogin) {
                                     $script = "EXECUTE AS LOGIN='$executeAsLogin'; " + $script
                                 }
                                 if ($true -ne $OutputScriptOnly) {
                                     Write-Progress -id 1 -activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -percentcomplete 0 -status ([System.String]::Format("Progress: {0} %", 0))
-                                    $null = $server.ConnectionContext.ExecuteNonQuery($script)
+                                    if ($null -ne $executeAsLogin -and $server.ConnectionContext.IsOpen) {
+                                        $null = $server.ConnectionContext.ExecuteNonQuery("EXECUTE AS LOGIN='$executeAsLogin'")
+                                        $impersonationCount++
+                                        $null = $server.ConnectionContext.ExecuteNonQuery($restoreScript)
+                                    } else {
+                                        $null = $server.ConnectionContext.ExecuteNonQuery($script)
+                                    }
                                     Write-Progress -id 1 -activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -status "Complete" -Completed
                                 }
                             } elseif (-not $VerifyOnly -and $null -ne $Pages -and $action -eq "Database") {
@@ -577,8 +597,15 @@ function Invoke-DbaAdvancedRestore {
                                 $script = $restore.Script($server)
                                 if ($null -ne $executeAsLogin) {
                                     Write-Progress -id 1 -activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -percentcomplete 0 -status ([System.String]::Format("Progress: {0} %", 0))
+                                    $restoreScript = $script
                                     $script = "EXECUTE AS LOGIN='$executeAsLogin'; " + $script
-                                    $null = $server.ConnectionContext.ExecuteNonQuery($script)
+                                    if ($server.ConnectionContext.IsOpen) {
+                                        $null = $server.ConnectionContext.ExecuteNonQuery("EXECUTE AS LOGIN='$executeAsLogin'")
+                                        $impersonationCount++
+                                        $null = $server.ConnectionContext.ExecuteNonQuery($restoreScript)
+                                    } else {
+                                        $null = $server.ConnectionContext.ExecuteNonQuery($script)
+                                    }
                                     Write-Progress -id 1 -activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -status "Complete" -Completed
                                 } else {
                                     $percentcomplete = [Microsoft.SqlServer.Management.Smo.PercentCompleteEventHandler] {
@@ -636,19 +663,17 @@ function Invoke-DbaAdvancedRestore {
                             Write-Message -Level Verbose -Message "Failed to restore $database"
                             $restoreComplete = $False
                             $ExitError = $restoreError.Exception.InnerException
-                            # A failed batch does not undo its EXECUTE AS LOGIN, so the connection would go on as that login,
-                            # which may not be allowed to give the database its access mode back in the finally below. The
-                            # login is checked rather than $executeAsLogin, which is only set for the first backup file,
-                            # while the impersonation it started lasts for the backup files after it. SQL Server compares
-                            # the login: it takes a name for EXECUTE AS LOGIN that differs from the one SUSER_SNAME() returns
-                            # (trailing spaces, or whatever the server collation ignores), which a comparison here would miss.
-                            # The name is compared as well, for a Windows user that has no login of its own.
-                            if ($ExecuteAs -ne "") {
+                            # The EXECUTE AS LOGIN of this command stays in effect after a failed restore, so the connection would
+                            # go on as that login, which may not be allowed to give the database its access mode back in the
+                            # finally below. Only the impersonations this command started are undone: SQL Server keeps them on a
+                            # stack, one REVERT takes off one, and one the caller started before stays in place.
+                            while ($impersonationCount -gt 0) {
                                 try {
-                                    $revertLogin = $ExecuteAs.Replace("'", "''")
-                                    $null = $server.ConnectionContext.ExecuteNonQuery("IF (SUSER_ID() = SUSER_ID(N'$revertLogin') OR SUSER_SNAME() = N'$revertLogin') AND SUSER_SNAME() <> ORIGINAL_LOGIN() REVERT")
+                                    $null = $server.ConnectionContext.ExecuteNonQuery("REVERT")
+                                    $impersonationCount--
                                 } catch {
                                     Write-Message -Level Verbose -Message "Could not revert the EXECUTE AS LOGIN of $ExecuteAs after the failed restore" -ErrorRecord $_
+                                    break
                                 }
                             }
                             # No -Continue: it continued with the next backup file of this database, so the break that

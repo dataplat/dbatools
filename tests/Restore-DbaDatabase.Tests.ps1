@@ -70,6 +70,54 @@ Describe $CommandName -Tag UnitTests {
             Compare-Object -ReferenceObject $expectedParameters -DifferenceObject $hasParameters | Should -BeNullOrEmpty
         }
     }
+
+    Context "Page restore on a managed instance" {
+        It "Should refuse a page restore on a managed instance before it takes the tail-log backup" {
+            $script:interrupted = $false
+            # Like the real pair: once Stop-Function ran, Test-FunctionInterrupt tells the later blocks to stop.
+            Mock Stop-Function { $script:interrupted = $true } -ModuleName dbatools
+            Mock Test-FunctionInterrupt { $script:interrupted } -ModuleName dbatools
+            Mock Connect-DbaInstance {
+                [PSCustomObject]@{
+                    Name                  = "sql1"
+                    DatabaseEngineEdition = "SqlManagedInstance"
+                    Edition               = "SQL Azure"
+                    VersionMajor          = 16
+                    Databases             = @([PSCustomObject]@{ Name = "PageDb" })
+                    ConnectionContext     = [PSCustomObject]@{ StatementTimeout = 0 }
+                }
+            } -ModuleName dbatools
+            # Without the refusal, these hand one verified backup of the database on to the tail-log backup and the restore.
+            Mock Get-DbaBackupInformation { [PSCustomObject]@{ Database = "PageDb"; IsVerified = $true } } -ModuleName dbatools -RemoveParameterType SqlInstance
+            Mock Get-DbaPathSep { "/" } -ModuleName dbatools
+            Mock Format-DbaBackupInformation { $BackupHistory } -ModuleName dbatools
+            Mock Select-DbaBackupInformation { $BackupHistory } -ModuleName dbatools
+            Mock Test-DbaBackupInformation { } -ModuleName dbatools -RemoveParameterType SqlInstance
+            Mock Test-DbaPath { $true } -ModuleName dbatools -RemoveParameterType SqlInstance
+            Mock Backup-DbaDatabase { } -ModuleName dbatools -RemoveParameterType SqlInstance
+            Mock Invoke-DbaAdvancedRestore { } -ModuleName dbatools -RemoveParameterType SqlInstance
+            $splatManagedPageRestore = @{
+                SqlInstance           = "sql1"
+                Path                  = "https://example.blob.core.windows.net/backups/PageDb.bak"
+                DatabaseName          = "PageDb"
+                PageRestore           = @([PSCustomObject]@{ FileId = 1; PageID = 8 })
+                PageRestoreTailFolder = "https://example.blob.core.windows.net/backups"
+            }
+            # Without the refusal the command goes on past these mocks into the restore of the tail-log backup, which fails
+            # on the mocked instance: the error is kept so the assertions below can say what ran before it.
+            $pageRestoreError = $null
+            try {
+                $null = Restore-DbaDatabase @splatManagedPageRestore
+            } catch {
+                $pageRestoreError = $PSItem
+            }
+
+            Should -Invoke Backup-DbaDatabase -ModuleName dbatools -Times 0 -Exactly
+            Should -Invoke Invoke-DbaAdvancedRestore -ModuleName dbatools -Times 0 -Exactly
+            Should -Invoke Stop-Function -ModuleName dbatools -Times 1 -Exactly -ParameterFilter { $Message -like "*page restore is not supported on Azure SQL Managed Instance*" }
+            $pageRestoreError | Should -BeNullOrEmpty
+        }
+    }
 }
 
 Describe $CommandName -Tag IntegrationTests {
