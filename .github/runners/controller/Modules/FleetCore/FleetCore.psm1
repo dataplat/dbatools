@@ -602,10 +602,16 @@ function Get-FleetState {
         $vmResponse |
             Where-Object { [string]$PSItem.name -like "$($script:Fleet.Vmss)_*" } |
             ForEach-Object {
+                # ConvertFrom-Json can already have parsed Azure's UTC stamp.
+                # Preserve the offset when comparing it to GitHub job starts.
+                $created = $PSItem.properties.timeCreated
+                if ($created -is [DateTime] -or $created -is [DateTimeOffset]) {
+                    $created = $created.ToString("o")
+                }
                 [pscustomobject]@{
                     name         = [string]$PSItem.name
                     id           = [string]$PSItem.id
-                    created      = [string]$PSItem.properties.timeCreated
+                    created      = [string]$created
                     provisioning = [string]$PSItem.properties.provisioningState
                     tags         = $PSItem.tags
                 }
@@ -704,6 +710,17 @@ function Remove-FleetVm {
         return
     }
     $runner = Get-RunnerForVm -State $State -VmName $Vm.name
+    if (-not $runner -and $script:Fleet.DemandPools -and -not $script:Fleet.DryRun) {
+        # The job scan and earlier deletions can outlive registration. Without
+        # a runner ID there is no GitHub DELETE to refuse a newly claimed job.
+        $path = "repos/$($script:Fleet.Repo)/actions/runners"
+        $fresh = @(Get-FleetGitHubItem -Path $path -Collection "runners")
+        if ($Vm.name -in $fresh.name) {
+            $null = $script:Fleet.DeletedVms.Remove($Vm.name)
+            Write-Host "preserving $($Vm.name) because it registered during cleanup"
+            return
+        }
+    }
     if ($runner -and $runner.busy) {
         $null = $script:Fleet.DeletedVms.Remove($Vm.name)
         Write-Host "preserving busy $($Vm.name) despite: $Reason"

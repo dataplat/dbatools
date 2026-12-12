@@ -451,6 +451,7 @@ Describe "Pool selection and reconciliation" -Tag UnitTests {
 
                 $growth = Get-FleetGrowthStep -Snapshot $script:snapshot -Allocation $allocation
                 $growth | Should -Be 14
+                $script:Fleet.DryRun | Should -BeTrue
                 Set-FleetCapacity -Snapshot $script:snapshot -NewCapacity $growth
                 $splatFinal.EarlyGrowth = $growth
                 Get-FleetFinalCapacityStep @splatFinal | Should -BeNullOrEmpty
@@ -575,16 +576,21 @@ Describe "Azure operation completion" -Tag UnitTests {
 
     It "rejects an untrackable acceptance and drains the remaining queue before reporting failure" {
         InModuleScope FleetCore {
-            $script:Fleet = @{ PendingDeletes = New-Object -TypeName System.Collections.Queue }
-            foreach ($number in 1..2) {
-                $script:Fleet.PendingDeletes.Enqueue(@{
-                        SubmittedAt = [DateTimeOffset]::UtcNow
-                        Operation   = "delete vm-$number"
-                        Response    = @{ StatusCode = 202; Headers = @{} }
-                    })
+            $previous = $script:Fleet
+            try {
+                $script:Fleet = @{ PendingDeletes = New-Object -TypeName System.Collections.Queue }
+                foreach ($number in 1..2) {
+                    $script:Fleet.PendingDeletes.Enqueue(@{
+                            SubmittedAt = [DateTimeOffset]::UtcNow
+                            Operation   = "delete vm-$number"
+                            Response    = @{ StatusCode = 202; Headers = @{} }
+                        })
+                }
+                { Wait-FleetVmRemoval } | Should -Throw "*delete vm-1*without a polling URL*"
+                $script:Fleet.PendingDeletes.Count | Should -Be 0
+            } finally {
+                $script:Fleet = $previous
             }
-            { Wait-FleetVmRemoval } | Should -Throw "*delete vm-1*without a polling URL*"
-            $script:Fleet.PendingDeletes.Count | Should -Be 0
         }
     }
 }
