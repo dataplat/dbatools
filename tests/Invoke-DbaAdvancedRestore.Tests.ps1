@@ -672,9 +672,10 @@ Describe $CommandName -Tag IntegrationTests {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
-            # A login that may not restore anything, so the restore run as that login fails before it replaces the
-            # database. The EXECUTE AS LOGIN of the failed batch stays in force, and as that login the finally could not
-            # give the database its access mode back.
+            # A login that may restore (dbcreator) but not change the access mode of a database it doesn't own. Its
+            # restore fails before it replaces the database, because the backup file is gone. The EXECUTE AS LOGIN stays
+            # in force after the failed restore, and as that login the finally could not give the database its access
+            # mode back.
             $executeAsLoginName = "dbatoolsci_advexecas_$(Get-Random)"
             $splatExecuteAsLogin = @{
                 SqlInstance    = $TestConfig.InstanceSingle
@@ -682,6 +683,7 @@ Describe $CommandName -Tag IntegrationTests {
                 SecurePassword = (ConvertTo-SecureString -String "dbatools.IO$(Get-Random)!" -AsPlainText -Force)
             }
             $null = New-DbaLogin @splatExecuteAsLogin
+            $null = Add-DbaServerRoleMember -SqlInstance $TestConfig.InstanceSingle -ServerRole dbcreator -Login $executeAsLoginName
 
             $executeAsDbName = "dbatoolsci_advexecas_$(Get-Random)"
             $executeAsBackupPath = "$backupPath\executeas"
@@ -704,6 +706,7 @@ Describe $CommandName -Tag IntegrationTests {
                 Select-DbaBackupInformation |
                 Format-DbaBackupInformation |
                 Test-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -WithReplace
+            Remove-Item -Path $executeAsBackupPath -Recurse
 
             # The connection of the caller, which the command keeps open (#10554), so it shows whether the impersonation
             # was undone.
@@ -762,12 +765,129 @@ Describe $CommandName -Tag IntegrationTests {
 
         It "undoes the impersonation of a login that is named with a trailing space as well" {
             $executeAsSpaceResult.RestoreComplete | Should -BeFalse
-            @($executeAsSpaceWarning | Where-Object { $PSItem -like "*User does not have permission to RESTORE*" }).Count | Should -Be 1
+            @($executeAsSpaceWarning | Where-Object { $PSItem -like "*Failed to restore db $executeAsDbName, stopping*" }).Count | Should -Be 1
             @($executeAsSpaceWarning | Where-Object { $PSItem -like "*stays in RESTRICTED_USER*" }).Count | Should -Be 0
         }
 
         It "leaves the connection of the caller as its own login" {
             $executeAsServer.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()") | Should -Be $executeAsLoginBefore
+        }
+    }
+
+    Context "A restore with -ExecuteAs a login that may not restore is refused before anything changes" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A login without any right to restore. The command used to find that out only when the restore failed, after
+            # it had ended the sessions in the database and taken it offline.
+            $noRestoreLoginName = "dbatoolsci_advnorestore_$(Get-Random)"
+            $splatNoRestoreLogin = @{
+                SqlInstance    = $TestConfig.InstanceSingle
+                Login          = $noRestoreLoginName
+                SecurePassword = (ConvertTo-SecureString -String "dbatools.IO$(Get-Random)!" -AsPlainText -Force)
+            }
+            $null = New-DbaLogin @splatNoRestoreLogin
+
+            $noRestoreDbName = "dbatoolsci_advnorestore_$(Get-Random)"
+            $noRestoreBackupPath = "$backupPath\norestore"
+            $null = New-Item -Path $noRestoreBackupPath -ItemType Directory
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $noRestoreDbName
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $noRestoreDbName -BackupDirectory $noRestoreBackupPath -Type Full
+            $noRestoreHistory = Get-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -Path $noRestoreBackupPath |
+                Select-DbaBackupInformation |
+                Format-DbaBackupInformation |
+                Test-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -WithReplace
+
+            # A session that works in the database: the preparation for a restore would end it.
+            $splatSessionConnection = @{
+                SqlInstance         = $TestConfig.InstanceSingle
+                Database            = $noRestoreDbName
+                NonPooledConnection = $true
+            }
+            $sessionBuilder = New-Object Microsoft.Data.SqlClient.SqlConnectionStringBuilder (New-DbaConnectionString @splatSessionConnection)
+            # Without this, the connection would silently come back after it was ended.
+            $sessionBuilder["Connect Retry Count"] = 0
+            $sessionConnection = New-Object Microsoft.Data.SqlClient.SqlConnection $sessionBuilder.ConnectionString
+            $sessionConnection.Open()
+            $sessionCommand = $sessionConnection.CreateCommand()
+            $sessionCommand.CommandText = "SELECT DB_NAME()"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatNoRestore = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                WithReplace     = $true
+                ExecuteAs       = $noRestoreLoginName
+                WarningAction   = "SilentlyContinue"
+                WarningVariable = "noRestoreWarning"
+            }
+            $noRestoreResult = $noRestoreHistory | Invoke-DbaAdvancedRestore @splatNoRestore
+
+            # A page restore runs no EXECUTE AS and no preparation, so the login is not checked. This one fails for
+            # another reason (the database is in SIMPLE recovery), but not with the refusal.
+            $splatNoRestorePage = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                PageRestore     = @([PSCustomObject]@{ FileId = 1; PageID = 1 })
+                ExecuteAs       = $noRestoreLoginName
+                WarningAction   = "SilentlyContinue"
+                WarningVariable = "noRestorePageWarning"
+            }
+            $null = $noRestoreHistory | Invoke-DbaAdvancedRestore @splatNoRestorePage
+
+            # A login that holds only CREATE DATABASE in master may restore a new database.
+            $createDbLoginName = "dbatoolsci_advcreatedb_$(Get-Random)"
+            $splatCreateDbLogin = @{
+                SqlInstance    = $TestConfig.InstanceSingle
+                Login          = $createDbLoginName
+                SecurePassword = (ConvertTo-SecureString -String "dbatools.IO$(Get-Random)!" -AsPlainText -Force)
+            }
+            $null = New-DbaLogin @splatCreateDbLogin
+            $splatCreateDbGrant = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = "master"
+                Query       = "CREATE USER [$createDbLoginName] FOR LOGIN [$createDbLoginName]; GRANT CREATE DATABASE TO [$createDbLoginName]"
+            }
+            $null = Invoke-DbaQuery @splatCreateDbGrant
+            $createDbName = "dbatoolsci_advcreatedb_$(Get-Random)"
+            $createDbHistory = Get-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -Path $noRestoreBackupPath |
+                Select-DbaBackupInformation |
+                Format-DbaBackupInformation -ReplaceDatabaseName $createDbName -ReplaceDbNameInFile |
+                Test-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle
+            $createDbResult = $createDbHistory | Invoke-DbaAdvancedRestore -SqlInstance $TestConfig.InstanceSingle -ExecuteAs $createDbLoginName
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $sessionConnection.Dispose()
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $noRestoreDbName, $createDbName -ErrorAction SilentlyContinue
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database master -Query "IF USER_ID(N'$createDbLoginName') IS NOT NULL DROP USER [$createDbLoginName]" -ErrorAction SilentlyContinue
+            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $noRestoreLoginName, $createDbLoginName -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "warns that the login may not restore the database" {
+            $noRestoreResult | Should -BeNullOrEmpty
+            @($noRestoreWarning | Where-Object { $PSItem -like "*The login $noRestoreLoginName may not restore $noRestoreDbName*" }).Count | Should -Be 1
+        }
+
+        It "leaves the session in the database alone" {
+            $sessionCommand.ExecuteScalar() | Should -Be $noRestoreDbName
+        }
+
+        It "leaves the database online and in MULTI_USER" {
+            $noRestoreState = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "SELECT state_desc, user_access_desc FROM sys.databases WHERE name = N'$noRestoreDbName'"
+            $noRestoreState.state_desc | Should -Be "ONLINE"
+            $noRestoreState.user_access_desc | Should -Be "MULTI_USER"
+        }
+
+        It "does not check the login for a page restore" {
+            @($noRestorePageWarning | Where-Object { $PSItem -like "*may not restore*" }).Count | Should -Be 0
+        }
+
+        It "lets a login with CREATE DATABASE in master restore a new database" {
+            $createDbResult.RestoreComplete | Should -BeTrue
         }
     }
 
@@ -779,7 +899,7 @@ Describe $CommandName -Tag IntegrationTests {
             # its work as that login. A failed restore must give the connection back as that login: only an
             # impersonation the command started itself is undone.
             $callerLoginName = "dbatoolsci_advcaller_$(Get-Random)"
-            $restrictedLoginName = "dbatoolsci_advnorestore_$(Get-Random)"
+            $restrictedLoginName = "dbatoolsci_advrestorer_$(Get-Random)"
             foreach ($loginName in $callerLoginName, $restrictedLoginName) {
                 $splatImpersonationLogin = @{
                     SqlInstance    = $TestConfig.InstanceSingle
@@ -789,6 +909,8 @@ Describe $CommandName -Tag IntegrationTests {
                 $null = New-DbaLogin @splatImpersonationLogin
             }
             $null = Add-DbaServerRoleMember -SqlInstance $TestConfig.InstanceSingle -ServerRole sysadmin -Login $callerLoginName
+            # A login that may restore, so the command sends its own EXECUTE AS LOGIN before the restore fails.
+            $null = Add-DbaServerRoleMember -SqlInstance $TestConfig.InstanceSingle -ServerRole dbcreator -Login $restrictedLoginName
 
             $impersonationDbName = "dbatoolsci_advcaller_$(Get-Random)"
             $impersonationBackupPath = "$backupPath\caller"
@@ -817,7 +939,9 @@ Describe $CommandName -Tag IntegrationTests {
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
 
-            # A restore run as a login that may not restore fails, and the command undoes its own EXECUTE AS LOGIN.
+            # With the backup file gone, a restore run as another login fails after the command's own EXECUTE AS LOGIN,
+            # and the command undoes that one only.
+            Remove-Item -Path $impersonationBackupPath -Recurse
             $splatStackedRestore = @{
                 SqlInstance     = $callerServer
                 WithReplace     = $true
@@ -830,7 +954,6 @@ Describe $CommandName -Tag IntegrationTests {
 
             # A page restore sends no EXECUTE AS LOGIN of its own. With -ExecuteAs naming the login the caller already
             # runs as and the backup file gone, it fails, and nothing is to be undone.
-            Remove-Item -Path $impersonationBackupPath -Recurse
             $splatPageRestoreGone = @{
                 SqlInstance     = $callerServer
                 PageRestore     = @([PSCustomObject]@{ FileId = 1; PageID = 1 })
@@ -852,7 +975,7 @@ Describe $CommandName -Tag IntegrationTests {
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
 
-        It "reports the failed restore as the login without restore permission" {
+        It "reports the failed restore as the other login" {
             $stackedResult.RestoreComplete | Should -BeFalse
             @($stackedWarning | Where-Object { $PSItem -like "*Failed to restore db $impersonationDbName, stopping*" }).Count | Should -Be 1
         }

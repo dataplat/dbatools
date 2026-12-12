@@ -353,6 +353,32 @@ function Invoke-DbaAdvancedRestore {
             # after the restore puts its access mode back.
             $originalUserAccess = $null
             $backupRestored = $false
+            # Check that the -ExecuteAs login may restore this database before the preparation below stops sessions or
+            # takes the database offline: otherwise that only shows when the restore itself fails. RESTORE needs sysadmin
+            # or dbcreator, or to own the existing database, or CREATE DATABASE for a new one. A managed instance drops
+            # the existing database first, so there the login always needs the rights for a new one. A page restore runs
+            # no EXECUTE AS and no preparation, so it is not checked. The impersonation is reverted in the same batch, so
+            # it never outlives this check.
+            if ($ExecuteAs -ne "" -and $null -eq $Pages -and -not $OutputScriptOnly -and -not $VerifyOnly) {
+                $checkLogin = $ExecuteAs.Replace("'", "''")
+                $checkDatabase = $database.Replace("'", "''")
+                $mayCreate = "(HAS_PERMS_BY_NAME(NULL, NULL, 'CREATE ANY DATABASE') = 1 OR HAS_PERMS_BY_NAME(N'master', 'DATABASE', 'CREATE DATABASE') = 1)"
+                if ($server.DatabaseEngineEdition -eq "SqlManagedInstance") {
+                    $databaseRights = $mayCreate
+                } else {
+                    $databaseRights = "EXISTS (SELECT * FROM sys.databases WHERE name = N'$checkDatabase' AND owner_sid = SUSER_SID()) OR (DB_ID(N'$checkDatabase') IS NULL AND $mayCreate)"
+                }
+                $restorePermissionQuery = "EXECUTE AS LOGIN = N'$checkLogin'; SELECT CASE WHEN IS_SRVROLEMEMBER('sysadmin') = 1 OR IS_SRVROLEMEMBER('dbcreator') = 1 OR $databaseRights THEN 1 ELSE 0 END; REVERT;"
+                $mayRestore = $null
+                try {
+                    $mayRestore = $server.ConnectionContext.ExecuteScalar($restorePermissionQuery)
+                } catch {
+                    Stop-Function -Message "Could not check whether $ExecuteAs may restore $database on $SqlInstance, nothing was changed" -ErrorRecord $_ -Target $database -Continue
+                }
+                if ($mayRestore -ne 1) {
+                    Stop-Function -Message "The login $ExecuteAs may not restore $database on $SqlInstance, nothing was changed" -Target $database -Continue
+                }
+            }
             if ($database -in $server.Databases.Name) {
                 if (-not $OutputScriptOnly -and -not $VerifyOnly -and $server.DatabaseEngineEdition -ne "SqlManagedInstance") {
                     # A page restore leaves the database as it is: an online page restore keeps it online and for the offline
