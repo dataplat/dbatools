@@ -534,6 +534,72 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "When a composite generates its own value" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $generatedPath = Join-Path $tempPath "generated"
+            $null = New-Item -Path $generatedPath -ItemType Directory
+            $splatGeneratedQuery = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = @"
+CREATE TABLE dbo.GeneratedCode (
+    Id INT IDENTITY PRIMARY KEY,
+    PlainCode VARCHAR(4) NOT NULL,
+    CombinedCode VARCHAR(4) NOT NULL,
+    Letters VARCHAR(3) NOT NULL
+);
+INSERT INTO dbo.GeneratedCode (PlainCode, CombinedCode, Letters) VALUES ('ABCD', 'EFGH', 'abc');
+"@
+            }
+            $null = Invoke-DbaQuery @splatGeneratedQuery
+            $splatGeneratedConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "GeneratedCode"
+                Path        = $generatedPath
+            }
+            $generatedFile = New-DbaDbMaskingConfig @splatGeneratedConfig
+            $generatedConfig = Get-Content -Path $generatedFile.FullName -Raw | ConvertFrom-Json
+            foreach ($generatedColumn in $generatedConfig.Tables[0].Columns) {
+                $generatedColumn.MaskingType = "Random"
+                $generatedColumn.SubType = "Digits"
+                $generatedColumn.MinValue = 4
+                $generatedColumn.MaxValue = 4
+                if ($generatedColumn.Name -ne "PlainCode") {
+                    $generatedColumn.Composite = @(@{ Type = "Random" })
+                }
+                if ($generatedColumn.Name -eq "Letters") {
+                    $generatedColumn.SubType = "String2"
+                    $generatedColumn.MinValue = 3
+                    $generatedColumn.MaxValue = 3
+                    $generatedColumn.CharacterString = "Z"
+                }
+            }
+            $generatedConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $generatedFile.FullName
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatGeneratedMask = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                FilePath    = $generatedFile.FullName
+            }
+            $generatedResult = @(Invoke-DbaDbDataMasking @splatGeneratedMask)
+            $generatedWarning = $WarnVar
+            $splatGeneratedQuery.Query = "SELECT PlainCode, CombinedCode, Letters FROM dbo.GeneratedCode"
+            $generatedRow = Invoke-DbaQuery @splatGeneratedQuery
+        }
+
+        It "Masks both four-digit codes and uses the other composite's own length and alphabet" {
+            $generatedRow.PlainCode | Should -Match "^[0-9]{4}$"
+            $generatedRow.CombinedCode | Should -Match "^[0-9]{4}$"
+            $generatedRow.Letters | Should -BeExactly "ZZZ"
+            $generatedWarning | Should -BeNullOrEmpty
+            $generatedResult.Count | Should -Be 1
+            $generatedResult[0].Status | Should -Be "Successful"
+        }
+    }
+
     Context "When an action of the config fails" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
@@ -2374,6 +2440,85 @@ INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
             $floatReplayWarning | Should -BeNullOrEmpty
             ($floatReplay | Where-Object Table -eq "FloatReading").Status | Should -Be "Successful"
             $floatReplayed.Measurement | Should -Be $floatAfter.Measurement
+        }
+    }
+
+    Context "When a CSV has legacy float keys" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $legacyPath = Join-Path $tempPath "legacy-float"
+            $null = New-Item -Path $legacyPath -ItemType Directory
+            $splatLegacyQuery = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = @"
+CREATE TABLE dbo.LegacyFloat (
+    Id INT IDENTITY PRIMARY KEY,
+    IndexedValue FLOAT NOT NULL UNIQUE,
+    PlainValue FLOAT NOT NULL
+);
+INSERT INTO dbo.LegacyFloat (IndexedValue, PlainValue)
+VALUES (0.1, 0.1), (0.2, 0.2), (1E-05, 1E-05), (0.3, 0.3),
+       (1.2345671E-10, 1.2345671E-10), (1.2345672E-10, 1.2345672E-10);
+"@
+            }
+            $null = Invoke-DbaQuery @splatLegacyQuery
+            $splatLegacyConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "LegacyFloat"
+                Path        = $legacyPath
+            }
+            $legacyFile = New-DbaDbMaskingConfig @splatLegacyConfig
+            $legacyConfig = Get-Content -Path $legacyFile.FullName -Raw | ConvertFrom-Json
+            foreach ($legacyColumn in $legacyConfig.Tables[0].Columns) {
+                $legacyColumn.MaskingType = "Random"
+                $legacyColumn.SubType = "Number"
+                $legacyColumn.MinValue = 101
+                $legacyColumn.MaxValue = 200
+                $legacyColumn.Deterministic = $true
+            }
+            $legacyConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $legacyFile.FullName
+            $legacyCsv = Join-Path $legacyPath "legacy.csv"
+            Set-Content -Path $legacyCsv -Value @(
+                "ValueKey,NewValue",
+                "0.1,42",
+                "0.2,43",
+                "0.20000000000000001,44",
+                "1e-005,45",
+                "0.3,46",
+                "0.30,47",
+                "1.23457e-010,48",
+                "other,49"
+            )
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatLegacyMask = @{
+                SqlInstance        = $TestConfig.InstanceSingle
+                Database           = $dbName
+                FilePath           = $legacyFile.FullName
+                DictionaryFilePath = $legacyCsv
+            }
+            $legacyResult = @(Invoke-DbaDbDataMasking @splatLegacyMask)
+            $legacyWarning = $WarnVar
+            $splatLegacyQuery.Query = "SELECT IndexedValue, PlainValue FROM dbo.LegacyFloat ORDER BY Id"
+            $legacyRows = @(Invoke-DbaQuery @splatLegacyQuery)
+        }
+
+        It "Uses an exact key first and accepts an unambiguous decimal or exponent on a miss" {
+            $legacyWarning | Should -BeNullOrEmpty
+            ($legacyResult | Where-Object Table -eq "LegacyFloat").Status | Should -Be "Successful"
+            $legacyRows.Count | Should -Be 6
+            $legacyRows[0].IndexedValue | Should -Be 42
+            $legacyRows[1].IndexedValue | Should -Be 44
+            $legacyRows[2].IndexedValue | Should -Be 45
+            $legacyRows.PlainValue | Should -Be $legacyRows.IndexedValue
+        }
+
+        It "Generates new values for ambiguous spellings and rounded keys that do not round-trip" {
+            foreach ($legacyRow in $legacyRows[3..5]) {
+                $legacyRow.IndexedValue | Should -BeGreaterOrEqual 101
+            }
         }
     }
 

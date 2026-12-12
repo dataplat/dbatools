@@ -187,7 +187,7 @@ function Invoke-DbaDbDataMasking {
     )
     begin {
         function Get-MaskingGeneratorArgument {
-            param ($MaskColumn, $SourceValue, [switch]$UniqueIndex)
+            param ($MaskColumn, $SourceValue, [switch]$UniqueIndex, $CompositeItem)
 
             # String and String2 shuffle the value of a number, and of a text as well when no unique index
             # checks the column. A text in the key of a unique index gets a new text from its CharacterString
@@ -201,7 +201,9 @@ function Invoke-DbaDbDataMasking {
             # empty text: nothing is written for this column. It used to be given no value,
             # which is written as NULL, with two warnings for a column that takes no NULL.
             $shuffleString = $MaskColumn.SubType -in "String", "String2" -and $MaskColumn.ColumnType -in $shuffleTypes
-            if ($shuffleString -or $MaskColumn.SubType -in "KeepFormat", "Shuffle") {
+            # A generated part of a composite has no source row. String and String2 use the
+            # composite column's own alphabet and bounds, even for an ordinary text column.
+            if (-not $CompositeItem -and ($shuffleString -or $MaskColumn.SubType -in "KeepFormat", "Shuffle")) {
                 if ("$SourceValue".Length -eq 0) {
                     return
                 }
@@ -260,12 +262,22 @@ function Invoke-DbaDbDataMasking {
                 Format          = $MaskColumn.Format
                 Locale          = $Locale
             }
-            if ($null -eq $MaskColumn.SubType) {
+            if ($CompositeItem -and $MaskColumn.SubType -in $supportedDataTypes) {
+                $parameters.DataType = $MaskColumn.SubType
+            } elseif ($null -eq $MaskColumn.SubType) {
                 $parameters.DataType = $MaskColumn.ColumnType
             } else {
                 $parameters.RandomizerType = $MaskColumn.MaskingType
                 $parameters.RandomizerSubtype = $MaskColumn.SubType
                 $parameters.Separator = $MaskColumn.Separator
+            }
+            if ($CompositeItem) {
+                if ($null -ne $CompositeItem.Min) {
+                    $parameters.Min = $CompositeItem.Min
+                }
+                if ($null -ne $CompositeItem.Max) {
+                    $parameters.Max = $CompositeItem.Max
+                }
             }
             $parameters
         }
@@ -309,8 +321,8 @@ function Invoke-DbaDbDataMasking {
             $converted.NewValue
         }
 
-        function Get-MaskingDictionaryKey {
-            param ($MaskColumn, $SourceValue)
+        function Get-MaskingDictionaryEntry {
+            param ($MaskColumn, $SourceValue, [switch]$UniqueIndex)
 
             # Preserve the key format of exported dictionaries (for example ISO dates).
             # Compare as varchar so SQL Server never casts the rest of the dictionary
@@ -328,7 +340,27 @@ function Invoke-DbaDbDataMasking {
             } else {
                 $literal = ConvertTo-MaskingSqlLiteral -MaskColumn $MaskColumn -Value $SourceValue
             }
-            "CONVERT(nvarchar(max), $literal)"
+            $key = "CONVERT(nvarchar(max), $literal)"
+            $predicate = "KeyChecksum = CHECKSUM($key) AND ValueKey = $key"
+            $lookupSql = "SELECT NewValue FROM dbo.DeterministicValues WHERE $predicate"
+            if ($UniqueIndex) {
+                $lookupSql = @"
+$lookupSql
+UNION ALL
+SELECT NewValue FROM [$pendingTableName] WHERE $predicate;
+"@
+                $mapping = $pendingDictionaryDb.Query($lookupSql)
+            } else {
+                $mapping = $server.Databases["tempdb"].Query($lookupSql)
+            }
+            $replacement = $mapping.NewValue
+            if ($null -eq $mapping -and $SourceValue -is [double]) {
+                $replacement = $legacyFloatValues[$SourceValue]
+            }
+            @{
+                Key      = $key
+                NewValue = $replacement
+            }
         }
 
         function Test-MaskingPeriodicNull {
@@ -488,6 +520,7 @@ CREATE INDEX IX_ValueKey ON dbo.DeterministicValues (KeyChecksum);
                 $null = $server.Databases['tempdb'].Query($query)
 
                 # Import the dictionary files
+                $legacyFloatValues = @{}
                 if ($DictionaryFilePath.Count -ge 1) {
                     foreach ($file in $DictionaryFilePath) {
                         Write-Message -Level Verbose -Message "Importing dictionary file '$file'"
@@ -508,6 +541,23 @@ CREATE INDEX IX_ValueKey ON dbo.DeterministicValues (KeyChecksum);
                     $query = "SELECT TOP (1) 1 AS DuplicateKey FROM dbo.DeterministicValues GROUP BY ValueKey HAVING COUNT(*) > 1;"
                     if ($server.Databases["tempdb"].Query($query)) {
                         Stop-Function -Message "The imported dictionary contains duplicate keys." -Continue
+                    }
+
+                    # Older exports used shorter decimal or exponent spellings. Parse them once at
+                    # import so a rounded key can only match the float it actually represents. Two
+                    # spellings of the same number leave only the exact text lookup available.
+                    if ($tables.Tables.Columns | Where-Object { $PSItem.Deterministic -and $PSItem.ColumnType -eq "float" }) {
+                        $query = "SELECT ValueKey, NewValue FROM dbo.DeterministicValues WHERE ValueKey NOT LIKE N'%[^0-9Ee+.-]%'"
+                        $parsedFloat = 0.0
+                        foreach ($entry in $server.Databases["tempdb"].Query($query)) {
+                            if ([double]::TryParse($entry.ValueKey, [System.Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$parsedFloat)) {
+                                if ($legacyFloatValues.ContainsKey($parsedFloat)) {
+                                    $legacyFloatValues[$parsedFloat] = $null
+                                } else {
+                                    $legacyFloatValues[$parsedFloat] = $entry.NewValue
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -934,18 +984,14 @@ CREATE INDEX [IX_SourceRow] ON [$pendingTableName] (SourceRow);
                                                     $uniqueMappedValue = $null
                                                     if ($columnMaskInfo.Deterministic -and $null -eq $columnMaskInfo.StaticValue) {
                                                         try {
-                                                            $uniqueLookupKey = Get-MaskingDictionaryKey -MaskColumn $columnMaskInfo -SourceValue $uniqueSourceValue
-                                                            if ($uniqueLookupKey) {
-                                                                $query = @"
-SELECT NewValue FROM dbo.DeterministicValues WHERE KeyChecksum = CHECKSUM($uniqueLookupKey) AND ValueKey = $uniqueLookupKey
-UNION ALL
-SELECT NewValue FROM [$pendingTableName] WHERE KeyChecksum = CHECKSUM($uniqueLookupKey) AND ValueKey = $uniqueLookupKey;
-"@
-                                                                $lookupRow = $pendingDictionaryDb.Query($query)
-                                                                if ($null -ne $lookupRow) {
-                                                                    $uniqueMappedValue = $lookupRow.NewValue
-                                                                }
+                                                            $splatUniqueLookup = @{
+                                                                MaskColumn  = $columnMaskInfo
+                                                                SourceValue = $uniqueSourceValue
+                                                                UniqueIndex = $true
                                                             }
+                                                            $lookupRow = Get-MaskingDictionaryEntry @splatUniqueLookup
+                                                            $uniqueLookupKey = $lookupRow.Key
+                                                            $uniqueMappedValue = $lookupRow.NewValue
                                                         } catch {
                                                             Stop-Function -Message "Could not look up a deterministic value for [$indexColumn]. SQL Server error $($_.Exception.GetBaseException().Number)."
                                                             return
@@ -1192,12 +1238,9 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                             # Check for deterministic value
                                             if ($columnobject.Deterministic -and -not $writePeriodicNull) {
                                                 try {
-                                                    $lookupKey = Get-MaskingDictionaryKey -MaskColumn $columnobject -SourceValue $row.($columnobject.Name)
-                                                    if ($lookupKey) {
-                                                        $query = "SELECT NewValue FROM dbo.DeterministicValues WHERE KeyChecksum = CHECKSUM($lookupKey) AND ValueKey = $lookupKey"
-                                                        $lookupResult = $server.Databases["tempdb"].Query($query)
-                                                        $newValue = $lookupResult.NewValue
-                                                    }
+                                                    $lookupResult = Get-MaskingDictionaryEntry -MaskColumn $columnobject -SourceValue $row.($columnobject.Name)
+                                                    $lookupKey = $lookupResult.Key
+                                                    $newValue = $lookupResult.NewValue
                                                 } catch {
                                                     $maskingErrorFlag = $true
                                                     $splatStopLookup = @{
@@ -1446,32 +1489,8 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                                 $compositeItems += "'$($columnComposite.Value)'"
                                             } elseif ($columnComposite.Type -in $supportedFakerMaskingTypes) {
                                                 try {
-                                                    $newValue = $null
-
-                                                    if ($columnobject.SubType -in $supportedDataTypes) {
-                                                        $newValueParams = @{
-                                                            DataType        = $columnobject.SubType
-                                                            CharacterString = $charstring
-                                                            Min             = $columnComposite.Min
-                                                            Max             = $columnComposite.Max
-                                                            Locale          = $Locale
-                                                        }
-
-                                                        $newValue = Get-DbaRandomizedValue @newValueParams
-                                                    } else {
-                                                        $newValueParams = @{
-                                                            RandomizerType    = $columnobject.MaskingType
-                                                            RandomizerSubtype = $columnobject.SubType
-                                                            Min               = $min
-                                                            Max               = $max
-                                                            CharacterString   = $charstring
-                                                            Format            = $columnobject.Format
-                                                            Separator         = $columnobject.Separator
-                                                            Locale            = $Locale
-                                                        }
-
-                                                        $newValue = Get-DbaRandomizedValue @newValueParams
-                                                    }
+                                                    $splatCompositeValue = Get-MaskingGeneratorArgument -MaskColumn $columnObject -CompositeItem $columnComposite
+                                                    $newValue = Get-DbaRandomizedValue @splatCompositeValue
                                                 } catch {
                                                     Stop-Function -Message "Failure" -Target $faker -Continue -ErrorRecord $_
                                                 }
