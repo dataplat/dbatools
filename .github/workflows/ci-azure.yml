@@ -91,6 +91,7 @@ jobs:
           CI_EVENT: ${{ github.event_name }}
           CI_POOL_USER: ${{ inputs.pool_user }}
           CI_MESSAGE: ${{ github.event.head_commit.message || github.event.pull_request.title || inputs.message }}
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
@@ -109,6 +110,30 @@ jobs:
             if [[ "$message_lower" != *"[do ci]"* ]]; then
               run_ci=false
               echo "::notice::Unmarked potato push is not authorized to acquire Azure runners."
+            fi
+          fi
+          # Merges that pile up behind a busy lane would each run the full suite, although
+          # the newest one contains all the older ones. This job starts only when the run
+          # reaches the front of its lane, so a newer push run that is still active covers
+          # this one. Skipping ends the run green, where cancelling it would leave a red X.
+          # Look for a newer run, not a newer commit: a docs-only merge starts no run.
+          # A newer run that is scoped by (do ...) or comes from Dependabot covers nothing.
+          # A re-run is deliberate, and a failed lookup runs the suite.
+          if [ "$CI_EVENT" = "push" ] && [ "$GITHUB_RUN_ATTEMPT" = "1" ]; then
+            if covering=$(gh api -X GET "repos/${GITHUB_REPOSITORY}/actions/workflows/ci-azure.yml/runs" \
+              -f branch="$GITHUB_REF_NAME" -f event=push -f per_page=50 \
+              --jq '[.workflow_runs[]
+                | select(.run_number > (env.GITHUB_RUN_NUMBER | tonumber))
+                | select(.status != "completed")
+                | select(.actor.login != "dependabot[bot]")
+                | select((.head_commit.message // "") | test("\\(do "; "i") | not)]
+                | max_by(.run_number) | .html_url // empty'); then
+              if [ -n "$covering" ]; then
+                run_ci=false
+                echo "::notice::Tests skipped: this commit was not tested here. A newer run covers it: $covering"
+              fi
+            else
+              echo "::warning::Could not look for a newer run, so this one runs the suite."
             fi
           fi
           echo "run-ci=$run_ci" >> "$GITHUB_OUTPUT"

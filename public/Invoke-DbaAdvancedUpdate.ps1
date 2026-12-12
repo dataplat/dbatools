@@ -150,7 +150,7 @@ Function Invoke-DbaAdvancedUpdate {
                 Stop-Function -Message "Failed to restart computer $($computer)" -ErrorRecord $_
             }
         }
-        Write-Message -Level Debug -Message "Processing $($computer) with $(($Actions | Measure-Object).Count) actions"
+        Write-Message -Level Debug -Message "Processing $($computer) with $(($Action | Measure-Object).Count) actions"
         #foreach action passed to the script for this particular computer
         foreach ($currentAction in $Action) {
             $output = $currentAction
@@ -230,7 +230,6 @@ Function Invoke-DbaAdvancedUpdate {
                 if (-not $KeepExtractedFiles) {
                     Write-ProgressHelper -ExcludePercent -Activity $activity -Message "Cleaning up extracted files from $spExtractPath"
                     try {
-                        Write-ProgressHelper -ExcludePercent -Activity $activity -Message "Removing temporary files"
                         $null = Invoke-CommandWithFallBack @execParams -ScriptBlock {
                             if ($args[0] -like "*\dbatools_KB*_Extract*" -and (Test-Path $args[0])) {
                                 Remove-Item -Recurse -Force -LiteralPath $args[0] -ErrorAction Stop
