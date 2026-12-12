@@ -107,8 +107,20 @@ Describe $CommandName -Tag IntegrationTests {
             # Prompts can only be answered on a console, so the tests that decline a method run the command in a child process and answer on its standard input.
             $childScript = Join-Path -Path $TestConfig.Temp -ChildPath "Remove-DbaDatabase-prompted-$(Get-Random).ps1"
             $childCode = @"
-param(`$ModulePath, `$SqlInstance, `$Database)
+param(`$ModulePath, `$SqlInstance, `$Database, `$StopFlag)
 Import-Module `$ModulePath
+if (`$StopFlag) {
+    # Stands in for Ctrl+C: once the test creates the flag file, the running pipeline is stopped, and the prompt that is answered next ends it.
+    `$watcher = [PowerShell]::Create()
+    `$null = `$watcher.AddScript({
+        param(`$Runspace, `$Flag)
+        while (-not (Test-Path -Path `$Flag)) { Start-Sleep -Milliseconds 100 }
+        `$bindingFlags = [System.Reflection.BindingFlags]"Instance, Public, NonPublic"
+        `$Runspace.GetType().GetMethod("GetCurrentlyRunningPipeline", `$bindingFlags).Invoke(`$Runspace, `$null).StopAsync()
+        Set-Content -Path "`$Flag.stopped" -Value "stopped"
+    }).AddArgument(`$Host.Runspace).AddArgument(`$StopFlag)
+    `$null = `$watcher.BeginInvoke()
+}
 `$splatRemove = @{
     SqlInstance     = `$SqlInstance
     Database        = `$Database
@@ -119,17 +131,24 @@ Import-Module `$ModulePath
 if (`$env:DBATOOLSCI_USER) {
     `$splatRemove.SqlCredential = New-Object System.Management.Automation.PSCredential (`$env:DBATOOLSCI_USER, (ConvertTo-SecureString `$env:DBATOOLSCI_PASSWORD -AsPlainText -Force))
 }
-if (`$env:DBATOOLSCI_ENABLEEXCEPTION) {
-    `$splatRemove.EnableException = `$true
-    try {
+try {
+    if (`$env:DBATOOLSCI_ENABLEEXCEPTION) {
+        `$splatRemove.EnableException = `$true
+        try {
+            `$result = Remove-DbaDatabase @splatRemove
+        } catch {
+            "THROWN:`$(`$PSItem.Exception.Message)"
+            "DROPERROR:`$(`$PSItem.Exception.Data[`"DropError`"].Message)"
+            "CLEANUPERROR:`$(`$PSItem.Exception.Data[`"CleanupError`"].Message)"
+        }
+    } else {
         `$result = Remove-DbaDatabase @splatRemove
-    } catch {
-        "THROWN:`$(`$PSItem.Exception.Message)"
-        "DROPERROR:`$(`$PSItem.Exception.Data[`"DropError`"].Message)"
-        "CLEANUPERROR:`$(`$PSItem.Exception.Data[`"CleanupError`"].Message)"
     }
-} else {
-    `$result = Remove-DbaDatabase @splatRemove
+} finally {
+    if (`$StopFlag) {
+        # A stopped pipeline ends the script here, and writing to the output stream would end this finally too, so the warnings go to the console.
+        [Console]::Out.WriteLine("STOPPEDWARNING:`$childWarning")
+    }
 }
 "STATUS:`$(`$result.Status)"
 "WARNING:`$childWarning"
@@ -141,11 +160,16 @@ if (`$env:DBATOOLSCI_ENABLEEXCEPTION) {
                 param(
                     # The login the child connects with, instead of the one of the tests.
                     [System.Management.Automation.PSCredential]$Credential = $TestConfig.SqlCred,
-                    [switch]$EnableException
+                    [switch]$EnableException,
+                    # A file whose creation stops the pipeline of the child, like Ctrl+C.
+                    [string]$StopFlag
                 )
                 $startInfo = New-Object System.Diagnostics.ProcessStartInfo
                 $startInfo.FileName = (Get-Process -Id $PID).Path
                 $startInfo.Arguments = "-NoProfile -NoLogo -ExecutionPolicy Bypass -File `"$childScript`" `"$childModulePath`" `"$($TestConfig.InstanceSingle)`" `"$dbName`""
+                if ($StopFlag) {
+                    $startInfo.Arguments += " `"$StopFlag`""
+                }
                 $startInfo.UseShellExecute = $false
                 $startInfo.RedirectStandardInput = $true
                 $startInfo.RedirectStandardOutput = $true
@@ -287,6 +311,69 @@ if (`$env:DBATOOLSCI_ENABLEEXCEPTION) {
             (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query $query).user_access_desc | Should -Be "MULTI_USER"
         }
 
+        It "Should give back the user access when the pipeline is stopped at a later prompt" {
+            # Confirm KillDatabase, which leaves the database in SINGLE_USER when its drop fails, then stop the pipeline at the second prompt, as
+            # Ctrl+C would. Nothing after the attempts runs then, so only a finally can give the user access back.
+            $stopFlag = Join-Path -Path $TestConfig.Temp -ChildPath "Remove-DbaDatabase-stop-$(Get-Random)"
+            $query = "SELECT user_access_desc FROM sys.databases WHERE name = N'$dbName'"
+            $child = Start-PromptedRemove -StopFlag $stopFlag
+            try {
+                $child.Process.StandardInput.WriteLine("Y")
+                $deadline = (Get-Date).AddSeconds(120)
+                do {
+                    Start-Sleep -Milliseconds 250
+                    $accessAtPrompt = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query $query).user_access_desc
+                } until ($accessAtPrompt -eq "SINGLE_USER" -or $child.Process.HasExited -or (Get-Date) -gt $deadline)
+                $accessAtPrompt | Should -Be "SINGLE_USER"
+                Set-Content -Path $stopFlag -Value "stop"
+                $deadline = (Get-Date).AddSeconds(30)
+                while (-not (Test-Path -Path "$stopFlag.stopped") -and (Get-Date) -lt $deadline) {
+                    Start-Sleep -Milliseconds 100
+                }
+                "$stopFlag.stopped" | Should -Exist
+                $child.Process.StandardInput.WriteLine("Y")
+                $childText = Wait-PromptedRemove -Child $child
+                $accessAfter = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query $query).user_access_desc
+            } finally {
+                Stop-PromptedRemove -Child $child
+                Remove-Item -Path $stopFlag, "$stopFlag.stopped" -ErrorAction SilentlyContinue
+                # A database left in SINGLE_USER would fail the tests after this one too.
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "ALTER DATABASE [$dbName] SET MULTI_USER WITH ROLLBACK IMMEDIATE"
+            }
+            # The stopped pipeline never reaches the lines after the command.
+            $childText | Should -Not -Match "STATUS:"
+            $accessAfter | Should -Be "MULTI_USER"
+            (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $dbName).Name | Should -Be $dbName
+        }
+
+        It "Should give back the user access the database had when the first drop was confirmed" {
+            # Another session restricts the database while the command waits at the first prompt. The failed drop then gives back RESTRICTED_USER,
+            # not the MULTI_USER the database had when the command started.
+            $query = "SELECT user_access_desc FROM sys.databases WHERE name = N'$dbName'"
+            $child = Start-PromptedRemove
+            try {
+                # The child is at the first prompt once its session is connected and has had a moment to list the databases.
+                $deadline = (Get-Date).AddSeconds(120)
+                do {
+                    Start-Sleep -Milliseconds 250
+                    $childSessions = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "SELECT COUNT(*) AS Sessions FROM sys.dm_exec_sessions WHERE host_process_id = $($child.Process.Id)").Sessions
+                } until ($childSessions -gt 0 -or $child.Process.HasExited -or (Get-Date) -gt $deadline)
+                $childSessions | Should -BeGreaterThan 0
+                Start-Sleep -Seconds 5
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "ALTER DATABASE [$dbName] SET RESTRICTED_USER WITH ROLLBACK IMMEDIATE"
+                # Confirm KillDatabase, whose drop fails, then decline the T-SQL fallback.
+                $child.Process.StandardInput.WriteLine("Y")
+                $child.Process.StandardInput.WriteLine("N")
+                $childText = Wait-PromptedRemove -Child $child
+                $accessAfter = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query $query).user_access_desc
+            } finally {
+                Stop-PromptedRemove -Child $child
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "ALTER DATABASE [$dbName] SET MULTI_USER WITH ROLLBACK IMMEDIATE"
+            }
+            $childText | Should -Match "WARNING:.*Failed to drop database"
+            $accessAfter | Should -Be "RESTRICTED_USER"
+        }
+
         It "Should end a session that holds the single user slot to give back the user access" {
             # Confirm KillDatabase, which leaves the database in SINGLE_USER when its drop fails. While the command waits at the second prompt,
             # another session takes the only slot, so SQL Server refuses a plain ALTER DATABASE with error 5064. Then decline the T-SQL fallback.
@@ -378,6 +465,55 @@ if (`$env:DBATOOLSCI_ENABLEEXCEPTION) {
             $childText | Should -Match "THROWN:.*snapshot.*Could not set it back to MULTI_USER either, so it stays in SINGLE_USER:.*single-user mode"
             $childText | Should -Match "DROPERROR:.*Kill database failed"
             $childText | Should -Match "CLEANUPERROR:.*single-user mode"
+        }
+
+        It "Should warn when the user access cannot be given back after the pipeline is stopped" {
+            # As above, the child cannot end the session of the tests that takes the only slot, so giving back the user access fails. The pipeline
+            # is stopped at the second prompt, so nothing after the attempts runs, and the finally has to report it.
+            $splatConnectionString = @{
+                SqlInstance         = $TestConfig.InstanceSingle
+                Credential          = $TestConfig.SqlCred
+                Database            = $dbName
+                NonPooledConnection = $true
+            }
+            $slotConnectionBuilder = New-Object Microsoft.Data.SqlClient.SqlConnectionStringBuilder (New-DbaConnectionString @splatConnectionString)
+            $slotConnectionBuilder["Connect Retry Count"] = 0
+            $slotConnection = New-Object Microsoft.Data.SqlClient.SqlConnection $slotConnectionBuilder.ConnectionString
+            $splatConnectionString.Database = "master"
+            $watchConnection = New-Object Microsoft.Data.SqlClient.SqlConnection (New-DbaConnectionString @splatConnectionString)
+            $watchCommand = $watchConnection.CreateCommand()
+            $watchCommand.CommandText = "SELECT user_access_desc FROM sys.databases WHERE name = N'$dbName'"
+            $stopFlag = Join-Path -Path $TestConfig.Temp -ChildPath "Remove-DbaDatabase-stop-$(Get-Random)"
+            $child = Start-PromptedRemove -Credential $limitedCredential -StopFlag $stopFlag
+            try {
+                $watchConnection.Open()
+                $child.Process.StandardInput.WriteLine("Y")
+                $deadline = (Get-Date).AddSeconds(120)
+                do {
+                    Start-Sleep -Milliseconds 250
+                    $accessAtPrompt = $watchCommand.ExecuteScalar()
+                } until ($accessAtPrompt -eq "SINGLE_USER" -or $child.Process.HasExited -or (Get-Date) -gt $deadline)
+                $accessAtPrompt | Should -Be "SINGLE_USER"
+                $slotConnection.Open()
+                Set-Content -Path $stopFlag -Value "stop"
+                $deadline = (Get-Date).AddSeconds(30)
+                while (-not (Test-Path -Path "$stopFlag.stopped") -and (Get-Date) -lt $deadline) {
+                    Start-Sleep -Milliseconds 100
+                }
+                "$stopFlag.stopped" | Should -Exist
+                $child.Process.StandardInput.WriteLine("Y")
+                $childText = Wait-PromptedRemove -Child $child
+                $accessAfter = $watchCommand.ExecuteScalar()
+            } finally {
+                Stop-PromptedRemove -Child $child
+                $slotConnection.Dispose()
+                $watchConnection.Dispose()
+                Remove-Item -Path $stopFlag, "$stopFlag.stopped" -ErrorAction SilentlyContinue
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "IF EXISTS (SELECT * FROM sys.databases WHERE name = N'$dbName' AND user_access_desc = 'SINGLE_USER') ALTER DATABASE [$dbName] SET MULTI_USER WITH ROLLBACK IMMEDIATE"
+            }
+            $accessAfter | Should -Be "SINGLE_USER"
+            $childText | Should -Not -Match "STATUS:"
+            $childText | Should -Match "STOPPEDWARNING:.*stays in SINGLE_USER, could not set it back to MULTI_USER.*single-user mode"
         }
     }
 }

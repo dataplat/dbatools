@@ -120,92 +120,83 @@ function Remove-DbaDatabase {
             $dbNameLiteral = $db.Name.Replace("'", "''")
             $dbNameBracketLiteral = "$db".Replace("'", "''")
 
-            # Read the user access from the server, not from the SMO object: a piped object can still hold a mode that another session changed since.
-            $userAccessBefore = $null
-            try {
-                $userAccessBefore = $server.Query("SELECT user_access_desc FROM sys.databases WHERE name = N'$dbNameLiteral'").user_access_desc
-            } catch {
-                Write-Message -Level Verbose -Message "Could not read the user access of database $db on $server"
-            }
-            if (-not $userAccessBefore) {
-                $userAccessFromSmo = @{
-                    Multiple   = "MULTI_USER"
-                    Single     = "SINGLE_USER"
-                    Restricted = "RESTRICTED_USER"
-                }
-                $userAccessBefore = $userAccessFromSmo["$($db.UserAccess)"]
-            }
-
             # Each method is tried only when the one before it failed. A declined method ends the attempts, as before.
             $dropped = $false
             $declined = $false
             $dropError = $null
-
-            try {
-                if ($Pscmdlet.ShouldProcess("$db on $server", "KillDatabase")) {
-                    $server.KillDatabase($db.name)
-                    $server.Refresh()
-                    Remove-TeppCacheItem -SqlInstance $server -Type database -Name $db.name
-                    $dropped = $true
-                } else {
-                    $declined = $true
-                }
-            } catch {
-                $dropError = $_
-            }
-
-            if (-not $dropped -and -not $declined) {
-                try {
-                    if ($Pscmdlet.ShouldProcess("$db on $server", "alter db set single_user with rollback immediate then drop")) {
-                        $null = $server.Query("IF EXISTS (SELECT * FROM sys.databases WHERE name = N'$dbNameLiteral' AND state = 0) ALTER DATABASE $db SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE $db")
-                        $dropped = $true
-                    } else {
-                        $declined = $true
-                    }
-                } catch {
-                    $dropError = $_
-                }
-            }
-
-            if (-not $dropped -and -not $declined) {
-                try {
-                    if ($Pscmdlet.ShouldProcess("$db on $server", "SMO drop")) {
-                        $dbName = $db.Name
-                        $db.Parent.databases[$dbName].Drop()
-                        $server.Refresh()
-                        $dropped = $true
-                    } else {
-                        $declined = $true
-                    }
-                } catch {
-                    $dropError = $_
-                }
-            }
-
-            if ($dropped) {
-                [PSCustomObject]@{
-                    ComputerName = $server.ComputerName
-                    InstanceName = $server.ServiceName
-                    SqlInstance  = $server.DomainInstanceName
-                    Database     = $db.name
-                    Status       = "Dropped"
-                }
-                continue
-            }
-
-            if (-not $dropError) {
-                # The first method was declined, so nothing was attempted.
-                continue
-            }
-
-            Write-Message -Level Verbose -Message "Could not drop database $db on $server"
-
-            # The first two attempts set the database to SINGLE_USER before they drop it. When the drop fails, give the database back the user access it had.
-            # This also runs when a later method is declined after an earlier one failed.
-            # Only SINGLE_USER is undone, and only for a database that was not SINGLE_USER before: a mode that somebody else set in the meantime is left alone.
+            $dropAttempted = $false
+            $attemptsEnded = $false
+            $userAccessBefore = $null
             $cleanupError = $null
-            if ($userAccessBefore -in "MULTI_USER", "RESTRICTED_USER") {
-                $restoreAccessQuery = @"
+
+            # The finally gives the database back its user access when a drop was attempted and none succeeded. It also runs when the pipeline is
+            # stopped, such as with Ctrl+C at a later prompt, which skips everything after the attempts.
+            try {
+                try {
+                    if ($Pscmdlet.ShouldProcess("$db on $server", "KillDatabase")) {
+                        # Read the user access only now that the first drop is confirmed: while the prompt waited, another session could have changed it.
+                        # Read it from the server, not from the SMO object, which a piped database can hold with a mode that another session changed since.
+                        try {
+                            $userAccessBefore = $server.Query("SELECT user_access_desc FROM sys.databases WHERE name = N'$dbNameLiteral'").user_access_desc
+                        } catch {
+                            Write-Message -Level Verbose -Message "Could not read the user access of database $db on $server"
+                        }
+                        if (-not $userAccessBefore) {
+                            $userAccessFromSmo = @{
+                                Multiple   = "MULTI_USER"
+                                Single     = "SINGLE_USER"
+                                Restricted = "RESTRICTED_USER"
+                            }
+                            $userAccessBefore = $userAccessFromSmo["$($db.UserAccess)"]
+                        }
+                        $dropAttempted = $true
+                        $server.KillDatabase($db.name)
+                        $server.Refresh()
+                        Remove-TeppCacheItem -SqlInstance $server -Type database -Name $db.name
+                        $dropped = $true
+                    } else {
+                        $declined = $true
+                    }
+                } catch {
+                    $dropError = $_
+                }
+
+                if (-not $dropped -and -not $declined) {
+                    try {
+                        if ($Pscmdlet.ShouldProcess("$db on $server", "alter db set single_user with rollback immediate then drop")) {
+                            $null = $server.Query("IF EXISTS (SELECT * FROM sys.databases WHERE name = N'$dbNameLiteral' AND state = 0) ALTER DATABASE $db SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE $db")
+                            $dropped = $true
+                        } else {
+                            $declined = $true
+                        }
+                    } catch {
+                        $dropError = $_
+                    }
+                }
+
+                if (-not $dropped -and -not $declined) {
+                    try {
+                        if ($Pscmdlet.ShouldProcess("$db on $server", "SMO drop")) {
+                            $dbName = $db.Name
+                            $db.Parent.databases[$dbName].Drop()
+                            $server.Refresh()
+                            $dropped = $true
+                        } else {
+                            $declined = $true
+                        }
+                    } catch {
+                        $dropError = $_
+                    }
+                }
+                $attemptsEnded = $true
+            } finally {
+                # The first two attempts set the database to SINGLE_USER before they drop it. When no drop succeeded, give the database back the user
+                # access it had. This also runs when a later method is declined after an earlier one failed. Only SINGLE_USER is undone, and only for a
+                # database that was not SINGLE_USER before: a mode that somebody else set in the meantime is left alone. Nothing here may write to
+                # the output stream: while the pipeline stops, that ends the finally at once.
+                if ($dropAttempted -and -not $dropped) {
+                    if ($userAccessBefore -in "MULTI_USER", "RESTRICTED_USER") {
+                        $restoreAccessQuery = @"
 IF EXISTS (SELECT * FROM sys.databases WHERE name = N'$dbNameLiteral' AND state = 0 AND user_access_desc = 'SINGLE_USER')
 BEGIN
     -- Another session can hold the single user slot, and SQL Server then refuses the change with error 5064.
@@ -234,21 +225,47 @@ BEGIN
     EXEC (N'SET DEADLOCK_PRIORITY HIGH; ALTER DATABASE $dbNameBracketLiteral SET $userAccessBefore WITH ROLLBACK IMMEDIATE;');
 END
 "@
-                # A session that reconnects at once can still win the slot back between the KILL and the ALTER DATABASE, so the batch gets three attempts.
-                $restoreAttempt = 0
-                do {
-                    $restoreAttempt++
-                    try {
-                        $null = $server.Query($restoreAccessQuery)
-                        $cleanupError = $null
-                    } catch {
-                        $cleanupError = $_
-                        Write-Message -Level Verbose -Message "Could not restore the user access of database $db on $server (attempt $restoreAttempt)"
-                        if ($restoreAttempt -lt 3) {
-                            Start-Sleep -Milliseconds 500
-                        }
+                        # A session that reconnects at once can still win the slot back between the KILL and the ALTER DATABASE, so the batch gets three attempts.
+                        $restoreAttempt = 0
+                        do {
+                            $restoreAttempt++
+                            try {
+                                $null = $server.Query($restoreAccessQuery)
+                                $cleanupError = $null
+                            } catch {
+                                $cleanupError = $_
+                                if ($restoreAttempt -lt 3) {
+                                    [System.Threading.Thread]::Sleep(500)
+                                }
+                            }
+                        } while ($cleanupError -and $restoreAttempt -lt 3)
                     }
-                } while ($cleanupError -and $restoreAttempt -lt 3)
+                }
+                # When the pipeline stopped, nothing after this runs to report a failure to give back the user access, so it is reported here.
+                if ($cleanupError -and -not $attemptsEnded) {
+                    Write-Message -Level Warning -Message "Database $db on $server stays in SINGLE_USER, could not set it back to $userAccessBefore | $(Get-ErrorMessage -Record $cleanupError)"
+                }
+            }
+
+            if ($dropped) {
+                [PSCustomObject]@{
+                    ComputerName = $server.ComputerName
+                    InstanceName = $server.ServiceName
+                    SqlInstance  = $server.DomainInstanceName
+                    Database     = $db.name
+                    Status       = "Dropped"
+                }
+                continue
+            }
+
+            if (-not $dropError) {
+                # The first method was declined, so nothing was attempted.
+                continue
+            }
+
+            Write-Message -Level Verbose -Message "Could not drop database $db on $server"
+            if ($cleanupError) {
+                Write-Message -Level Verbose -Message "Could not restore the user access of database $db on $server"
             }
 
             $splatStop = @{
