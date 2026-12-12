@@ -56,10 +56,33 @@ existing policies. This setting does not change the legacy CLI or the janitor.
   inventory and job snapshot identify them as surplus. Incomplete pages stop
   the pass. A subsequent event or the safety timer retries with fresh state.
 * Check `MAX_RUNNERS` against the combined targets for selected and legacy pools.
-  Refresh released demand after trimming VMs, before ordering more capacity.
-* Existing and starting VMs count toward the target. Trim idle excess individually,
-  preserving busy runners. Scale out only for a remaining fleet deficit when
-  Azure has settled. Reclaim nominal capacity downward only on an empty fleet.
+  Before cleanup, count each pool’s busy, idle and starting machines. Credit
+  an unassigned VM to at most one deficit. A surplus in a different pool
+  cannot take the job. A completed assignment from this VM’s lifetime can
+  release its slot when its runner has disappeared from GitHub. Missing
+  registration alone is insufficient evidence.
+* For example, a community target of five with one busy VM and two spent VMs
+  needs four fresh machines. Start them before waiting for cleanup when the
+  scale set is settled and both nominal and physical capacity allow it.
+  Spent VMs still count toward the physical `MAX_RUNNERS` limit until Azure
+  removes them. An early scale request uses the pass’s only attempt, even if
+  it times out. Continue cleanup on quota errors and refresh demand after
+  trimming before making any remaining scale decision.
+* Flexible VMSS can retain a higher nominal capacity after individual deletes.
+  The nominal ceiling stays at 35 even if the physical limit is lowered. When
+  nominal capacity reaches 35, growth waits for the fleet to empty. If the
+  remaining slots cannot cover the full target and all current VMs could be
+  removed, defer early growth. Keep counting VMs awaiting registration, but
+  let bootstrap check whether they already ran a job. If a runner is online
+  or a VM is still being created, use the remaining slots. An inconclusive
+  check waits for the next pass. Azure also reports `Updating` during a
+  probe of a spent VM. After verifying the fleet is empty, reset nominal
+  capacity so the next pass can request the full target.
+* Protect busy runners and trim spent members before usable idle runners.
+  With demand sizing enabled, submit Azure
+  removals in groups of up to ten. Wait for completion before recording each
+  removal and reading inventory for the next stage. Reclaim nominal capacity
+  downward only on a verified empty fleet.
 
 ### Rollout and rollback
 
