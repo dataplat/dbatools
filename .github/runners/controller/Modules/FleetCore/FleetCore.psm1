@@ -1403,16 +1403,34 @@ function Test-FleetAllocationNeeded {
     return $false
 }
 
+function Test-FleetVmRetained {
+    param($Vm, $Runner)
+
+    # A missing or offline listener on a provisioned VM still needs the
+    # bootstrap check. Only a live runner or ongoing startup rules out a
+    # drain when deciding whether to spend the last nominal slots.
+    # Updating can also be RunCommand on an already spent VM.
+    ($Runner -and ($Runner.busy -or $Runner.status -eq "online")) -or $Vm.provisioning -eq "Creating"
+}
+
 function Get-UnallocatedVmPlan {
     param($State, $Plan)
 
     $assignments = @()
     $missing = 0
+    $canDrain = -not ($State.Runners | Where-Object busy)
     $available = New-Object -TypeName "System.Collections.Generic.Queue[object]"
     foreach ($vm in $State.Vms | Sort-Object created) {
         $runner = Get-RunnerForVm -State $State -VmName $vm.name
-        if (-not (Get-VmPool -Vm $vm) -and -not $runner) {
+        $pool = Get-VmPool -Vm $vm
+        if (-not $pool -and -not $runner) {
             $available.Enqueue($vm)
+        } elseif ($pool -and $Plan.Desired[$pool] -gt 0 -and -not ($Plan.Spent -and $Plan.Spent[$vm.name])) {
+            # Count a booting VM toward its target. A registration probe can
+            # still identify it as spent after the run leaves the job scan.
+            if (Test-FleetVmRetained -Vm $vm -Runner $runner) {
+                $canDrain = $false
+            }
         }
     }
 
@@ -1425,8 +1443,12 @@ function Get-UnallocatedVmPlan {
             }).Count
         $deficit = $Plan.Desired[$pool] - $current
         while ($deficit -gt 0 -and $available.Count -gt 0) {
+            $vm = $available.Dequeue()
+            if (Test-FleetVmRetained -Vm $vm -Runner $null) {
+                $canDrain = $false
+            }
             $assignments += [pscustomobject]@{
-                Vm   = $available.Dequeue()
+                Vm   = $vm
                 Pool = $pool
             }
             $deficit--
@@ -1447,7 +1469,8 @@ function Get-UnallocatedVmPlan {
         Assignments = $assignments
         Surplus     = $surplus
         Missing     = $missing
-        CanDrain    = $missing -eq $total -and -not ($State.Runners | Where-Object busy)
+        Total       = $total
+        CanDrain    = $canDrain
     }
 }
 
@@ -1472,7 +1495,9 @@ function Get-FleetGrowthStep {
     # A partial purchase would keep the fleet nonempty at the nominal
     # ceiling. Let cleanup finish and the verified empty-fleet path reset
     # capacity instead. Never assume that the planned trim actually succeeded.
-    if ($Allocation.CanDrain -and $Allocation.Missing -gt (35 - $Snapshot.Nominal)) {
+    # Compare against the entire target. If every credited VM fails its
+    # probe, even a purchase covering today's deficit could pin the fleet.
+    if ($Allocation.CanDrain -and $Allocation.Total -gt (35 - $Snapshot.Nominal)) {
         return
     }
     $splatGrowth = @{
@@ -1836,10 +1861,22 @@ function Get-FleetFinalCapacityStep {
     # ARM can still list a VM after its deletion completed. When those are
     # the only names left, wait for a truly empty read before using the last
     # nominal slots. Never subtract these names to authorize a down-PATCH.
-    if ($script:Fleet.DemandPools -and $Target -gt (35 - $Snapshot.Nominal) -and
-        $Snapshot.State.Vms.Count -gt 0 -and $script:Fleet.DeletedVms.Count -gt 0) {
-        $remaining = @($Snapshot.State.Vms | Where-Object { -not $script:Fleet.DeletedVms.Contains($PSItem.name) })
-        if (-not $remaining) {
+    # A probe can also exhaust its retries. Require a surviving member
+    # before making a clipped purchase, even after the cleanup pass.
+    if ($script:Fleet.DemandPools -and $Target -gt (35 - $Snapshot.Nominal) -and $Snapshot.State.Vms.Count -gt 0) {
+        $retained = $false
+        foreach ($vm in $Snapshot.State.Vms) {
+            if ($script:Fleet.DeletedVms -and $script:Fleet.DeletedVms.Contains($vm.name)) {
+                continue
+            }
+            $runner = Get-RunnerForVm -State $Snapshot.State -VmName $vm.name
+            if (Test-FleetVmRetained -Vm $vm -Runner $runner) {
+                $retained = $true
+                break
+            }
+        }
+        if (-not $retained) {
+            Write-Warning "Deferring growth near the VMSS ceiling until a runner is confirmed or the fleet drains. nominal=$($Snapshot.Nominal) target=$Target"
             return
         }
     }

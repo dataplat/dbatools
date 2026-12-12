@@ -297,6 +297,89 @@ Describe "Pool selection and reconciliation" -Tag UnitTests {
             }
         }
 
+        It "keeps startup credit but waits for the last warm VM probe before filling the scale set" {
+            InModuleScope FleetCore {
+                $script:Fleet.DemandPools = @("community")
+                $script:splatPlan.Desired.andreasjordan = 10
+                $script:splatPlan.Jobs = $script:splatPlan.Jobs[0..4]
+                $script:state.Vms = @(
+                    @{ name = "last"; tags = @{ runnerPool = "andreasjordan" }; provisioning = "Succeeded" }
+                )
+                $inventory = @{
+                    State             = $script:state
+                    Nominal           = 34
+                    ProvisioningState = "Succeeded"
+                }
+                $plan = Get-FleetPoolPlan @script:splatPlan
+                $probes = @(Get-PoolRegistration -State $script:state -Desired $plan.Desired)
+                $probes.Count | Should -Be 1
+                $probes[0].Vm.name | Should -Be "last"
+                $allocation = Get-UnallocatedVmPlan -State $script:state -Plan $plan
+                $allocation.Missing | Should -Be 14
+                $growth = Get-FleetGrowthStep -Snapshot $inventory -Allocation $allocation
+                $growth | Should -BeNullOrEmpty
+
+                # Even exactly 14 free slots cannot cover 15 if the probe
+                # discovers a spent VM. With 15 free, buy only the 14 missing.
+                $inventory.Nominal = 21
+                Get-FleetGrowthStep -Snapshot $inventory -Allocation $allocation | Should -BeNullOrEmpty
+                $inventory.Nominal = 20
+                Get-FleetGrowthStep -Snapshot $inventory -Allocation $allocation | Should -Be 34
+                $inventory.Nominal = 34
+                $splatFinal = @{
+                    Snapshot    = $inventory
+                    Target      = ($plan.Desired.Values | Measure-Object -Sum).Sum
+                    EarlyGrowth = $growth
+                }
+                # An inconclusive probe must not turn into the same clipped
+                # purchase at the end of the pass.
+                Get-FleetFinalCapacityStep @splatFinal | Should -BeNullOrEmpty
+                $script:state.Runners = @(@{ name = "last"; status = "offline"; busy = $false })
+                $offline = Get-UnallocatedVmPlan -State $script:state -Plan $plan
+                Get-FleetGrowthStep -Snapshot $inventory -Allocation $offline | Should -BeNullOrEmpty
+                Get-FleetFinalCapacityStep @splatFinal | Should -BeNullOrEmpty
+
+                # A survivor prevents reclaim. A spent VM allows it only
+                # after it really disappears from inventory.
+                $script:state.Runners = @(@{ name = "last"; status = "online"; busy = $false })
+                Get-FleetFinalCapacityStep @splatFinal | Should -Be 35
+                $ready = Get-UnallocatedVmPlan -State $script:state -Plan $plan
+                Get-FleetGrowthStep -Snapshot $inventory -Allocation $ready | Should -Be 35
+                $script:state.Runners = @()
+                $script:state.Vms = @()
+                Get-FleetFinalCapacityStep @splatFinal | Should -Be 0
+                $inventory.Nominal = 0
+                Get-FleetFinalCapacityStep @splatFinal | Should -Be 15
+            }
+        }
+
+        It "only treats a newly creating VM as a survivor without a live runner at the ceiling" {
+            InModuleScope FleetCore {
+                $script:state.Vms = @($script:state.Vms[0])
+                $plan = Get-FleetPoolPlan @script:splatPlan
+                $inventory = @{
+                    State             = $script:state
+                    Nominal           = 34
+                    ProvisioningState = "Succeeded"
+                }
+                foreach ($phase in @("Creating", "Updating", "Deleting", "Failed")) {
+                    $script:state.Vms[0].provisioning = $phase
+                    $allocation = Get-UnallocatedVmPlan -State $script:state -Plan $plan
+                    $allocation.Missing | Should -Be 4
+                    $early = Get-FleetGrowthStep -Snapshot $inventory -Allocation $allocation
+                    $late = Get-FleetFinalCapacityStep -Snapshot $inventory -Target 5
+                    # A spent machine also reports Updating during RunCommand.
+                    if ($phase -eq "Creating") {
+                        $early | Should -Be 35
+                        $late | Should -Be 35
+                    } else {
+                        $early | Should -BeNullOrEmpty
+                        $late | Should -BeNullOrEmpty
+                    }
+                }
+            }
+        }
+
         It "caps ten queued community jobs at five" {
             InModuleScope FleetCore {
                 $plan = Get-FleetPoolPlan @script:splatPlan
@@ -796,6 +879,16 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
             Get-FleetGrowthStep -Snapshot $inventory -Allocation $allocation | Should -BeNullOrEmpty
             $inventory.Nominal = 35 - $released.Desired[$pool]
             Get-FleetGrowthStep -Snapshot $inventory -Allocation $allocation | Should -Be 35
+
+            # A completed run drops out of the scan. Count the unregistered
+            # VM toward its pool until bootstrap can determine its fate.
+            $inventory.State.Vms[0].tags.runnerPool = $pool
+            $inventory.State.Vms[0].provisioning = "Succeeded"
+            $inventory.State.Runners = @()
+            $inventory.Nominal++
+            $pending = Get-UnallocatedVmPlan -State $inventory.State -Plan $released
+            $pending.Missing | Should -Be ($released.Desired[$pool] - 1)
+            Get-FleetGrowthStep -Snapshot $inventory -Allocation $pending | Should -BeNullOrEmpty
         }
     }
 
