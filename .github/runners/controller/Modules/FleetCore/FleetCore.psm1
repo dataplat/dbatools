@@ -162,6 +162,7 @@ function Initialize-FleetContext {
         BootstrapPath           = $bootstrapPath
         DryRun                  = $dryRunSetting -eq "true"
         DeletedVms              = New-Object -TypeName "System.Collections.Generic.HashSet[string]" -ArgumentList ([System.StringComparer]::OrdinalIgnoreCase)
+        PendingDeletes          = New-Object -TypeName System.Collections.Queue
         ArmToken                = $null
         ArmTokenExpiry          = [DateTimeOffset]::MinValue
         GitHubToken             = $null
@@ -426,6 +427,32 @@ function Get-ResponseHeader {
     @($value)[0]
 }
 
+function Get-ArmPollDelay {
+    param(
+        [DateTimeOffset]$SubmittedAt,
+        [int]$PollSeconds,
+        [int]$TimeoutMinutes,
+        [string]$Operation,
+        $LastStatus
+    )
+
+    # Even a late item in a batch gets one status check.
+    if (-not $PSBoundParameters.ContainsKey("LastStatus")) {
+        $remaining = ($SubmittedAt.AddSeconds($PollSeconds) - [DateTimeOffset]::UtcNow).TotalSeconds
+        return [math]::Max(0.0, [math]::Ceiling($remaining))
+    }
+    if ($LastStatus.status -in @("Failed", "Canceled")) {
+        throw (New-TransientFleetException -Message "$Operation ended $($LastStatus.status). $($LastStatus.error.message)")
+    }
+    if ($LastStatus.status -eq "Succeeded") {
+        return
+    }
+    if ([DateTimeOffset]::UtcNow -ge $SubmittedAt.AddMinutes($TimeoutMinutes)) {
+        throw (New-TransientFleetException -Message "$Operation did not finish within $TimeoutMinutes minutes")
+    }
+    $PollSeconds
+}
+
 function Wait-ArmOperation {
     [CmdletBinding()]
     param(
@@ -433,7 +460,8 @@ function Wait-ArmOperation {
         $Response,
         [Parameter(Mandatory)]
         [string]$Operation,
-        [int]$TimeoutMinutes = 20
+        [int]$TimeoutMinutes = 20,
+        [DateTimeOffset]$SubmittedAt = [DateTimeOffset]::UtcNow
     )
 
     if ([int]$Response.StatusCode -ne 202) {
@@ -445,41 +473,45 @@ function Wait-ArmOperation {
 
     $asyncUri = Get-ResponseHeader -Response $Response -Name "Azure-AsyncOperation"
     $locationUri = Get-ResponseHeader -Response $Response -Name "Location"
-    $deadline = [DateTimeOffset]::UtcNow.AddMinutes($TimeoutMinutes)
+    if (-not $asyncUri -and -not $locationUri) {
+        throw (New-TransientFleetException -Message "$Operation was accepted without a polling URL, completion unknown")
+    }
     $pollSeconds = 5
     $retryAfter = Get-ResponseHeader -Response $Response -Name "Retry-After"
     if ($retryAfter -and [int]$retryAfter -gt 0) {
         $pollSeconds = [int]$retryAfter
     }
 
-    while ([DateTimeOffset]::UtcNow -lt $deadline) {
-        Start-Sleep -Seconds $pollSeconds
+    # Other deletes in this batch may already have consumed the first
+    # Retry-After interval. Subsequent polls still wait the full interval.
+    $splatPollDelay = @{
+        SubmittedAt    = $SubmittedAt
+        PollSeconds    = $pollSeconds
+        TimeoutMinutes = $TimeoutMinutes
+        Operation      = $Operation
+    }
+    $delay = Get-ArmPollDelay @splatPollDelay
+    while ($null -ne $delay) {
+        if ($delay -gt 0) {
+            Start-Sleep -Seconds $delay
+        }
         if ($asyncUri) {
             $status = Invoke-ArmJson -Path $asyncUri -Operation "poll $Operation"
-            if ([string]$status.status -in @("Failed", "Canceled")) {
-                throw (New-TransientFleetException -Message "$Operation ended $($status.status). $($status.error.message)")
-            }
-            if ([string]$status.status -ne "Succeeded") {
-                continue
-            }
-            if (-not $locationUri) {
+        } else {
+            $poll = Invoke-ArmWeb -Path $locationUri -Operation "poll $Operation"
+            if ([int]$poll.StatusCode -ne 202) {
+                if ($poll.Content) {
+                    return ($poll.Content | ConvertFrom-Json -Depth 20)
+                }
                 return $null
             }
-            return (Invoke-ArmJson -Path $locationUri -Operation "read result of $Operation")
+            $status = $null
         }
-        if (-not $locationUri) {
-            return $null
-        }
-        $poll = Invoke-ArmWeb -Path $locationUri -Operation "poll $Operation"
-        if ([int]$poll.StatusCode -eq 202) {
-            continue
-        }
-        if ($poll.Content) {
-            return ($poll.Content | ConvertFrom-Json -Depth 20)
-        }
-        return $null
+        $delay = Get-ArmPollDelay @splatPollDelay -LastStatus $status
     }
-    throw (New-TransientFleetException -Message "$Operation did not finish within $TimeoutMinutes minutes")
+    if ($locationUri) {
+        return (Invoke-ArmJson -Path $locationUri -Operation "read result of $Operation")
+    }
 }
 
 function Invoke-ArmOperation {
@@ -703,10 +735,70 @@ function Remove-FleetVm {
             Method    = "Delete"
             Operation = "delete VM $($Vm.name)"
         }
+        if ($script:Fleet.DemandPools) {
+            # Only the Azure wait overlaps. GitHub still gets the final say on
+            # every runner, and the next inventory waits for all these deletes.
+            $response = Invoke-ArmWeb @splatVmDelete
+            $script:Fleet.PendingDeletes.Enqueue(@{
+                    Response    = $response
+                    SubmittedAt = [DateTimeOffset]::UtcNow
+                    Operation   = $splatVmDelete.Operation
+                    Vm          = $Vm
+                    Runner      = $runner
+                    Reason      = $Reason
+                })
+            if ($script:Fleet.PendingDeletes.Count -ge 10) {
+                Wait-FleetVmRemoval
+            }
+            return
+        }
         $null = Invoke-ArmOperation @splatVmDelete
     } else {
         Write-Host "DECISION delete vm=$($Vm.name) reason=$Reason"
     }
+    $splatReport = @{
+        Vm     = $Vm
+        Runner = $runner
+        Reason = $Reason
+    }
+    Write-FleetVmRemoval @splatReport
+}
+
+function Wait-FleetVmRemoval {
+    # All requests are already in flight. One failed poll must not abandon
+    # the rest or allow the pass to proceed using an incomplete inventory.
+    $failure = $null
+    while ($script:Fleet.PendingDeletes.Count -gt 0) {
+        $item = $script:Fleet.PendingDeletes.Dequeue()
+        $splatWait = @{
+            Response    = $item.Response
+            Operation   = $item.Operation
+            SubmittedAt = $item.SubmittedAt
+        }
+        try {
+            $null = Wait-ArmOperation @splatWait
+            $splatReport = @{
+                Vm     = $item.Vm
+                Runner = $item.Runner
+                Reason = $item.Reason
+            }
+            Write-FleetVmRemoval @splatReport
+        } catch {
+            if (-not $failure) {
+                $failure = $PSItem
+            } else {
+                Write-Warning $PSItem.Exception.Message
+            }
+        }
+    }
+    if ($failure) {
+        throw $failure
+    }
+}
+
+function Write-FleetVmRemoval {
+    param($Vm, $Runner, $Reason)
+
     # bootMin is creation to runner registration. onlineObservedMin is registration to
     # the controller's first online observation, so it is a reconcile-resolution upper
     # bound on listener startup rather than an exact reboot duration.
@@ -880,6 +972,16 @@ function Get-FleetPoolPlan {
     foreach ($pool in $Desired.Keys) {
         $targets[$pool] = $Desired[$pool]
     }
+    # A runner that completed this attempt's job cannot serve another one.
+    # Require positive job evidence for the current VM lifetime. Merely missing
+    # a runner from GitHub could mean it is still booting or registering.
+    $completed = @{}
+    foreach ($job in $Jobs) {
+        if ($job.status -eq "completed" -and $job.runner_name -and $job.runner_id -and $job.started_at) {
+            $completed[$job.runner_name] = $job
+        }
+    }
+    $spent = @{}
     $uncertain = @()
     foreach ($lane in $script:Fleet.DemandPools) {
         $limit = if ($lane -eq "community") { $script:Fleet.CommunityCount } else { $script:Fleet.MaintainerCount }
@@ -898,6 +1000,15 @@ function Get-FleetPoolPlan {
             Write-Warning "Uncertain job assignments for $lane, holding current membership this pass"
             $uncertain += $lane
             $target = $members.Count
+        } else {
+            foreach ($member in $members) {
+                $served = $completed[$member.name]
+                if ($served -and $member.created -and $served.labels -contains "$($script:Fleet.PoolLabelPrefix)$lane" -and
+                    [DateTimeOffset]$served.started_at -ge [DateTimeOffset]$member.created -and
+                    -not (Get-RunnerForVm -State $State -VmName $member.name)) {
+                    $spent[$member.name] = $true
+                }
+            }
         }
         Write-Host "released pool=$lane target=$target busy=$($busy.Count) members=$($members.Count)"
         $targets[$lane] = $target
@@ -906,6 +1017,7 @@ function Get-FleetPoolPlan {
     [pscustomobject]@{
         Desired        = $targets
         UncertainPools = $uncertain
+        Spent          = $spent
     }
 }
 
@@ -1279,6 +1391,7 @@ function Get-UnallocatedVmPlan {
     param($State, $Plan)
 
     $assignments = @()
+    $missing = 0
     $available = New-Object -TypeName "System.Collections.Generic.Queue[object]"
     foreach ($vm in $State.Vms | Sort-Object created) {
         $runner = Get-RunnerForVm -State $State -VmName $vm.name
@@ -1291,7 +1404,9 @@ function Get-UnallocatedVmPlan {
         if ($pool -in $Plan.UncertainPools) {
             continue
         }
-        $current = @($State.Vms | Where-Object { (Get-VmPool -Vm $PSItem) -eq $pool }).Count
+        $current = @($State.Vms | Where-Object {
+                (Get-VmPool -Vm $PSItem) -eq $pool -and -not ($Plan.Spent -and $Plan.Spent[$PSItem.name])
+            }).Count
         $deficit = $Plan.Desired[$pool] - $current
         while ($deficit -gt 0 -and $available.Count -gt 0) {
             $assignments += [pscustomobject]@{
@@ -1300,6 +1415,7 @@ function Get-UnallocatedVmPlan {
             }
             $deficit--
         }
+        $missing += [math]::Max(0, $deficit)
     }
 
     # An untagged VM may be the last member of an earlier scale-out. Only a
@@ -1311,6 +1427,76 @@ function Get-UnallocatedVmPlan {
     [pscustomobject]@{
         Assignments = $assignments
         Surplus     = $surplus
+        Missing     = $missing
+    }
+}
+
+function Get-FleetGrowthStep {
+    param($Snapshot, $Allocation)
+
+    # Count usable slots within each pool. Physical VMs, including spent
+    # machines, still consume headroom until Azure reports their removal.
+    # The normal end-of-pass step owns empty-fleet reclaim and cold start.
+    $actual = @($Snapshot.State.Vms).Count
+    if ($actual -eq 0 -or $Allocation.Missing -le 0) {
+        return
+    }
+    $limit = [math]::Min(35, $script:Fleet.MaxRunners)
+    $room = $limit - $actual
+    if ($room -le 0) {
+        return
+    }
+    if ($Snapshot.Nominal -ge 35 -and $Snapshot.ProvisioningState -in @("Succeeded", "Failed", "Canceled")) {
+        Write-Warning "Nominal VMSS capacity is at the hard limit. Growth must wait for empty-fleet reclaim."
+    }
+    $splatGrowth = @{
+        ProvisioningState = $Snapshot.ProvisioningState
+        NominalCapacity   = $Snapshot.Nominal
+        ActualCapacity    = $actual
+        TargetCapacity    = $actual + [math]::Min($room, $Allocation.Missing)
+    }
+    Get-FleetCapacityStep @splatGrowth
+}
+
+function Get-FleetTrimCandidate {
+    param($State, $Plan)
+
+    foreach ($pool in $Plan.Desired.Keys) {
+        if ($pool -in $Plan.UncertainPools) {
+            continue
+        }
+        $members = @($State.Vms | Where-Object { (Get-VmPool -Vm $PSItem) -eq $pool })
+        $excess = $members.Count - $Plan.Desired[$pool]
+        if ($excess -le 0) {
+            continue
+        }
+        # A failed bootstrap probe can leave a spent member in the inventory.
+        # Keep a usable runner over that VM even if the runner is older.
+        $priority = @{
+            Expression = {
+                if ($Plan.Spent -and $Plan.Spent[$PSItem.name]) {
+                    0
+                } elseif ($pool -in $script:Fleet.DemandPools -and (Get-RunnerForVm -State $State -VmName $PSItem.name)) {
+                    2
+                } else {
+                    1
+                }
+            }
+        }
+        foreach ($vm in $members | Sort-Object -Property $priority, created) {
+            if ($excess -le 0) {
+                break
+            }
+            $runner = Get-RunnerForVm -State $State -VmName $vm.name
+            if ($runner -and $runner.busy) {
+                continue
+            }
+            [pscustomobject]@{
+                Vm     = $vm
+                Reason = "pool $pool is $excess above desired capacity"
+            }
+            $excess--
+        }
     }
 }
 
@@ -1529,6 +1715,7 @@ function Register-PoolVms {
             Remove-FleetVm -State $State -Vm $vm -Reason "ephemeral runner already served a job"
         }
     }
+    Wait-FleetVmRemoval
 }
 
 function Set-FleetHeartbeat {
@@ -1550,6 +1737,106 @@ function Set-FleetHeartbeat {
     }
     Set-VmTag @splatHeartbeat
     Write-Host "heartbeat=$stamp"
+}
+
+function Get-FleetVmssCapacity {
+    $vmssPath = "/subscriptions/$($script:Fleet.SubscriptionId)/resourceGroups/$($script:Fleet.ResourceGroup)/providers/Microsoft.Compute/virtualMachineScaleSets/$($script:Fleet.Vmss)"
+    $splatCapacity = @{
+        Path      = "$vmssPath`?api-version=2024-07-01"
+        Operation = "read VMSS capacity"
+    }
+    $capacityResponse = Invoke-ArmJson @splatCapacity
+    $capacity = 0
+    if (-not [int]::TryParse([string]$capacityResponse.sku.capacity, [ref]$capacity)) {
+        # A missing sku block coerced through [int] reads as capacity 0, and a
+        # falsely-zero nominal turns the compensated scale-out into a down-PATCH
+        # from Azure's real figure -- the delete-live-instances mutation this
+        # controller exists to avoid. No number is safer than a wrong one.
+        # TryParse also refuses non-integral garble and digit strings past
+        # Int32.MaxValue: casting either through [int] would throw past the
+        # TransientFleetException catch and crash the invocation instead of
+        # skipping the pass. A parsed negative rides through to the policy,
+        # whose negative-telemetry guard skips the pass -- out-of-domain
+        # numbers are its call, unparseable ones are refused here.
+        throw (New-TransientFleetException -Message "read VMSS capacity returned no usable sku.capacity; skipping the pass rather than PATCHing from a guessed nominal")
+    }
+    [pscustomobject]@{
+        Path              = $vmssPath
+        Nominal           = $capacity
+        ProvisioningState = [string]$capacityResponse.properties.provisioningState
+    }
+}
+
+function Get-FleetCapacitySnapshot {
+    param([switch]$Optional)
+
+    try {
+        $vmss = Get-FleetVmssCapacity
+    } catch [TransientFleetException] {
+        if (-not $Optional) {
+            throw
+        }
+        Write-Warning "Deferring early scale-out. $($PSItem.Exception.Message)"
+        return
+    }
+    # The inventory list has to come after the provisioning-state read: a settled
+    # state proves any prior scale-out already finished, so a list taken now cannot
+    # be missing just-created members. Listed first, a stale-low count could send
+    # the normalization PATCH below the real membership and delete live instances.
+    $state = Get-FleetState
+    if ($null -eq $state.Vms -or $null -eq $state.Runners) {
+        # A null inventory is a garbled read, not an empty fleet: @($null).Count
+        # is 1, which would masquerade as one live VM, and a null runner list
+        # would sail through the reclaim corroboration below as zero online.
+        # Neither figure may price a capacity step.
+        throw (New-TransientFleetException -Message "fleet inventory read returned no VM or runner list; skipping the pass rather than pricing a step from a guessed inventory")
+    }
+    [pscustomobject]@{
+        Path              = $vmss.Path
+        Nominal           = $vmss.Nominal
+        ProvisioningState = $vmss.ProvisioningState
+        State             = $state
+    }
+}
+
+function Get-FleetFinalCapacityStep {
+    param($Snapshot, [int]$Target, $EarlyGrowth)
+
+    # A newly submitted PATCH may not be visible in either ARM listing yet.
+    # Never charge for the same shortfall twice in one invocation.
+    if ($null -ne $EarlyGrowth) {
+        return
+    }
+    $splatCapacityStep = @{
+        ProvisioningState = $Snapshot.ProvisioningState
+        NominalCapacity   = $Snapshot.Nominal
+        ActualCapacity    = @($Snapshot.State.Vms).Count
+        TargetCapacity    = $Target
+    }
+    Get-FleetCapacityStep @splatCapacityStep
+}
+
+function Set-FleetCapacity {
+    param($Snapshot, [int]$NewCapacity)
+
+    $capacity = $Snapshot.Nominal
+    $vmssPath = $Snapshot.Path
+    if (Test-FleetDryRun -Decision "scale vmss=$($script:Fleet.Vmss) from=$capacity to=$newCapacity") {
+        return
+    }
+    # Fire and forget, matching the CLI's --no-wait. Deliberately no in-line
+    # readiness poll: the queue is serialized, so a pass that sleeps on
+    # provisioning holds up every queued nudge behind it, and a burst of runs
+    # put the fleet 3.3 hours behind demand that way (2026-08-08). New
+    # instances register on a later pass once they report Succeeded, which a
+    # queued nudge or the five-minute safety tick reaches soon enough.
+    $splatScale = @{
+        Path      = "$vmssPath`?api-version=2024-07-01"
+        Method    = "Patch"
+        Body      = @{ sku = @{ capacity = $newCapacity } }
+        Operation = "scale VMSS to $newCapacity"
+    }
+    $null = Invoke-ArmWeb @splatScale
 }
 
 function Invoke-FleetReconcile {
@@ -1602,10 +1889,38 @@ function Invoke-FleetReconcile {
             }
         }
 
-        $state = Get-FleetState
+        Wait-FleetVmRemoval
+        $growth = $null
+        $initial = if ($script:Fleet.DemandPools -and $state.Vms.Count -gt 0) {
+            # Start missing machines before registration probes or VM deletes
+            # block the queue. Price from a fresh inventory after the VMSS read.
+            Get-FleetCapacitySnapshot -Optional
+        }
+        if ($initial) {
+            $state = $initial.State
+            $plan = Read-FleetPoolPlan -Desired $demand.Desired -State $state
+            $allocation = Get-UnallocatedVmPlan -State $state -Plan $plan
+            $growth = Get-FleetGrowthStep -Snapshot $initial -Allocation $allocation
+            if ($null -ne $growth) {
+                Write-Host "starting runners before cleanup: missing=$($allocation.Missing) nominal=$($initial.Nominal) next=$growth"
+                try {
+                    Set-FleetCapacity -Snapshot $initial -NewCapacity $growth
+                } catch [TransientFleetException] {
+                    # Spent VMs can hold the very cores needed to lift a quota
+                    # failure. Let registration and cleanup release them.
+                    Write-Warning "Early scale-out failed. Continuing cleanup. $($PSItem.Exception.Message)"
+                }
+            }
+        } else {
+            $state = Get-FleetState
+            $plan = $null
+        }
+
         $surplus = @()
         if (Test-FleetAllocationNeeded -State $state) {
-            $plan = Read-FleetPoolPlan -Desired $demand.Desired -State $state
+            if (-not $plan) {
+                $plan = Read-FleetPoolPlan -Desired $demand.Desired -State $state
+            }
             $surplus = @(Set-UnallocatedVmPool -State $state -Plan $plan)
             $state = Get-FleetState
             Register-PoolVms -State $state -Desired $plan.Desired
@@ -1629,61 +1944,28 @@ function Invoke-FleetReconcile {
             }
         }
 
+        Wait-FleetVmRemoval
+
         # VM registration and cleanup can outlive a short job. Refresh the
         # assignments before trimming or buying replacement machines.
         $state = Get-FleetState
         $plan = Read-FleetPoolPlan -Desired $demand.Desired -State $state
         $desired = $plan.Desired
         $beforeTrim = $script:Fleet.DeletedVms.Count
-        foreach ($pool in $desired.Keys) {
-            $poolVms = @($state.Vms | Where-Object { (Get-VmPool -Vm $PSItem) -eq $pool } | Sort-Object created)
-            $excess = $poolVms.Count - $desired[$pool]
-            foreach ($vm in $poolVms) {
-                if ($excess -le 0) {
-                    break
-                }
-                $runner = Get-RunnerForVm -State $state -VmName $vm.name
-                if ($runner -and $runner.busy) {
-                    continue
-                }
-                Remove-FleetVm -State $state -Vm $vm -Reason "pool $pool is $excess above desired capacity"
-                $excess--
+        foreach ($candidate in Get-FleetTrimCandidate -State $state -Plan $plan) {
+            $splatTrim = @{
+                State  = $state
+                Vm     = $candidate.Vm
+                Reason = $candidate.Reason
             }
+            Remove-FleetVm @splatTrim
         }
 
-        $vmssPath = "/subscriptions/$($script:Fleet.SubscriptionId)/resourceGroups/$($script:Fleet.ResourceGroup)/providers/Microsoft.Compute/virtualMachineScaleSets/$($script:Fleet.Vmss)"
-        $splatCapacity = @{
-            Path      = "$vmssPath`?api-version=2024-07-01"
-            Operation = "read VMSS capacity"
-        }
-        $capacityResponse = Invoke-ArmJson @splatCapacity
-        $capacity = 0
-        if (-not [int]::TryParse([string]$capacityResponse.sku.capacity, [ref]$capacity)) {
-            # A missing sku block coerced through [int] reads as capacity 0, and a
-            # falsely-zero nominal turns the compensated scale-out into a down-PATCH
-            # from Azure's real figure -- the delete-live-instances mutation this
-            # controller exists to avoid. No number is safer than a wrong one.
-            # TryParse also refuses non-integral garble and digit strings past
-            # Int32.MaxValue: casting either through [int] would throw past the
-            # TransientFleetException catch and crash the invocation instead of
-            # skipping the pass. A parsed negative rides through to the policy,
-            # whose negative-telemetry guard skips the pass -- out-of-domain
-            # numbers are its call, unparseable ones are refused here.
-            throw (New-TransientFleetException -Message "read VMSS capacity returned no usable sku.capacity; skipping the pass rather than PATCHing from a guessed nominal")
-        }
-        $provisioningState = [string]$capacityResponse.properties.provisioningState
-        # The inventory list has to come after the provisioning-state read: a settled
-        # state proves any prior scale-out already finished, so a list taken now cannot
-        # be missing just-created members. Listed first, a stale-low count could send
-        # the normalization PATCH below the real membership and delete live instances.
-        $state = Get-FleetState
-        if ($null -eq $state.Vms -or $null -eq $state.Runners) {
-            # A null inventory is a garbled read, not an empty fleet: @($null).Count
-            # is 1, which would masquerade as one live VM, and a null runner list
-            # would sail through the reclaim corroboration below as zero online.
-            # Neither figure may price a capacity step.
-            throw (New-TransientFleetException -Message "fleet inventory read returned no VM or runner list; skipping the pass rather than pricing a step from a guessed inventory")
-        }
+        Wait-FleetVmRemoval
+        $snapshot = Get-FleetCapacitySnapshot
+        $capacity = $snapshot.Nominal
+        $provisioningState = $snapshot.ProvisioningState
+        $state = $snapshot.State
         # Individual ARM deletions wait for completion. Jobs in other pools may
         # have finished or disappeared during that wait.
         if ($script:Fleet.DemandPools -and $script:Fleet.DeletedVms.Count -gt $beforeTrim) {
@@ -1709,13 +1991,12 @@ function Invoke-FleetReconcile {
         # compensated for the drift, or the reclaim to zero once the fleet stands empty --
         # so an in-flight scale-out is never mistaken for phantom capacity, dependent
         # PATCHes never overlap, and churn-minted drift can never starve creation.
-        $splatCapacityStep = @{
-            ProvisioningState = $provisioningState
-            NominalCapacity   = $capacity
-            ActualCapacity    = $actualCapacity
-            TargetCapacity    = $target
+        $splatFinal = @{
+            Snapshot    = $snapshot
+            Target      = $target
+            EarlyGrowth = $growth
         }
-        $newCapacity = Get-FleetCapacityStep @splatCapacityStep
+        $newCapacity = Get-FleetFinalCapacityStep @splatFinal
         if ($null -ne $newCapacity) {
             $reclaimBlocked = $null
             if ($newCapacity -lt $capacity) {
@@ -1744,20 +2025,8 @@ function Invoke-FleetReconcile {
             }
             if ($reclaimBlocked) {
                 Write-Warning "Skipping capacity reclaim to ${newCapacity}: $reclaimBlocked, so the empty inventory is not trusted."
-            } elseif (-not (Test-FleetDryRun -Decision "scale vmss=$($script:Fleet.Vmss) from=$capacity to=$newCapacity")) {
-                # Fire and forget, matching the CLI's --no-wait. Deliberately no in-line
-                # readiness poll: the queue is serialized, so a pass that sleeps on
-                # provisioning holds up every queued nudge behind it, and a burst of runs
-                # put the fleet 3.3 hours behind demand that way (2026-08-08). New
-                # instances register on a later pass once they report Succeeded, which a
-                # queued nudge or the five-minute safety tick reaches soon enough.
-                $splatScale = @{
-                    Path      = "$vmssPath`?api-version=2024-07-01"
-                    Method    = "Patch"
-                    Body      = @{ sku = @{ capacity = $newCapacity } }
-                    Operation = "scale VMSS to $newCapacity"
-                }
-                $null = Invoke-ArmWeb @splatScale
+            } else {
+                Set-FleetCapacity -Snapshot $snapshot -NewCapacity $newCapacity
             }
         }
 
@@ -1779,6 +2048,15 @@ function Invoke-FleetReconcile {
         Set-FleetHeartbeat
     } catch [TransientFleetException] {
         Write-Warning "$($PSItem.Exception.Message) No further fleet changes will be attempted; a job-completion nudge or scheduled reconcile will retry."
+    } finally {
+        # A failed submission can leave earlier requests outstanding.
+        if ($script:Fleet.PendingDeletes.Count -gt 0) {
+            try {
+                Wait-FleetVmRemoval
+            } catch {
+                Write-Warning $PSItem.Exception.Message
+            }
+        }
     }
 }
 
