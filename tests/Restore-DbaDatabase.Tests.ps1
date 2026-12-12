@@ -409,7 +409,7 @@ Describe $CommandName -Tag IntegrationTests {
         It "Should prefix the script with the Execute As statement" {
             $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database Pestering
             $results = Get-ChildItem "$($TestConfig.appveyorlabrepo)\singlerestore\singlerestore.bak" | Restore-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -DatabaseName Pestering -replaceDbNameInFile -ExecuteAs $restoreAsUser -OutputScriptOnly
-            $results | Should -BeLike "EXECUTE AS LOGIN='$restoreAsUser'*"
+            $results | Should -BeLike "EXECUTE AS LOGIN = N'$restoreAsUser'*"
         }
     }
 

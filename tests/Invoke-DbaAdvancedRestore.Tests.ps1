@@ -151,7 +151,7 @@ Describe $CommandName -Tag UnitTests {
                 $output = Invoke-DbaAdvancedRestore -BackupHistory $script:backupHistory -SqlInstance "sql1" -OutputScriptOnly -ErrorBrokerConversations -ExecuteAs "RestoreAs"
                 $scriptOutput = $output | Select-Object -Last 1
 
-                $scriptOutput | Should -BeLike "EXECUTE AS LOGIN='RestoreAs'*ERROR_BROKER_CONVERSATIONS*"
+                $scriptOutput | Should -BeLike "EXECUTE AS LOGIN = N'RestoreAs'*ERROR_BROKER_CONVERSATIONS*"
                 Should -Invoke Stop-Function -Times 0
             }
 
@@ -1052,7 +1052,7 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         It "shows the EXECUTE AS LOGIN in the script it reports" {
-            $pooledResult.Script | Should -BeLike "EXECUTE AS LOGIN='$pooledLoginName'*"
+            $pooledResult.Script | Should -BeLike "EXECUTE AS LOGIN = N'$pooledLoginName'*"
         }
     }
 
@@ -1099,6 +1099,141 @@ Describe $CommandName -Tag IntegrationTests {
 
         It "does not fail an ALTER DATABASE on the way" {
             $continueErrors | Should -BeNullOrEmpty
+        }
+    }
+
+    Context "A restore with -Continue on a closed connection of the caller releases the session it opens" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $closedDbName = "dbatoolsci_advclosed_$(Get-Random)"
+            $closedBackupPath = "$backupPath\closed"
+            $null = New-Item -Path $closedBackupPath -ItemType Directory
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $closedDbName -RecoveryModel Full
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $closedDbName -BackupDirectory $closedBackupPath -Type Full
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $closedDbName -BackupDirectory $closedBackupPath -Type Log
+            $closedHistory = Get-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -Path $closedBackupPath |
+                Select-DbaBackupInformation |
+                Format-DbaBackupInformation |
+                Test-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -WithReplace
+            $closedFull = $closedHistory | Where-Object Type -eq "Database"
+            $closedLog = $closedHistory | Where-Object Type -eq "Transaction Log"
+            $null = $closedFull | Invoke-DbaAdvancedRestore -SqlInstance $TestConfig.InstanceSingle -WithReplace -NoRecovery
+
+            # A pooled server object of the caller that is closed when it is passed in. The preparation opens it with
+            # Connect(), which holds a pooled session until it is disconnected.
+            $closedServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            $closedServer.ConnectionContext.Disconnect()
+            $closedOpenBefore = $closedServer.ConnectionContext.IsOpen
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $closedResult = $closedLog | Invoke-DbaAdvancedRestore -SqlInstance $closedServer -Continue
+            $closedOpenAfterSuccess = $closedServer.ConnectionContext.IsOpen
+
+            # The database is online now, so the same log restore with -Continue fails, and with -EnableException that
+            # error ends the command.
+            $closedFailure = $null
+            try {
+                $null = $closedLog | Invoke-DbaAdvancedRestore -SqlInstance $closedServer -Continue -EnableException
+            } catch {
+                $closedFailure = $PSItem
+            }
+            $closedOpenAfterFailure = $closedServer.ConnectionContext.IsOpen
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $closedDbName -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "gets a closed connection" {
+            $closedOpenBefore | Should -BeFalse
+        }
+
+        It "recovers the database" {
+            $closedResult.RestoreComplete | Should -BeTrue
+        }
+
+        It "leaves the connection closed after the restore" {
+            $closedOpenAfterSuccess | Should -BeFalse
+        }
+
+        It "stops with the failed restore" {
+            $closedFailure | Should -Not -BeNullOrEmpty
+        }
+
+        It "leaves the connection closed after a restore that stops with an error" {
+            $closedOpenAfterFailure | Should -BeFalse
+        }
+    }
+
+    Context "A restore with -ExecuteAs a login named outside the code page of the server" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Two CJK characters, written as code points so the test file stays ASCII. Without the N prefix SQL Server
+            # converts them to question marks on a server with a Latin1 collation and looks up another login.
+            $unicodeLoginName = "dbatoolsci_" + [char]0x78BA + [char]0x8A8D + "_$(Get-Random)"
+            $splatUnicodeLogin = @{
+                SqlInstance    = $TestConfig.InstanceSingle
+                Login          = $unicodeLoginName
+                SecurePassword = (ConvertTo-SecureString -String "dbatools.IO$(Get-Random)!" -AsPlainText -Force)
+            }
+            $null = New-DbaLogin @splatUnicodeLogin
+
+            # The login owns the database and is in no server role, so only the owner rule lets it restore over it.
+            $unicodeDbName = "dbatoolsci_advunicode_$(Get-Random)"
+            $unicodeBackupPath = "$backupPath\unicode"
+            $null = New-Item -Path $unicodeBackupPath -ItemType Directory
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $unicodeDbName
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $unicodeDbName -BackupDirectory $unicodeBackupPath -Type Full
+            $null = Set-DbaDbOwner -SqlInstance $TestConfig.InstanceSingle -Database $unicodeDbName -TargetLogin $unicodeLoginName
+            $unicodeHistory = Get-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -Path $unicodeBackupPath |
+                Select-DbaBackupInformation |
+                Format-DbaBackupInformation |
+                Test-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -WithReplace
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            # A pooled connection sends the EXECUTE AS LOGIN in the same batch as the restore, an open connection of the
+            # caller on its own before it, and -OutputScriptOnly puts it in the script.
+            $unicodePooledResult = $unicodeHistory | Invoke-DbaAdvancedRestore -SqlInstance $TestConfig.InstanceSingle -WithReplace -ExecuteAs $unicodeLoginName -WarningVariable unicodePooledWarn
+            $unicodeOpenServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle -NonPooledConnection
+            $unicodeOpenServer.ConnectionContext.Connect()
+            $unicodeOpenResult = $unicodeHistory | Invoke-DbaAdvancedRestore -SqlInstance $unicodeOpenServer -WithReplace -ExecuteAs $unicodeLoginName -WarningVariable unicodeOpenWarn
+            $unicodeOpenServer.ConnectionContext.Disconnect()
+            $unicodeScript = $unicodeHistory | Invoke-DbaAdvancedRestore -SqlInstance $TestConfig.InstanceSingle -WithReplace -ExecuteAs $unicodeLoginName -OutputScriptOnly
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $unicodeDbName -ErrorAction SilentlyContinue
+            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $unicodeLoginName -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "restores the database on a pooled connection" {
+            $unicodePooledWarn | Should -BeNullOrEmpty
+            $unicodePooledResult.RestoreComplete | Should -BeTrue
+        }
+
+        It "restores the database on an open connection of the caller" {
+            $unicodeOpenWarn | Should -BeNullOrEmpty
+            $unicodeOpenResult.RestoreComplete | Should -BeTrue
+        }
+
+        It "keeps the login as the owner of the restored database" {
+            (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "SELECT SUSER_SNAME(owner_sid) AS owner FROM sys.databases WHERE name = N'$unicodeDbName'").owner | Should -Be $unicodeLoginName
+        }
+
+        It "puts the login in the script as a Unicode literal" {
+            $unicodeScript | Should -BeLike "*EXECUTE AS LOGIN = N'$unicodeLoginName'*"
         }
     }
 }
