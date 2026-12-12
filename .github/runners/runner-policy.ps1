@@ -129,6 +129,64 @@ function Test-MaintainerActivityEvent {
     return Test-CiMarker -Message $message -Marker $Marker
 }
 
+function Get-ReleasedRunnerCount {
+    [CmdletBinding()]
+    param(
+        [object[]]$Jobs = @(),
+        [Parameter(Mandatory)]
+        [string]$Pool,
+        [Parameter(Mandatory)]
+        [int]$Limit,
+        [string]$RunnerLabel = "dbatools-modern",
+        [string]$PoolLabelPrefix = "dbatools-pool-",
+        [string[]]$BusyRunnerId
+    )
+
+    # Count released jobs once, including assignments. Copied successes on a
+    # failed-job retry can have new job IDs, but are already completed.
+    $released = @{}
+    $assigned = @{}
+    foreach ($job in $Jobs) {
+        if ($job.status -in @("completed", "waiting", "pending", "requested")) {
+            continue
+        }
+        if ($job.status -notin @("queued", "in_progress") -or -not $job.id -or -not $job.labels) {
+            return $null
+        }
+        $poolLabels = @($job.labels | Where-Object { $PSItem -like "$PoolLabelPrefix*" })
+        if (-not $poolLabels -and $job.labels -notcontains $RunnerLabel -and $job.labels -notcontains "self-hosted") {
+            continue
+        }
+        if ($job.labels -notcontains "self-hosted" -or $job.labels -notcontains $RunnerLabel -or $poolLabels.Count -ne 1) {
+            return $null
+        }
+        # The workflow has already routed this job. An approver, rerun initiator
+        # or dispatch actor may differ from the resolved pool label.
+        if ($poolLabels[0] -ne "$PoolLabelPrefix$Pool" -or $released.ContainsKey([string]$job.id)) {
+            continue
+        }
+        $released[[string]$job.id] = $true
+        if ($PSBoundParameters.ContainsKey("BusyRunnerId")) {
+            $id = [string]$job.runner_id
+            if ($job.runner_id) {
+                if ($id -notin $BusyRunnerId -or $assigned.ContainsKey($id)) {
+                    return $null
+                }
+                $assigned[$id] = $true
+            } elseif ($job.status -eq "in_progress") {
+                return $null
+            }
+        }
+    }
+
+    # If a runner claimed or finished a job between reads, hold that pool for
+    # this pass. A known empty snapshot returns zero, an uncertain one $null.
+    if ($PSBoundParameters.ContainsKey("BusyRunnerId") -and $assigned.Count -ne $BusyRunnerId.Count) {
+        return $null
+    }
+    [math]::Min($Limit, $released.Count)
+}
+
 function Get-PoolJobDemandFromJobs {
     param(
         [object[]]$Jobs = @(),

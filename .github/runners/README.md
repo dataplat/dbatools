@@ -1,22 +1,16 @@
 # dbatools self-hosted CI on Azure VM Scale Sets
 
-Replaces AppVeyor with disposable Azure VMs: every job runs on a factory-fresh
-ephemeral VM booted from a golden image with SQL Server preinstalled, registered as a
-single-use GitHub runner, and deleted afterwards. Activity heats four independent
-AppVeyor-style lanes: `potatoqualitee`, `andreasjordan`, `niphlod`, and a shared
-community lane. Active maintainer CI gets ten dedicated runners and remains at ten for
-20 minutes after completion, then scales to zero. Community is demand-sized up to five
-shared runners and holds a small warm floor (`WARM_FLOOR`, currently 3) while it is hot
-but has nothing pending; it retains its existing 20-minute completion grace.
+Every CI job gets a fresh Windows VM from a golden image with SQL Server
+preinstalled. An ephemeral runner takes one job and the controller deletes the VM.
+Four isolated pools share one Flexible scale set in East US. The maintainer pools
+are `potatoqualitee`, `andreasjordan` and `niphlod`. Other contributors share
+`community`. Each VM keeps its assigned pool tag and matching runner label.
 
-```
-GitHub (public repo)                          Azure (eastus)
-├─ ci-azure.yml          10-job matrix   ──►  VMSS dbatools-runners (Flexible, D4ds_v5)
-├─ runner-reconcile.yml  event + 5-minute     ├─ ephemeral OS disk on local SSD ($0)
-├─ runner-scale-up.yml    manual recovery     ├─ instance public IPs, NSG deny inbound
-└─ ps3-smoke.yml          nightly PS 3.0      └─ image: dbatoolsGallery/dbatools-modern-image
-                                              RG dbatools-ci, budget $600/mo + alerts
-```
+The GitHub App sends events to the Azure Function in `controller/`. A five-minute
+safety timer also wakes the serialized reconcile queue. FleetCore reads GitHub and
+Azure, then manages the `dbatools-runners` VMSS (Standard_D4ds_v5) in `dbatools-ci`.
+The GitHub workflows `runner-reconcile.yml` and `runner-boost.yml` are disabled.
+Keep the legacy manual scaler off while the Function owns the fleet.
 
 ## Key facts
 
@@ -29,27 +23,61 @@ GitHub (public repo)                          Azure (eastus)
 | Runner execution | **Windows service as LocalSystem** (`config.cmd --runasservice --windowslogonaccount "NT AUTHORITY\SYSTEM"`). BITS works because LocalSystem is always logged on; no autologon, no plaintext password in the registry, no logon task, no second boot — the service starts during bootstrap and the VM takes its job on its first boot |
 | Instance parity knobs | firewall off, `LocalAccountTokenFilterPolicy=1`, `@@SERVERNAME` repaired per job (all NSG-shielded) |
 | Harness | the same `tests/appveyor.*.ps1` AppVeyor runs, not a fork, via `tests/gha.shim.ps1` (`APPVEYOR=True` drives Get-TestConfig). Changes to them must keep working on AppVeyor |
-| Scaling controls | Active maintainer CI gets ten dedicated runners and remains at ten for 20 minutes after completion, then scales to zero. Community remains demand-sized while CI is live and for its existing 20-minute grace, capped at five and falling back to `WARM_FLOOR` (3) when nothing is pending. Demand never heats a cold community lane or sizes a maintainer lane. `MAX_RUNNERS=35` is the hard VMSS ceiling |
-| CI markers | `(do <cmd>)` selects CI tests (the existing campaign convention); `[do ci]` activates the runner pool. They are compatible and unrelated. |
+| Scaling controls | `controller/fleet-config.psd1` supplies defaults. Function app settings override them. The VMSS ceiling is 35. |
+| CI markers | `(do <cmd>)` selects CI tests. `[do ci]` requests CI for opt-in branch pushes. They are compatible and unrelated. |
 | Build queue | Workflow concurrency uses `queue: max`: one matrix build per lane consumes that lane's workers while later builds wait FIFO, matching AppVeyor account concurrency |
-| Pool sizes | Active `potatoqualitee`, `andreasjordan`, and `niphlod` CI each gets ten dedicated workers and remains at ten for 20 minutes after completion, then scales to zero. Non-maintainers share five demand-sized workers with the existing community grace and floor |
+| Pool sizes | Up to ten dedicated workers per maintainer and five shared community workers. See the allocation policies below. |
 | Outbound | Instance public IPs are the fleet's egress -- the subnet has no NAT gateway, no load balancer and no route table, and `defaultOutboundAccess` is unset, so implicit egress is not something to rely on. ~$8.31/mo and scales to zero with the fleet; a NAT gateway bills 24/7 against a fleet that is at zero capacity most of the day. Do not remove the IPs as a cost measure. |
-| Azure auth | OIDC only — Entra app `dbatools-ci-github`, federated for the default branch, custom role `dbatools-ci-operator` scoped to RG `dbatools-ci` |
-| Runner registration | `CI_RUNNER_PAT` secret mints single-use tokens; tokens are never stored on VMs |
+| Azure auth | The Function uses managed identity for Azure operations. Legacy GitHub-hosted management workflows use OIDC. |
+| Runner registration | The controller uses its GitHub App installation to mint short-lived registration tokens. |
+
+## Allocation policies
+
+By default, qualifying maintainer activity or a live build requests ten VMs.
+The maintainer window is one hour (`BOOST_HOURS`), including after eligible CI
+completes. A hot community pool follows pending demand up to five. It keeps
+three warm when empty during its 20-minute grace period. Both policies can
+replace spent machines to keep a hot pool ready for another build.
+
+The Function setting `DEMAND_POOLS` opts individual pools into sizing from
+released jobs. Its default is empty. For example, `potatoqualitee` selects a
+single pool and `potatoqualitee community` selects two. Other pools keep their
+existing policies. This setting does not change the legacy CLI or the janitor.
+
+* Count unique queued and in-progress jobs in the current attempt of
+  `ci-azure.yml`, using the actual self-hosted runner and pool labels. A queued
+  retry with nine copied successes needs one VM. Ten released maintainer jobs
+  can request all ten at once. Community can run five at a time.
+* Hosted authorization, pending approvals, waiting workflows, green skips and
+  completed jobs contribute zero. A selected pool has no warm floor or idle
+  grace. It may pay a cold-start delay on the next release.
+* Match assignments against busy runners. Hold a pool at its observed size
+  when those records disagree. Incomplete pages stop the pass. A subsequent
+  event or the safety timer retries with fresh state.
+* Existing and starting VMs count toward the target. Trim idle excess individually,
+  preserving busy runners. Scale out only for a remaining fleet deficit when
+  Azure has settled. Reclaim nominal capacity downward only on an empty fleet.
+
+### Rollout and rollback
+
+Merging code does not deploy the Function. Before a pilot, verify the deployed
+source and preserve the current package and settings for rollback. Deploy via
+`deploy-controller.ps1` with the opt-in list empty. Keep a single capacity writer.
+When a pool has drained and scaling has settled, opt it in via the Function app
+setting. Compare the `released pool=` decisions, job start delays, matrix finish
+times and billed hours on machines that never served a job. Check cold retries
+separately. Watch the other pools for queue delays.
+
+To restore the previous policy, remove the pool from the setting after it drains.
+Remove the setting entirely to restore all default policies. A Function app
+settings change can restart the worker. Use the saved package for a code rollback.
 
 ## Security model (public repo + self-hosted)
 
-1. Ephemeral single-job runners; the VM is deleted after every job — nothing persists.
-2. Runner VMs hold **no Azure identity, no PAT, no secrets**; scale-up/reconcile run on
-   GitHub-hosted runners in default-branch context only.
-3. NSG default-denies inbound; `debug.ps1 -Action open-rdp` opens 3389 to your current
-   IP only, `close-rdp` removes it.
-4. Repo setting "require approval for outside collaborators" gates fork PRs before they
-   can touch a runner.
-5. `CI_RUNNER_PAT` should be a fine-grained PAT: repo `dataplat/dbatools`, permission
-   Administration (read/write), nothing else. **Stopgap note:** during initial rollout it
-   was seeded from a personal OAuth token — replace it (github.com → Settings →
-   Developer settings → fine-grained tokens), then `gh secret set CI_RUNNER_PAT`.
+1. The workflow retains its existing contributor approval and authorization gates.
+2. Runner VMs have no Azure identity or controller credentials.
+3. NSG default-denies inbound. `debug.ps1 -Action open-rdp` opens 3389 to your current
+   IP only and `close-rdp` removes it.
 
 ## Operations
 
@@ -61,9 +89,6 @@ pwsh .github/runners/debug.ps1 -Action list
 pwsh .github/runners/debug.ps1 -Action tail-runner -InstanceName dbatools-runners_xxxxxx
 pwsh .github/runners/debug.ps1 -Action tail-sql    -InstanceName dbatools-runners_xxxxxx
 pwsh .github/runners/debug.ps1 -Action run -InstanceName dbatools-runners_xxxxxx -Script "Get-Service MSSQL*"
-
-# manually reconcile now, optionally heating one maintainer lane immediately
-gh workflow run runner-scale-up.yml -f boost_user=potatoqualitee -f boost_message='[do ci]'
 
 # rebuild the modern golden image (new SQL CU, new tooling, or adding sql2025); run it
 # from the repository root while the fleet is quiet: the 4-core build VM shares the
@@ -78,53 +103,24 @@ pwsh .github/runners/infra.ps1 -ImageId <gallery image id>
 
 ## How a CI run flows
 
-1. Push/PR triggers `ci-azure.yml`; ordinary `potatoqualitee` pushes stop on a
-   GitHub-hosted authorization job unless the head commit contains `[do ci]`. Eligible
-   builds wait in the actor's FIFO lane, then queue on its pool-specific runner label.
-2. `runner-reconcile.yml` reacts to the requested CI run. Active maintainer CI gets ten
-   dedicated runners and remains at ten for 20 minutes after completion, then scales to
-   zero. Community remains demand-sized with its existing grace and floor (cap five;
-   `MAX_RUNNERS=35` overall; the matrix is not created until the `authorize` gate
-   clears, so the first pass estimates a full pool and the next replaces it with the
-   real count), tags each Flexible VMSS instance
-   with its pool, and registers an ephemeral runner on every new instance via
-   `az vm run-command` + `bootstrap-runner.ps1` (which registers the runner as a
-   LocalSystem Windows service; the service starts immediately and picks up the job on
-   that first boot, with no reboot). `runner-scale-up.yml` remains as a manual recovery
-   tool.
+1. `ci-azure.yml` serializes builds per pool. Its hosted authorization job can
+   skip a development build covered by a newer run without cancelling it.
+   Authorized matrix jobs queue on the pool-specific label.
+2. FleetCore tags each new VM and registers a single-use runner through Azure
+   Run Command and `bootstrap-runner.ps1`. The LocalSystem Windows service starts
+   on first boot.
 3. Each job: sync repo at `C:\github\dbatools` → CRLF tests → one PowerShell session
    runs prep → instance setup (`appveyor.SQL*.ps1` set static ports, start services,
    EKM/HADR/master key) → `@@SERVERNAME` repair → Pester 6 → finalize → post.
-4. Every matrix job nudges reconcile as it finishes. The ephemeral runner unregisters,
-   its spent VM is deleted, and a pristine replacement restores that lane's hot size.
-   Maintainer lanes remain at ten for 20 minutes after CI completes, then scale to zero;
-   community retains its existing 20-minute grace and demand-sized floor.
+4. The runner unregisters after one job. The controller removes the spent VM
+   and checks the pool target before requesting more machines.
 
 ## Cost guardrails
 
-- Budget `dbatools-ci-budget`: $600/month on RG `dbatools-ci`, email at 50/80/100%.
-- Dead-runner cleanup: reconcile deletes never-registered and offline instances;
-  healthy online hot-pool runners are not evicted merely because of age.
-- Active maintainer CI gets ten dedicated runners and remains at ten for 20 minutes
-  after completion, then scales to zero. Community alone is sized to pending jobs and
-  holds `WARM_FLOOR` (3) rather than its full five when hot but idle. This is the largest
-  single cost lever in the fleet -- July 2026 ran at 14.6% utilization (138.1 job-hours
-  against 948.9 billed VM-hours), almost all of it community capacity sitting hot and idle.
-- **Per-VM overhead is a floor that pool sizing cannot reach.** Runners are single-use, so
-  July billed 1,726 VMs for 1,668 jobs -- job count, not pool size, decides how many boots
-  get paid for, and 28 of an average VM's 33 billed minutes were not job execution.
-  Lowering the community `WARM_FLOOR` buys *latency*, not boot savings -- and only for
-  the community lane already hot with idle registered VMs, since a cold lane provisions
-  from zero whatever the floor is.
-  How that 28 minutes splits between idle waiting and boot is not yet measured; the
-  `FLEETSTAT` lines (`bootMin`, `onlineObservedMin`, `ageMin`) exist to settle it.
-  `onlineObservedMin` is an upper bound sampled by reconcile, not an exact boot timer.
-- Active maintainer CI gets ten dedicated runners and remains at ten for 20 minutes
-  after completion, then scales to zero. Community CI remains a shared demand-sized
-  lane while live and for its existing 20-minute grace, then is zero.
-- Maximum capacity is 35 only when all three maintainer lanes are active and community
-  demand reaches five jobs; otherwise the VMSS scales to the fixed active maintainer pools
-  plus the demand-sized community pool, including zero.
+- Budget `dbatools-ci-budget` covers the resource group with monthly spend alerts.
+- Reconcile removes stale offline and never-registered instances. Inspect
+  `FLEETSTAT` for VM age, boot and first observed online time. Observations
+  are sampled by the controller and can lag actual startup.
 - Reconcile reaps orphaned NICs and instance public IPs every pass (snapshot at the start,
   delete only what was orphaned then and still is), so IP-hours track VM-hours instead of
   outliving them.
