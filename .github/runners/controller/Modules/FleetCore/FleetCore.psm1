@@ -131,6 +131,14 @@ function Initialize-FleetContext {
 
     $bootstrapPath = Resolve-FleetFile -Name "bootstrap-runner.ps1"
 
+    $maintainers = @([string]$config["BOOST_USERS"] -split "\s+" | Where-Object { $PSItem })
+    $demandPools = @([string]$config["DEMAND_POOLS"] -split "\s+" | Where-Object { $PSItem } | Sort-Object -Unique)
+    foreach ($pool in $demandPools) {
+        if ($pool -notin $maintainers -and $pool -ne "community") {
+            throw "Unknown DEMAND_POOLS entry '$pool'"
+        }
+    }
+
     $script:Fleet = @{
         Repo                    = $env:REPO
         ResourceGroup           = $env:RG
@@ -146,7 +154,8 @@ function Initialize-FleetContext {
         CommunityGraceMinutes   = [int]$config["COMMUNITY_GRACE_MINUTES"]
         MaxRunners              = [int]$config["MAX_RUNNERS"]
         WarmFloor               = [int]$config["WARM_FLOOR"]
-        Maintainers             = @([string]$config["BOOST_USERS"] -split "\s+" | Where-Object { $PSItem })
+        Maintainers             = $maintainers
+        DemandPools             = $demandPools
         OptInPushUsers          = @([string]$config["OPT_IN_PUSH_USERS"] -split "\s+" | Where-Object { $PSItem })
         CiMarker                = [string]$config["CI_MARKER"]
         BotLogin                = [string]$config["BOT_LOGIN"]
@@ -534,7 +543,13 @@ function Get-FleetState {
         Path      = "repos/$($script:Fleet.Repo)/actions/runners?per_page=100"
         Operation = "list GitHub runners"
     }
-    $runnerResponse = Invoke-GhJson @splatRunners
+    if ($script:Fleet.DemandPools) {
+        $runnerResponse = @{
+            runners = @(Get-FleetGitHubItem -Path "repos/$($script:Fleet.Repo)/actions/runners" -Collection "runners")
+        }
+    } else {
+        $runnerResponse = Invoke-GhJson @splatRunners
+    }
     if ($runnerResponse.runners -isnot [array]) {
         # The runners endpoint always ships a runners array, even when it is empty,
         # so a response without one -- or with one of any other shape -- is a
@@ -777,6 +792,138 @@ function Remove-OrphanedNetworking {
         $null = Invoke-ArmOperation @splatDeletePip
     }
     Write-Host "reaped orphans: nics=$($staleNics.Count) pips=$($stalePips.Count)"
+}
+
+function Add-FleetGitHubPage {
+    param($Listing, $Response)
+
+    $collection = $Listing.Collection
+    $items = $Response.$collection
+    $count = 0
+    if ($items -isnot [array] -or
+        -not [int]::TryParse([string]$Response.total_count, [ref]$count) -or $count -lt 0 -or $count -gt 1000 -or
+        ($null -ne $Listing.Total -and $Listing.Total -ne $count)) {
+        throw (New-TransientFleetException -Message "Incomplete $collection listing")
+    }
+    $Listing.Total = $count
+    foreach ($item in $items) {
+        $key = [string]$item.id
+        if (-not $key -or $Listing.Items.Contains($key)) {
+            throw (New-TransientFleetException -Message "Missing or duplicate ID in $collection")
+        }
+        $Listing.Items[$key] = $item
+    }
+    if ($Listing.Items.Count -gt $count -or ($Listing.Items.Count -lt $count -and $items.Count -lt $Listing.PageSize)) {
+        throw (New-TransientFleetException -Message "Incomplete $collection listing")
+    }
+}
+
+function Get-FleetGitHubItem {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Path,
+        [Parameter(Mandatory)]
+        [ValidateSet("workflow_runs", "jobs", "runners")]
+        [string]$Collection,
+        [ValidateRange(1, 100)]
+        [int]$PageSize = 100
+    )
+
+    # A missing page must never look like an empty queue. Refuse moving or
+    # truncated listings, including GitHub's 1,000-result filtered search limit.
+    $separator = if ($Path.Contains("?")) { "&" } else { "?" }
+    $listing = @{
+        Collection = $Collection
+        PageSize   = $PageSize
+        Total      = $null
+        Items      = [ordered]@{}
+    }
+    $page = 1
+    do {
+        $pagePath = "$Path${separator}per_page=$PageSize&page=$page"
+        $response = Invoke-GhJson -Path $pagePath -Operation "read $Collection page $page"
+        Add-FleetGitHubPage -Listing $listing -Response $response
+        $page++
+    } while ($listing.Items.Count -lt $listing.Total)
+    $listing.Items.Values
+}
+
+function Get-ReleasedCiJob {
+    # Query by status so that retries of old runs outside the most recent 100
+    # builds are visible. A run can change status between reads.
+    $runs = @{}
+    $base = "repos/$($script:Fleet.Repo)/actions"
+    foreach ($status in @("pending", "waiting", "queued", "in_progress")) {
+        $path = "$base/workflows/$($script:Fleet.CiWorkflow)/runs?status=$status"
+        foreach ($run in Get-FleetGitHubItem -Path $path -Collection "workflow_runs") {
+            if (-not $run.run_attempt) {
+                throw (New-TransientFleetException -Message "Missing attempt for run $($run.id)")
+            }
+            $runs[[string]$run.id] = $run
+        }
+    }
+    foreach ($run in $runs.Values) {
+        $jobPath = "$base/runs/$($run.id)/attempts/$($run.run_attempt)/jobs"
+        foreach ($job in Get-FleetGitHubItem -Path $jobPath -Collection "jobs") {
+            if ($job.run_id -ne $run.id -or $job.run_attempt -ne $run.run_attempt) {
+                throw (New-TransientFleetException -Message "Inconsistent attempt for run $($run.id)")
+            }
+            $job
+        }
+    }
+}
+
+function Get-FleetPoolPlan {
+    param($Desired, $State, [object[]]$Jobs)
+
+    $targets = [ordered]@{}
+    foreach ($pool in $Desired.Keys) {
+        $targets[$pool] = $Desired[$pool]
+    }
+    $uncertain = @()
+    foreach ($lane in $script:Fleet.DemandPools) {
+        $limit = if ($lane -eq "community") { $script:Fleet.CommunityCount } else { $script:Fleet.MaintainerCount }
+        $members = @($State.Vms | Where-Object { (Get-VmPool -Vm $PSItem) -eq $lane })
+        $busy = @($State.Runners | Where-Object { $PSItem.busy -and (Get-RunnerPool -Runner $PSItem) -eq $lane })
+        $splatReleased = @{
+            Jobs            = $Jobs
+            Pool            = $lane
+            Limit           = $limit
+            RunnerLabel     = $script:Fleet.RunnerLabel
+            PoolLabelPrefix = $script:Fleet.PoolLabelPrefix
+            BusyRunnerId    = @($busy | ForEach-Object { $PSItem.id })
+        }
+        $target = Get-ReleasedRunnerCount @splatReleased
+        if ($null -eq $target -or ($busy | Where-Object { $PSItem.name -notin $members.name })) {
+            Write-Warning "Uncertain job assignments for $lane, holding current membership this pass"
+            $uncertain += $lane
+            $target = $members.Count
+        }
+        Write-Host "released pool=$lane target=$target busy=$($busy.Count) members=$($members.Count)"
+        $targets[$lane] = $target
+    }
+    Assert-RunnerPoolLimit -Desired $targets -MaxRunners $script:Fleet.MaxRunners
+    [pscustomobject]@{
+        Desired        = $targets
+        UncertainPools = $uncertain
+    }
+}
+
+function Read-FleetPoolPlan {
+    param($Desired, $State)
+
+    if (-not $script:Fleet.DemandPools) {
+        return [pscustomobject]@{
+            Desired        = $Desired
+            UncertainPools = @()
+        }
+    }
+    $splatPlan = @{
+        Desired = $Desired
+        State   = $State
+        Jobs    = @(Get-ReleasedCiJob)
+    }
+    Get-FleetPoolPlan @splatPlan
 }
 
 function Read-CiRunJob {
@@ -1068,11 +1215,9 @@ function Get-RunnerDemand {
         DirectTriggerMessage    = $DirectTriggerMessage
         PoolJobDemand           = $poolJobDemand
         WarmFloor               = $script:Fleet.WarmFloor
+        DemandPools             = $script:Fleet.DemandPools
     }
     $desired = Get-DesiredRunnerPools @splatPolicy
-
-    $total = ($desired.Values | Measure-Object -Sum).Sum
-    Write-Host "desired pools: $(($desired.GetEnumerator() | ForEach-Object { "$($PSItem.Key)=$($PSItem.Value)" }) -join ", ") total=$total"
     $splatDispatch = @{
         Events               = $events
         WorkflowRuns         = $workflowRuns
@@ -1113,8 +1258,27 @@ function Invoke-MarkedCiDispatch {
     Write-Host "dispatched marked CI ref=$($Request.Ref) sha=$($Request.Sha)"
 }
 
-function Set-UnallocatedVmPool {
-    param($State, $Desired)
+function Test-FleetAllocationNeeded {
+    param($State)
+
+    # With no VMs or only online runners there is nothing to assign or
+    # bootstrap. Save the job scan for the trim and capacity decision.
+    if (-not $script:Fleet.DemandPools) {
+        return $true
+    }
+    $online = @($State.Runners | Where-Object status -EQ "online" | ForEach-Object { $PSItem.name })
+    foreach ($vm in $State.Vms) {
+        if ($vm.name -notin $online) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Get-UnallocatedVmPlan {
+    param($State, $Plan)
+
+    $assignments = @()
     $available = New-Object -TypeName "System.Collections.Generic.Queue[object]"
     foreach ($vm in $State.Vms | Sort-Object created) {
         $runner = Get-RunnerForVm -State $State -VmName $vm.name
@@ -1123,15 +1287,41 @@ function Set-UnallocatedVmPool {
         }
     }
 
-    foreach ($pool in $Desired.Keys) {
+    foreach ($pool in $Plan.Desired.Keys) {
+        if ($pool -in $Plan.UncertainPools) {
+            continue
+        }
         $current = @($State.Vms | Where-Object { (Get-VmPool -Vm $PSItem) -eq $pool }).Count
-        $deficit = $Desired[$pool] - $current
+        $deficit = $Plan.Desired[$pool] - $current
         while ($deficit -gt 0 -and $available.Count -gt 0) {
-            $vm = $available.Dequeue()
-            Set-VmPool -Vm $vm -Pool $pool
+            $assignments += [pscustomobject]@{
+                Vm   = $available.Dequeue()
+                Pool = $pool
+            }
             $deficit--
         }
     }
+
+    # An untagged VM may be the last member of an earlier scale-out. Only a
+    # reliable snapshot can identify which unassigned VMs are genuinely excess.
+    $surplus = @()
+    if (-not $Plan.UncertainPools) {
+        $surplus = @($available | ForEach-Object { $PSItem.name })
+    }
+    [pscustomobject]@{
+        Assignments = $assignments
+        Surplus     = $surplus
+    }
+}
+
+function Set-UnallocatedVmPool {
+    param($State, $Plan)
+
+    $allocation = Get-UnallocatedVmPlan -State $State -Plan $Plan
+    foreach ($assignment in $allocation.Assignments) {
+        Set-VmPool -Vm $assignment.Vm -Pool $assignment.Pool
+    }
+    $allocation.Surplus
 }
 
 function Invoke-VmRunCommand {
@@ -1223,9 +1413,9 @@ function Invoke-VmRunCommand {
     [string]@($result.value)[0].message
 }
 
-function Register-PoolVms {
+function Get-PoolRegistration {
     param($State, $Desired)
-    $tasks = @()
+
     foreach ($vm in $State.Vms) {
         $pool = Get-VmPool -Vm $vm
         $runner = Get-RunnerForVm -State $State -VmName $vm.name
@@ -1238,7 +1428,19 @@ function Register-PoolVms {
         if ($vm.provisioning -ne "Succeeded") {
             continue
         }
-        $labels = "$($script:Fleet.RunnerLabel),$($script:Fleet.PoolLabelPrefix)$pool"
+        [pscustomobject]@{
+            Vm     = $vm
+            Labels = "$($script:Fleet.RunnerLabel),$($script:Fleet.PoolLabelPrefix)$pool"
+        }
+    }
+}
+
+function Register-PoolVms {
+    param($State, $Desired)
+    $tasks = @()
+    foreach ($registration in Get-PoolRegistration -State $State -Desired $Desired) {
+        $vm = $registration.Vm
+        $labels = $registration.Labels
         if (Test-FleetDryRun -Decision "register vm=$($vm.name) labels=$labels") {
             continue
         }
@@ -1386,8 +1588,6 @@ function Invoke-FleetReconcile {
         if ($demand.Dispatch) {
             Invoke-MarkedCiDispatch -Request $demand.Dispatch
         }
-        $desired = $demand.Desired
-        $desiredTotal = ($desired.Values | Measure-Object -Sum).Sum
         $state = Get-FleetState
 
         # Migrate or remove generic pre-pool runners without interrupting active jobs.
@@ -1403,10 +1603,14 @@ function Invoke-FleetReconcile {
         }
 
         $state = Get-FleetState
-        Set-UnallocatedVmPool -State $state -Desired $desired
-        $state = Get-FleetState
-        Register-PoolVms -State $state -Desired $desired
-        $state = Get-FleetState
+        $surplus = @()
+        if (Test-FleetAllocationNeeded -State $state) {
+            $plan = Read-FleetPoolPlan -Desired $demand.Desired -State $state
+            $surplus = @(Set-UnallocatedVmPool -State $state -Plan $plan)
+            $state = Get-FleetState
+            Register-PoolVms -State $state -Desired $plan.Desired
+            $state = Get-FleetState
+        }
         Set-VmOnlineObservedAt -State $state -Vms $state.Vms
 
         # Remove dead runners and trim pools whose hot window has ended.
@@ -1415,7 +1619,9 @@ function Invoke-FleetReconcile {
             $runner = Get-RunnerForVm -State $state -VmName $vm.name
             $ageMinutes = Get-VmAgeMinutes -Vm $vm
             if (-not $pool -and -not $runner) {
-                Remove-FleetVm -State $state -Vm $vm -Reason "unallocated capacity exceeds all active pool targets"
+                if (-not $script:Fleet.DemandPools -or $vm.name -in $surplus) {
+                    Remove-FleetVm -State $state -Vm $vm -Reason "unallocated capacity exceeds all active pool targets"
+                }
             } elseif ($runner -and $runner.status -eq "offline" -and $ageMinutes -gt 15) {
                 Remove-FleetVm -State $state -Vm $vm -Reason "runner offline after bootstrap grace period"
             } elseif (-not $runner -and $pool -and $ageMinutes -gt 45) {
@@ -1423,7 +1629,12 @@ function Invoke-FleetReconcile {
             }
         }
 
+        # VM registration and cleanup can outlive a short job. Refresh the
+        # assignments before trimming or buying replacement machines.
         $state = Get-FleetState
+        $plan = Read-FleetPoolPlan -Desired $demand.Desired -State $state
+        $desired = $plan.Desired
+        $beforeTrim = $script:Fleet.DeletedVms.Count
         foreach ($pool in $desired.Keys) {
             $poolVms = @($state.Vms | Where-Object { (Get-VmPool -Vm $PSItem) -eq $pool } | Sort-Object created)
             $excess = $poolVms.Count - $desired[$pool]
@@ -1473,6 +1684,14 @@ function Invoke-FleetReconcile {
             # Neither figure may price a capacity step.
             throw (New-TransientFleetException -Message "fleet inventory read returned no VM or runner list; skipping the pass rather than pricing a step from a guessed inventory")
         }
+        # Individual ARM deletions wait for completion. Jobs in other pools may
+        # have finished or disappeared during that wait.
+        if ($script:Fleet.DemandPools -and $script:Fleet.DeletedVms.Count -gt $beforeTrim) {
+            $plan = Read-FleetPoolPlan -Desired $demand.Desired -State $state
+            $desired = $plan.Desired
+        }
+        $desiredTotal = ($desired.Values | Measure-Object -Sum).Sum
+        Write-Host "desired pools: $(($desired.GetEnumerator() | ForEach-Object { "$($PSItem.Key)=$($PSItem.Value)" }) -join ", ") total=$desiredTotal"
         $transitionBusy = @($state.Vms | Where-Object {
                 $runner = Get-RunnerForVm -State $state -VmName $PSItem.name
                 $pool = Get-VmPool -Vm $PSItem
@@ -1543,7 +1762,7 @@ function Invoke-FleetReconcile {
         }
 
         $state = Get-FleetState
-        Set-UnallocatedVmPool -State $state -Desired $desired
+        $null = Set-UnallocatedVmPool -State $state -Plan $plan
         $state = Get-FleetState
         Register-PoolVms -State $state -Desired $desired
         $state = Get-FleetState

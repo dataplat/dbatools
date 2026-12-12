@@ -1082,6 +1082,7 @@ Describe "fail-closed settings" {
             GITHUB_APP_ID          = "1234567"
             GITHUB_INSTALLATION_ID = "7654321"
             GITHUB_APP_PRIVATE_KEY = "not-a-real-key"
+            DEMAND_POOLS           = ""
         }
         $script:SavedForInit = @{ }
         foreach ($settingName in $script:RequiredForInit.Keys) {
@@ -1096,6 +1097,24 @@ Describe "fail-closed settings" {
             [Environment]::SetEnvironmentVariable($settingName, $script:SavedForInit[$settingName])
         }
         $env:DRY_RUN = $script:SavedDryRun
+    }
+
+    BeforeEach {
+        $env:DRY_RUN = "true"
+        $env:DEMAND_POOLS = ""
+    }
+
+    It "enables only the named pools and ignores duplicate names" {
+        $env:DEMAND_POOLS = "potatoqualitee  community potatoqualitee"
+        $context = Initialize-FleetContext
+        $context.DemandPools.Count | Should -Be 2
+        $context.DemandPools | Should -Contain "potatoqualitee"
+        $context.DemandPools | Should -Contain "community"
+    }
+
+    It "rejects a typo in the pool selection before reconciling" {
+        $env:DEMAND_POOLS = "potatoqualitee comunity"
+        { Initialize-FleetContext } | Should -Throw "*Unknown DEMAND_POOLS entry*comunity*"
     }
 
     It "refuses to start unless DRY_RUN says exactly true or false" {
