@@ -2522,6 +2522,78 @@ VALUES (0.1, 0.1), (0.2, 0.2), (1E-05, 1E-05), (0.3, 0.3),
         }
     }
 
+    Context "When a CSV has text codes that parse as floats" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $mixedPath = Join-Path $tempPath "mixed-keys"
+            $null = New-Item -Path $mixedPath -ItemType Directory
+            $splatMixedQuery = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = @"
+CREATE TABLE dbo.MixedKeys (
+    Id INT IDENTITY PRIMARY KEY,
+    Code VARCHAR(12) NOT NULL,
+    IndexedValue FLOAT NOT NULL UNIQUE,
+    PlainValue FLOAT NOT NULL
+);
+INSERT INTO dbo.MixedKeys (Code, IndexedValue, PlainValue)
+VALUES ('00123', 123, 456), ('00456', 456, 123), ('0.40', 0.4, 12), ('1.2e+001', 12, 0.4);
+"@
+            }
+            $null = Invoke-DbaQuery @splatMixedQuery
+            $splatMixedConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "MixedKeys"
+                Path        = $mixedPath
+            }
+            $mixedFile = New-DbaDbMaskingConfig @splatMixedConfig
+            $mixedConfig = Get-Content -Path $mixedFile.FullName -Raw | ConvertFrom-Json
+            foreach ($mixedColumn in $mixedConfig.Tables[0].Columns) {
+                $mixedColumn.Deterministic = $true
+                if ($mixedColumn.ColumnType -eq "float") {
+                    $mixedColumn.MaskingType = "Random"
+                    $mixedColumn.SubType = "Number"
+                    $mixedColumn.MinValue = 201
+                    $mixedColumn.MaxValue = 300
+                }
+            }
+            $mixedConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $mixedFile.FullName
+            $mixedCsv = Join-Path $mixedPath "codes.csv"
+            Set-Content -Path $mixedCsv -Value @(
+                "ValueKey,NewValue",
+                "00123,ABCDE",
+                "00456,98765",
+                "0.40,87654",
+                "1.2e+001,76543"
+            )
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatMixedMask = @{
+                SqlInstance        = $TestConfig.InstanceSingle
+                Database           = $dbName
+                FilePath           = $mixedFile.FullName
+                DictionaryFilePath = $mixedCsv
+            }
+            $mixedResult = @(Invoke-DbaDbDataMasking @splatMixedMask)
+            $mixedWarning = $WarnVar
+            $splatMixedQuery.Query = "SELECT Code, IndexedValue, PlainValue FROM dbo.MixedKeys ORDER BY Id"
+            $mixedRows = @(Invoke-DbaQuery @splatMixedQuery)
+        }
+
+        It "Keeps the text mappings separate from indexed and ordinary float values" {
+            $mixedWarning | Should -BeNullOrEmpty
+            ($mixedResult | Where-Object Table -eq "MixedKeys").Status | Should -Be "Successful"
+            $mixedRows.Code | Should -BeExactly @("ABCDE", "98765", "87654", "76543")
+            foreach ($mixedRow in $mixedRows) {
+                $mixedRow.IndexedValue | Should -BeGreaterOrEqual 201
+                $mixedRow.IndexedValue | Should -BeLessOrEqual 300
+            }
+            $mixedRows.PlainValue | Should -Be $mixedRows[1, 0, 3, 2].IndexedValue
+        }
+    }
+
     Context "When a row has no value for a generator that works on the value" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true

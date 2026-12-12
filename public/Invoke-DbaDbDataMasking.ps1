@@ -354,7 +354,7 @@ SELECT NewValue FROM [$pendingTableName] WHERE $predicate;
                 $mapping = $server.Databases["tempdb"].Query($lookupSql)
             }
             $replacement = $mapping.NewValue
-            if ($null -eq $mapping -and $SourceValue -is [double]) {
+            if ($null -eq $mapping -and $MaskColumn.ColumnType -eq "float" -and $SourceValue -is [double]) {
                 $replacement = $legacyFloatValues[$SourceValue]
             }
             @{
@@ -551,7 +551,14 @@ CREATE INDEX IX_ValueKey ON dbo.DeterministicValues (KeyChecksum);
                         $parsedFloat = 0.0
                         foreach ($entry in $server.Databases["tempdb"].Query($query)) {
                             if ([double]::TryParse($entry.ValueKey, [System.Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$parsedFloat)) {
-                                if ($legacyFloatValues.ContainsKey($parsedFloat)) {
+                                # Reproduce the old unquoted PowerShell literal. SQL Server kept
+                                # decimal text but formatted exponents with six significant digits.
+                                # A text code such as 00123 parses as 123 but was never its float key.
+                                $legacyKey = $parsedFloat.ToString("G15", [cultureinfo]::InvariantCulture)
+                                if ($legacyKey.Contains("E")) {
+                                    $legacyKey = $parsedFloat.ToString("0.#####e+000", [cultureinfo]::InvariantCulture)
+                                }
+                                if ($legacyFloatValues.ContainsKey($parsedFloat) -or $entry.ValueKey -cne $legacyKey) {
                                     $legacyFloatValues[$parsedFloat] = $null
                                 } else {
                                     $legacyFloatValues[$parsedFloat] = $entry.NewValue
