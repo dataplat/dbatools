@@ -706,26 +706,25 @@ function Set-VmOnlineObservedAt {
 
 function Remove-FleetVm {
     param($State, $Vm, [string]$Reason)
-    if (-not $script:Fleet.DeletedVms.Add($Vm.name)) {
+    if ($script:Fleet.DeletedVms.Contains($Vm.name)) {
         return
     }
     $runner = Get-RunnerForVm -State $State -VmName $Vm.name
-    if (-not $runner -and $script:Fleet.DemandPools -and -not $script:Fleet.DryRun) {
+    if (-not $runner -and $script:Fleet.DemandPools) {
         # The job scan and earlier deletions can outlive registration. Without
         # a runner ID there is no GitHub DELETE to refuse a newly claimed job.
         $path = "repos/$($script:Fleet.Repo)/actions/runners"
-        $fresh = @(Get-FleetGitHubItem -Path $path -Collection "runners")
-        if ($Vm.name -in $fresh.name) {
-            $null = $script:Fleet.DeletedVms.Remove($Vm.name)
+        $fresh = @{ Runners = @(Get-FleetGitHubItem -Path $path -Collection "runners") }
+        if (Get-RunnerForVm -State $fresh -VmName $Vm.name) {
             Write-Host "preserving $($Vm.name) because it registered during cleanup"
             return
         }
     }
     if ($runner -and $runner.busy) {
-        $null = $script:Fleet.DeletedVms.Remove($Vm.name)
         Write-Host "preserving busy $($Vm.name) despite: $Reason"
         return
     }
+    $null = $script:Fleet.DeletedVms.Add($Vm.name)
     Write-Host "deleting $($Vm.name) -- $Reason"
     if (-not $script:Fleet.DryRun) {
         if ($runner) {
@@ -1441,10 +1440,14 @@ function Get-UnallocatedVmPlan {
     if (-not $Plan.UncertainPools) {
         $surplus = @($available | ForEach-Object { $PSItem.name })
     }
+    # When every slot is still missing, no usable member or new assignment
+    # will keep the fleet alive. A busy runner outside its target still stays.
+    $total = ($Plan.Desired.Values | Measure-Object -Sum).Sum
     [pscustomobject]@{
         Assignments = $assignments
         Surplus     = $surplus
         Missing     = $missing
+        CanDrain    = $missing -eq $total -and -not ($State.Runners | Where-Object busy)
     }
 }
 
@@ -1465,6 +1468,12 @@ function Get-FleetGrowthStep {
     }
     if ($Snapshot.Nominal -ge 35 -and $Snapshot.ProvisioningState -in @("Succeeded", "Failed", "Canceled")) {
         Write-Warning "Nominal VMSS capacity is at the hard limit. Growth must wait for empty-fleet reclaim."
+    }
+    # A partial purchase would keep the fleet nonempty at the nominal
+    # ceiling. Let cleanup finish and the verified empty-fleet path reset
+    # capacity instead. Never assume that the planned trim actually succeeded.
+    if ($Allocation.CanDrain -and $Allocation.Missing -gt (35 - $Snapshot.Nominal)) {
+        return
     }
     $splatGrowth = @{
         ProvisioningState = $Snapshot.ProvisioningState
@@ -1823,6 +1832,16 @@ function Get-FleetFinalCapacityStep {
     # Never charge for the same shortfall twice in one invocation.
     if ($null -ne $EarlyGrowth) {
         return
+    }
+    # ARM can still list a VM after its deletion completed. When those are
+    # the only names left, wait for a truly empty read before using the last
+    # nominal slots. Never subtract these names to authorize a down-PATCH.
+    if ($script:Fleet.DemandPools -and $Target -gt (35 - $Snapshot.Nominal) -and
+        $Snapshot.State.Vms.Count -gt 0 -and $script:Fleet.DeletedVms.Count -gt 0) {
+        $remaining = @($Snapshot.State.Vms | Where-Object { -not $script:Fleet.DeletedVms.Contains($PSItem.name) })
+        if (-not $remaining) {
+            return
+        }
     }
     $splatCapacityStep = @{
         ProvisioningState = $Snapshot.ProvisioningState

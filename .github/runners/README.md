@@ -70,8 +70,11 @@ existing policies. This setting does not change the legacy CLI or the janitor.
   trimming before making any remaining scale decision.
 * Flexible VMSS can retain a higher nominal capacity after individual deletes.
   The nominal ceiling stays at 35 even if the physical limit is lowered. When
-  nominal capacity reaches 35, growth waits for the fleet to empty. Look for
-  the hard limit warning and compare `capacity` with `actual_capacity`.
+  nominal capacity reaches 35, growth waits for the fleet to empty. If the
+  remaining slots cannot cover demand and every current VM can drain, defer
+  early growth. After cleanup, verify the empty fleet before resetting nominal
+  capacity. The next pass can then request the full target. If a busy runner
+  must stay, use the remaining slots immediately.
 * Protect busy runners and trim spent members before usable idle runners.
   With demand sizing enabled, submit Azure
   removals in groups of up to ten. Wait for completion before recording each

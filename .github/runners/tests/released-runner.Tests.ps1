@@ -241,6 +241,62 @@ Describe "Pool selection and reconciliation" -Tag UnitTests {
             }
         }
 
+        It "lets the last idle VM drain before a clipped purchase and then requests all 15 slots" {
+            InModuleScope FleetCore {
+                $script:Fleet.DemandPools = @("community")
+                $script:splatPlan.Desired.andreasjordan = 10
+                $script:splatPlan.Jobs = $script:splatPlan.Jobs[0..4]
+                $script:state.Vms = @(@{ name = "last"; tags = @{ runnerPool = "potatoqualitee" } })
+                $script:state.Runners = @(@{ name = "last"; status = "online"; busy = $false })
+                $inventory = @{
+                    State             = $script:state
+                    Nominal           = 34
+                    ProvisioningState = "Succeeded"
+                }
+                $plan = Get-FleetPoolPlan @script:splatPlan
+                $allocation = Get-UnallocatedVmPlan -State $script:state -Plan $plan
+                $allocation.Missing | Should -Be 15
+                $growth = Get-FleetGrowthStep -Snapshot $inventory -Allocation $allocation
+                $growth | Should -BeNullOrEmpty
+                $trim = @(Get-FleetTrimCandidate -State $script:state -Plan $plan)
+                $trim.Count | Should -Be 1
+                $trim[0].Vm.name | Should -Be "last"
+
+                $splatFinal = @{
+                    Snapshot    = $inventory
+                    Target      = ($plan.Desired.Values | Measure-Object -Sum).Sum
+                    EarlyGrowth = $growth
+                }
+                # A claim during cleanup means the VM must stay. Take the last
+                # slot, but defer if ARM is just repeating a completed delete.
+                $script:state.Runners[0].busy = $true
+                $busy = Get-UnallocatedVmPlan -State $script:state -Plan $plan
+                Get-FleetGrowthStep -Snapshot $inventory -Allocation $busy | Should -Be 35
+                $script:Fleet.DeletedVms = New-Object -TypeName "System.Collections.Generic.HashSet[string]"
+                $splatRemove = @{
+                    State  = $script:state
+                    Vm     = $trim[0].Vm
+                    Reason = $trim[0].Reason
+                }
+                $script:Fleet.DryRun | Should -BeTrue
+                Remove-FleetVm @splatRemove
+                $script:Fleet.DeletedVms.Count | Should -Be 0
+                Get-FleetFinalCapacityStep @splatFinal | Should -Be 35
+                $script:state.Runners[0].busy = $false
+                Remove-FleetVm @splatRemove
+                $script:Fleet.DeletedVms.Count | Should -Be 1
+                Get-FleetFinalCapacityStep @splatFinal | Should -BeNullOrEmpty
+
+                $script:state.Vms = @()
+                $script:state.Runners = @()
+                $refreshed = Get-FleetPoolPlan @script:splatPlan
+                $splatFinal.Target = ($refreshed.Desired.Values | Measure-Object -Sum).Sum
+                Get-FleetFinalCapacityStep @splatFinal | Should -Be 0
+                $inventory.Nominal = 0
+                Get-FleetFinalCapacityStep @splatFinal | Should -Be 15
+            }
+        }
+
         It "caps ten queued community jobs at five" {
             InModuleScope FleetCore {
                 $plan = Get-FleetPoolPlan @script:splatPlan
@@ -727,6 +783,19 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
             $released = Get-FleetPoolPlan @splatReplay
             $released.UncertainPools | Should -BeNullOrEmpty
             $released.Desired[$pool] | Should -Be ([math]::Min($cap, $matrix.Count))
+
+            # A different pool's last idle VM can drain. Leave the final
+            # nominal slot unused unless it covers the entire shortfall.
+            $oldPool = if ($pool -eq "community") { "potatoqualitee" } else { "community" }
+            $inventory.State = @{
+                Vms     = @(@{ name = "last"; tags = @{ runnerPool = $oldPool } })
+                Runners = @(@{ name = "last"; status = "online"; busy = $false })
+            }
+            $allocation = Get-UnallocatedVmPlan -State $inventory.State -Plan $released
+            $inventory.Nominal = 34
+            Get-FleetGrowthStep -Snapshot $inventory -Allocation $allocation | Should -BeNullOrEmpty
+            $inventory.Nominal = 35 - $released.Desired[$pool]
+            Get-FleetGrowthStep -Snapshot $inventory -Allocation $allocation | Should -Be 35
         }
     }
 
