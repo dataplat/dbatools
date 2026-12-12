@@ -52,8 +52,11 @@ existing policies. This setting does not change the legacy CLI or the janitor.
   completed jobs contribute zero. A selected pool has no warm floor or idle
   grace. It may pay a cold-start delay on the next release.
 * Match assignments against busy runners. Hold a pool at its observed size
-  when those records disagree. Incomplete pages stop the pass. A subsequent
-  event or the safety timer retries with fresh state.
+  when those records disagree. Preserve unallocated machines until a reliable
+  inventory and job snapshot identify them as surplus. Incomplete pages stop
+  the pass. A subsequent event or the safety timer retries with fresh state.
+* Check `MAX_RUNNERS` against the combined targets for selected and legacy pools.
+  Refresh released demand after trimming VMs, before ordering more capacity.
 * Existing and starting VMs count toward the target. Trim idle excess individually,
   preserving busy runners. Scale out only for a remaining fleet deficit when
   Azure has settled. Reclaim nominal capacity downward only on an empty fleet.

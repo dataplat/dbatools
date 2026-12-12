@@ -536,6 +536,15 @@ function Get-FleetCapacityStep {
     return $null
 }
 
+function Assert-RunnerPoolLimit {
+    param($Desired, [int]$MaxRunners)
+
+    $total = ($Desired.Values | Measure-Object -Sum).Sum
+    if ($total -gt $MaxRunners) {
+        throw "Pool policy requests $total runners but MAX_RUNNERS is $MaxRunners"
+    }
+}
+
 function Get-DesiredRunnerPools {
     [CmdletBinding()]
     param(
@@ -565,7 +574,8 @@ function Get-DesiredRunnerPools {
         [string]$DirectTriggerMessage = "",
         [hashtable]$PoolJobDemand = @{ },
         [ValidateRange(0, 35)]
-        [int]$WarmFloor = 0
+        [int]$WarmFloor = 0,
+        [string[]]$DemandPools = @()
     )
 
     $maintainerCutoff = $Now.AddMinutes(-$MaintainerWindowMinutes)
@@ -616,9 +626,14 @@ function Get-DesiredRunnerPools {
         [math]::Min($CommunityCount, $WarmFloor)
     }
 
-    $total = ($desired.Values | Measure-Object -Sum).Sum
-    if ($total -gt $MaxRunners) {
-        throw "Pool policy requests $total runners but MAX_RUNNERS is $MaxRunners"
+    # FleetCore fills selected lanes from the job and runner snapshots and
+    # validates the combined target before using it. Keep legacy callers strict.
+    if ($DemandPools) {
+        foreach ($pool in $DemandPools) {
+            $desired[$pool] = 0
+        }
+    } else {
+        Assert-RunnerPoolLimit -Desired $desired -MaxRunners $MaxRunners
     }
     return $desired
 }
