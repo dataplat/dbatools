@@ -273,6 +273,17 @@ function Invoke-DbaDbDataMasking {
         function ConvertTo-MaskingSqlLiteral {
             param ($MaskColumn, $Value)
 
+            # Keep the round-trip text in both dictionary columns. An unquoted exponent is a SQL float,
+            # which SQL Server rounds to six significant digits when converting it back to text.
+            if ($MaskColumn.ColumnType -in "float", "real") {
+                if ($Value -is [double]) {
+                    return "N'$($Value.ToString("G17", [cultureinfo]::InvariantCulture))'"
+                }
+                if ($Value -is [single]) {
+                    return "N'$($Value.ToString("G9", [cultureinfo]::InvariantCulture))'"
+                }
+            }
+
             # Convert-DbaMaskingValue takes nothing and an empty text for no value, which a column that takes no
             # NULL cannot be given. It warns about that itself, which it would do for every try of a row of a
             # unique index, so the caller is told here and decides what to warn about. A 0 and a false are
@@ -304,6 +315,7 @@ function Invoke-DbaDbDataMasking {
             # Preserve the key format of exported dictionaries (for example ISO dates).
             # Compare as varchar so SQL Server never casts the rest of the dictionary
             # to the type of a numeric source column.
+            # Use its Unicode counterpart throughout so tempdb's code page cannot change the key.
             if ($null -eq $SourceValue -or $SourceValue -is [DBNull] -or $SourceValue -eq "") {
                 return
             }
@@ -316,7 +328,7 @@ function Invoke-DbaDbDataMasking {
             } else {
                 $literal = ConvertTo-MaskingSqlLiteral -MaskColumn $MaskColumn -Value $SourceValue
             }
-            "CONVERT(varchar(max), $literal)"
+            "CONVERT(nvarchar(max), $literal)"
         }
 
         function Test-MaskingPeriodicNull {
@@ -460,16 +472,18 @@ function Invoke-DbaDbDataMasking {
                 }
 
                 # Create the deterministic value table
-                $query = "
-                    CREATE TABLE dbo.DeterministicValues
-                    (
-                        [ValueKey] VARCHAR(900),
-                        [NewValue] NVARCHAR(900)
-                    )
-
-                    CREATE UNIQUE NONCLUSTERED INDEX UNX__DeterministicValues_ValueKey
-                    ON dbo.DeterministicValues ( ValueKey )
-                "
+                # All 900 characters of an existing dictionary key must still fit. Index a checksum
+                # because the Unicode key can exceed the index byte limit. Always compare the full
+                # key too, using tempdb's collation, since distinct keys can have the same checksum.
+                $query = @"
+CREATE TABLE dbo.DeterministicValues
+(
+    ValueKey NVARCHAR(900),
+    NewValue NVARCHAR(900),
+    KeyChecksum AS CHECKSUM(ValueKey)
+);
+CREATE INDEX IX_ValueKey ON dbo.DeterministicValues (KeyChecksum);
+"@
 
                 $null = $server.Databases['tempdb'].Query($query)
 
@@ -487,6 +501,13 @@ function Invoke-DbaDbDataMasking {
                         } else {
                             Stop-Function -Message "Could not import dictionary file '$file'" -Target $file
                         }
+                    }
+
+                    # Generated keys are looked up before insertion. Check bulk imports for duplicates
+                    # explicitly now that the full key cannot be covered by a unique index.
+                    $query = "SELECT TOP (1) 1 AS DuplicateKey FROM dbo.DeterministicValues GROUP BY ValueKey HAVING COUNT(*) > 1;"
+                    if ($server.Databases["tempdb"].Query($query)) {
+                        Stop-Function -Message "The imported dictionary contains duplicate keys." -Continue
                     }
                 }
 
@@ -629,7 +650,7 @@ function Invoke-DbaDbDataMasking {
                                     [array]$data = $db.Query($query)
                                 } else {
                                     # Get the query from the table objects
-                                    $query = ($tableobject.FilterQuery).ToLower()
+                                    $query = $tableobject.FilterQuery
 
                                     # Check if the query already contains the identifier column
                                     if (-not ($query | Select-String -Pattern $identityColumn)) {
@@ -699,6 +720,7 @@ function Invoke-DbaDbDataMasking {
                                 }
                             }
 
+                            [bool]$maskingErrorFlag = $false
                             #region unique indexes
                             # Check if the table contains unique indexes
                             if ($WhatIfPreference -and $tableobject.HasUniqueIndex) {
@@ -861,7 +883,8 @@ function Invoke-DbaDbDataMasking {
                                             $query = @"
 SELECT TOP (0) ValueKey, NewValue, CAST(0 AS int) AS SourceRow
 INTO [$pendingTableName] FROM tempdb.dbo.DeterministicValues;
-CREATE UNIQUE INDEX [IX_ValueKey] ON [$pendingTableName] (ValueKey);
+ALTER TABLE [$pendingTableName] ADD KeyChecksum AS CHECKSUM(ValueKey);
+CREATE INDEX [IX_ValueKey] ON [$pendingTableName] (KeyChecksum);
 CREATE INDEX [IX_SourceRow] ON [$pendingTableName] (SourceRow);
 "@
                                             try {
@@ -887,6 +910,7 @@ CREATE INDEX [IX_SourceRow] ON [$pendingTableName] (SourceRow);
                                                 $insertCanChange = $false
                                                 # What this try adds to the values that wait for the dictionary
                                                 $rowAddedMappings = $false
+                                                $rowMappingErrors = @{}
                                                 # The column whose value could not be written as its data type
                                                 $unwritableColumn = $null
 
@@ -913,9 +937,9 @@ CREATE INDEX [IX_SourceRow] ON [$pendingTableName] (SourceRow);
                                                             $uniqueLookupKey = Get-MaskingDictionaryKey -MaskColumn $columnMaskInfo -SourceValue $uniqueSourceValue
                                                             if ($uniqueLookupKey) {
                                                                 $query = @"
-SELECT NewValue FROM dbo.DeterministicValues WHERE ValueKey = $uniqueLookupKey
+SELECT NewValue FROM dbo.DeterministicValues WHERE KeyChecksum = CHECKSUM($uniqueLookupKey) AND ValueKey = $uniqueLookupKey
 UNION ALL
-SELECT NewValue FROM [$pendingTableName] WHERE ValueKey = $uniqueLookupKey;
+SELECT NewValue FROM [$pendingTableName] WHERE KeyChecksum = CHECKSUM($uniqueLookupKey) AND ValueKey = $uniqueLookupKey;
 "@
                                                                 $lookupRow = $pendingDictionaryDb.Query($query)
                                                                 if ($null -ne $lookupRow) {
@@ -996,7 +1020,14 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                                             $null = $pendingDictionaryDb.Query($query)
                                                             $rowAddedMappings = $true
                                                         } catch {
-                                                            Stop-Function -Message "Could not stage a deterministic value for [$indexColumn]. SQL Server error $($_.Exception.GetBaseException().Number)."
+                                                            $stageError = $_.Exception.GetBaseException().Number
+                                                            if ($stageError -in 8152, 2628) {
+                                                                # A mapping can be too long for the dictionary even when the row fits
+                                                                # its index. Report only the accepted attempt and keep its update.
+                                                                $rowMappingErrors[$indexColumn] = $stageError
+                                                                continue
+                                                            }
+                                                            Stop-Function -Message "Could not stage a deterministic value for [$indexColumn]. SQL Server error $stageError."
                                                             return
                                                         }
                                                     }
@@ -1060,6 +1091,15 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                             # A column that is missing here got no value, which was warned about above. Its row keeps
                                             # the value that it has.
                                             $uniqueRowValues[$i] = $uniqueRowValue
+                                            foreach ($failedColumn in $rowMappingErrors.Keys) {
+                                                $maskingErrorFlag = $true
+                                                $splatStopMapping = @{
+                                                    Message  = "Could not save a deterministic value for [$failedColumn]. SQL Server error $($rowMappingErrors[$failedColumn])."
+                                                    Target   = $tableobject
+                                                    Continue = $true
+                                                }
+                                                Stop-Function @splatStopMapping
+                                            }
                                         }
                                     } else {
                                         Write-Message -Level Verbose -Message "Table [$($tableobject.Schema)].[$($tableobject.Name)] does not contain any masking index columns to process"
@@ -1076,7 +1116,6 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                             if ($Pscmdlet.ShouldProcess($instance, "Masking $($data.Count) row(s) for column [$($tablecolumns.Name -join ', ')] in $($dbName).$($tableobject.Schema).$($tableobject.Name)")) {
                                 $nullmod += [long]$data.Count * $nullColumnOffsets.Count
                                 $totalBatches = [System.Math]::Ceiling($data.Count / $BatchSize)
-                                [bool]$maskingErrorFlag = $false
 
                                 # The masking of the table is confirmed, so the dictionary takes the new values that were prepared
                                 # for the deterministic columns of its unique indexes. The loop over the rows does this for every
@@ -1155,7 +1194,7 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                                 try {
                                                     $lookupKey = Get-MaskingDictionaryKey -MaskColumn $columnobject -SourceValue $row.($columnobject.Name)
                                                     if ($lookupKey) {
-                                                        $query = "SELECT NewValue FROM dbo.DeterministicValues WHERE ValueKey = $lookupKey"
+                                                        $query = "SELECT NewValue FROM dbo.DeterministicValues WHERE KeyChecksum = CHECKSUM($lookupKey) AND ValueKey = $lookupKey"
                                                         $lookupResult = $server.Databases["tempdb"].Query($query)
                                                         $newValue = $lookupResult.NewValue
                                                     }
@@ -1575,9 +1614,11 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                 # As UTF-8, which Import-DbaCsv reads by default: Windows PowerShell writes ASCII
                                 # otherwise, and a new value with a letter outside of it came back as a question mark
                                 $splatExport = @{
-                                    Path              = $dictionaryFileName
-                                    NoTypeInformation = $true
-                                    Encoding          = "UTF8"
+                                    Path     = $dictionaryFileName
+                                    Encoding = "UTF8"
+                                }
+                                if ($PSVersionTable.PSVersion.Major -lt 6) {
+                                    $splatExport.NoTypeInformation = $true
                                 }
                                 $null = $dictResult | Export-Csv @splatExport
 

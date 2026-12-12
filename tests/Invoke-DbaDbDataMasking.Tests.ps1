@@ -1894,7 +1894,7 @@ VALUES (0), (5);
                     EnableException = $true
                 }
                 $null = Invoke-DbaQuery @splatResetTicket
-                $mappedConfig.Tables[0].FilterQuery = "SELECT Id, Code, OtherCode FROM dbo.Ticket WHERE Id = 3"
+                $mappedConfig.Tables[0].FilterQuery = "SELECT Id, Code, OtherCode FROM dbo.Ticket WHERE Id = 3 AND Code COLLATE Latin1_General_BIN2 = 'CD'"
                 $mappedConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $mappedConfigPath
                 $splatReplay = @{
                     SqlInstance        = $TestConfig.InstanceSingle
@@ -1907,7 +1907,7 @@ VALUES (0), (5);
                 $afterReplay = @(Invoke-DbaQuery @splatMappedData)
             }
 
-            It "Replays the exported mapping for both spellings and both indexed columns" {
+            It "Preserves the case of the filter and replays the mapping for both indexed columns" {
                 $replayWarning | Should -BeNullOrEmpty
                 ($replayed | Where-Object Table -eq "Ticket").Status | Should -Be "Successful"
                 $afterReplay[2].Code | Should -BeExactly $mappedData[1].Code
@@ -1946,12 +1946,22 @@ VALUES (0), (5);
             }
         }
 
+        It "Rejects duplicate keys across imports before masking the table" {
+            $beforeDuplicate = @(Invoke-DbaQuery @splatSealData)
+            $splatDuplicate = $splatSealMasking.Clone()
+            $splatDuplicate.DictionaryFilePath = @($mappedDictionaryPath, $sealDictionaryPath)
+            $duplicateResult = @(Invoke-DbaDbDataMasking @splatDuplicate)
+            ($WarnVar -join " ") | Should -BeLike "*dictionary contains duplicate keys*"
+            $duplicateResult | Where-Object Table -eq "Seal" | Should -BeNullOrEmpty
+            @(Invoke-DbaQuery @splatSealData).Code | Should -BeExactly $beforeDuplicate.Code
+        }
+
         Context "When new keys differ by case, by an accent or by a space at their end" {
             BeforeAll {
                 $splatVariants = @{
                     SqlInstance     = $TestConfig.InstanceSingle
                     Database        = $dbName
-                    Query           = "INSERT INTO dbo.Ticket (Code, OtherCode, Slot) VALUES ('QA', 'qa', 3), (N'Q' + NCHAR(193), 'QA ', 4);"
+                    Query           = "INSERT INTO dbo.Ticket (Code, OtherCode, Slot) VALUES ('QA', 'qa', 3), (N'Q' + NCHAR(193), 'QA ', 4), ('Q-A', 'QA', 5);"
                     EnableException = $true
                 }
                 $null = Invoke-DbaQuery @splatVariants
@@ -1967,11 +1977,11 @@ VALUES (0), (5);
                 $variantWarning = $WarnVar
                 $splatVariants.Database = "tempdb"
                 $splatVariants.Query = @"
-DECLARE @accent varchar(3) = N'Q' + NCHAR(193);
+DECLARE @accent nvarchar(3) = N'Q' + NCHAR(193);
 SELECT COUNT(DISTINCT k) AS KeyCount,
-       CASE WHEN 'QA' = 'qa' THEN 1 ELSE 0 END AS SameCaseKey,
-       CASE WHEN 'QA' = @accent THEN 1 ELSE 0 END AS SameAccentKey
-FROM (VALUES ('QA'), ('qa'), (@accent), ('QA ')) AS variants(k);
+       CASE WHEN N'QA' = N'qa' THEN 1 ELSE 0 END AS SameCaseKey,
+       CASE WHEN N'QA' = @accent THEN 1 ELSE 0 END AS SameAccentKey
+FROM (VALUES (N'QA'), (N'qa'), (@accent), (N'QA '), (N'Q-A')) AS variants(k);
 "@
                 $comparison = Invoke-DbaQuery @splatVariants
                 $variantExport = @(Import-Csv -Path $mappedExportFile.FullName)
@@ -1989,6 +1999,12 @@ FROM (VALUES ('QA'), ('qa'), (@accent), ('QA ')) AS variants(k);
                 if ($comparison.SameAccentKey) {
                     $variants[1].Code | Should -BeExactly $variants[0].Code
                 }
+            }
+
+            It "Distinguishes QA from Q-A even though the checksum ignores the dash" {
+                $variants[2].OtherCode | Should -BeExactly $variants[0].Code
+                ($variantExport | Where-Object ValueKey -eq "Q-A").NewValue | Should -BeExactly $variants[2].Code
+                $variants[2].Code | Should -Not -BeExactly $variants[0].Code
             }
         }
     }
@@ -2208,6 +2224,159 @@ VALUES ('08:00:00', 'short note'), ('08:00:00', REPLICATE('long note ', 95)), ('
         }
     }
 
+    Context "When a unique nonclustered index accepts a longer key than the dictionary" {
+        BeforeAll {
+            $supportsWideIndex = (Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle).VersionMajor -ge 13
+            if (-not $supportsWideIndex) {
+                return
+            }
+
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $widePath = Join-Path $tempPath "wide"
+            $null = New-Item -Path $widePath -ItemType Directory
+            $splatWideQuery = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = @"
+CREATE TABLE dbo.WideCode (Id INT IDENTITY PRIMARY KEY, Code VARCHAR(1000) NOT NULL UNIQUE NONCLUSTERED);
+CREATE TABLE dbo.WideCopy (Id INT IDENTITY PRIMARY KEY, Code VARCHAR(1000) NOT NULL);
+INSERT INTO dbo.WideCode (Code) VALUES (REPLICATE('A', 950)), (REPLICATE('B', 900));
+INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
+"@
+            }
+            $null = Invoke-DbaQuery @splatWideQuery
+            $splatWideConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = @("WideCode", "WideCopy")
+                Column      = "Code"
+                Path        = $widePath
+            }
+            $wideFile = New-DbaDbMaskingConfig @splatWideConfig
+            $wideConfig = Get-Content -Path $wideFile.FullName -Raw | ConvertFrom-Json
+            $wideConfig.Tables = @($wideConfig.Tables | Sort-Object Name)
+            foreach ($wideColumn in $wideConfig.Tables.Columns) {
+                $wideColumn.MaskingType = "Random"
+                $wideColumn.SubType = "Number"
+                $wideColumn.MinValue = 1
+                $wideColumn.MaxValue = 100
+                $wideColumn.Deterministic = $true
+            }
+            $wideConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $wideFile.FullName
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatWideMask = @{
+                SqlInstance          = $TestConfig.InstanceSingle
+                Database             = $dbName
+                FilePath             = $wideFile.FullName
+                DictionaryExportPath = $widePath
+                WarningAction        = "SilentlyContinue"
+            }
+            $wideResults = @(Invoke-DbaDbDataMasking @splatWideMask)
+            $wideWarnings = @($WarnVar)
+            $splatWideQuery.Query = "SELECT Code FROM dbo.WideCode ORDER BY Id"
+            $wideRows = @(Invoke-DbaQuery @splatWideQuery)
+            $splatWideQuery.Query = "SELECT Code FROM dbo.WideCopy"
+            $wideCopy = Invoke-DbaQuery @splatWideQuery
+        }
+
+        It "Masks both rows, warns once and reuses the 900-character key in the next table" {
+            if (-not $supportsWideIndex) {
+                Set-ItResult -Skipped -Because "Nonclustered keys over 900 bytes require SQL Server 2016 or later"
+                return
+            }
+            $wideWarnings.Count | Should -Be 1
+            $wideWarnings[0] | Should -BeLike "*Could not save a deterministic value for ?Code?*"
+            ($wideResults | Where-Object Table -eq "WideCode").Status | Should -Be "Failed"
+            ($wideResults | Where-Object Table -eq "WideCopy").Status | Should -Be "Successful"
+            $wideRows.Count | Should -Be 2
+            $wideRows[0].Code | Should -Match "^[0-9]{1,3}$"
+            $wideRows[1].Code | Should -Match "^[0-9]{1,3}$"
+            $wideCopy.Code | Should -BeExactly $wideRows[1].Code
+            $wideDictionary = @(Import-Csv -Path (Get-ChildItem -Path $widePath -Filter "*.Dictionary.csv").FullName)
+            $wideDictionary.Count | Should -Be 1
+            $wideDictionary[0].ValueKey | Should -BeExactly ("B" * 900)
+            $wideDictionary[0].NewValue | Should -BeExactly $wideRows[1].Code
+        }
+    }
+
+    Context "When distinct float keys have the same default SQL text" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $floatPath = Join-Path $tempPath "float"
+            $null = New-Item -Path $floatPath -ItemType Directory
+            $floatInsert = "INSERT INTO dbo.FloatReading (Measurement) VALUES (1.2345671E-10), (1.2345672E-10)"
+            $splatFloatQuery = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "CREATE TABLE dbo.FloatReading (Id INT IDENTITY PRIMARY KEY, Measurement FLOAT NOT NULL UNIQUE); $floatInsert"
+            }
+            $null = Invoke-DbaQuery @splatFloatQuery
+            $splatFloatQuery.Query = "SELECT Measurement FROM dbo.FloatReading ORDER BY Id"
+            $floatBefore = @(Invoke-DbaQuery @splatFloatQuery)
+            $splatFloatConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "FloatReading"
+                Column      = "Measurement"
+                Path        = $floatPath
+            }
+            $floatFile = New-DbaDbMaskingConfig @splatFloatConfig
+            $floatConfig = Get-Content -Path $floatFile.FullName -Raw | ConvertFrom-Json
+            $floatColumn = $floatConfig.Tables[0].Columns | Where-Object Name -eq "Measurement"
+            $floatColumn.MaskingType = "Random"
+            $floatColumn.SubType = "Number"
+            $floatColumn.MinValue = 1
+            $floatColumn.MaxValue = 100
+            $floatColumn.Deterministic = $true
+            $floatConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $floatFile.FullName
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatFloatMask = @{
+                SqlInstance          = $TestConfig.InstanceSingle
+                Database             = $dbName
+                FilePath             = $floatFile.FullName
+                DictionaryExportPath = $floatPath
+            }
+            $floatResult = @(Invoke-DbaDbDataMasking @splatFloatMask)
+            $floatWarning = $WarnVar
+            $floatAfter = @(Invoke-DbaQuery @splatFloatQuery)
+            $floatCsv = Get-ChildItem -Path $floatPath -Filter "*.Dictionary.csv"
+            $floatDictionary = @(Import-Csv -Path $floatCsv.FullName)
+
+            # A different range makes a missing mapping visible on every run.
+            $splatResetFloat = $splatFloatQuery.Clone()
+            $splatResetFloat.Query = "TRUNCATE TABLE dbo.FloatReading; $floatInsert"
+            $null = Invoke-DbaQuery @splatResetFloat -EnableException
+            $floatColumn.MinValue = 101
+            $floatColumn.MaxValue = 200
+            $floatConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $floatFile.FullName
+            $splatFloatMask.Remove("DictionaryExportPath")
+            $splatFloatMask.DictionaryFilePath = $floatCsv.FullName
+            $floatReplay = @(Invoke-DbaDbDataMasking @splatFloatMask)
+            $floatReplayWarning = $WarnVar
+            $floatReplayed = @(Invoke-DbaQuery @splatFloatQuery)
+        }
+
+        It "Exports both exact source values with their replacements" {
+            $floatWarning | Should -BeNullOrEmpty
+            ($floatResult | Where-Object Table -eq "FloatReading").Status | Should -Be "Successful"
+            $floatDictionary.Count | Should -Be 2
+            for ($i = 0; $i -lt $floatBefore.Count; $i++) {
+                $measurement = $floatBefore[$i].Measurement
+                $mapping = $floatDictionary | Where-Object { [double]::Parse($PSItem.ValueKey, [cultureinfo]::InvariantCulture) -eq $measurement }
+                $floatAfter[$i].Measurement | Should -BeGreaterOrEqual 1
+                $floatAfter[$i].Measurement | Should -Be ([double]$mapping.NewValue)
+            }
+        }
+
+        It "Replays the same two float mappings from CSV" {
+            $floatReplayWarning | Should -BeNullOrEmpty
+            ($floatReplay | Where-Object Table -eq "FloatReading").Status | Should -Be "Successful"
+            $floatReplayed.Measurement | Should -Be $floatAfter.Measurement
+        }
+    }
+
     Context "When a row has no value for a generator that works on the value" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
@@ -2387,18 +2556,50 @@ VALUES (NCHAR(1072) + NCHAR(1073) + NCHAR(1074)), (NCHAR(1075) + NCHAR(1076) + N
             }
         }
 
-        It "Writes the same deterministic replacement to the first row and to the exported dictionary" {
-            $codePageColumn.Deterministic = $true
-            $codePageConfig.Tables[0].FilterQuery = "SELECT Id, Name FROM dbo.Word WHERE Id = 1"
-            $codePageConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $codePageConfigPath
-            $splatCodePageMasking.DictionaryExportPath = $codePagePath
-            $output = @(Invoke-DbaDbDataMasking @splatCodePageMasking)
-            $WarnVar | Should -BeNullOrEmpty
-            ($output | Where-Object Table -eq "Word").Status | Should -Be "Successful"
-            $dictionary = Import-Csv -Path (Get-ChildItem -Path $codePagePath -Filter "*.Dictionary.csv").FullName
-            $written = @(Invoke-DbaQuery @splatCodePageData)
-            $written[0].Name | Should -BeExactly $dictionary.NewValue
-            ($written[0].Name.ToCharArray() | Sort-Object) -join "" | Should -BeExactly (($codePageData[0].Name.ToCharArray() | Sort-Object) -join "")
+        Context "When all three Cyrillic keys are deterministic" {
+            BeforeAll {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+                $splatCodePageSetup.Query = "SELECT Id, Name INTO dbo.OriginalWord FROM dbo.Word"
+                $null = Invoke-DbaQuery @splatCodePageSetup
+                $codePageColumn.Deterministic = $true
+                $codePageConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $codePageConfigPath
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+                $splatCodePageMasking.DictionaryExportPath = $codePagePath
+                $wordResult = @(Invoke-DbaDbDataMasking @splatCodePageMasking)
+                $wordWarning = $WarnVar
+                $written = @(Invoke-DbaQuery @splatCodePageData)
+                $wordFile = Get-ChildItem -Path $codePagePath -Filter "*.Dictionary.csv"
+                $dictionary = @(Import-Csv -Path $wordFile.FullName)
+
+                $splatCodePageSetup.Query = "UPDATE w SET Name = o.Name FROM dbo.Word w JOIN dbo.OriginalWord o ON o.Id = w.Id"
+                $null = Invoke-DbaQuery @splatCodePageSetup -EnableException
+                $codePageColumn.SubType = "Number"
+                $codePageConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $codePageConfigPath
+                $splatCodePageMasking.Remove("DictionaryExportPath")
+                $splatCodePageMasking.DictionaryFilePath = $wordFile.FullName
+                $wordReplay = @(Invoke-DbaDbDataMasking @splatCodePageMasking)
+                $wordReplayWarning = $WarnVar
+                $replayedWords = @(Invoke-DbaQuery @splatCodePageData)
+            }
+
+            It "Exports each word with its own replacement" {
+                $wordWarning | Should -BeNullOrEmpty
+                ($wordResult | Where-Object Table -eq "Word").Status | Should -Be "Successful"
+                $dictionary.Count | Should -Be 3
+                for ($i = 0; $i -lt $codePageData.Count; $i++) {
+                    $sourceWord = $codePageData[$i].Name
+                    ($dictionary | Where-Object ValueKey -ceq $sourceWord).NewValue | Should -BeExactly $written[$i].Name
+                    $written[$i].Name | Should -Not -BeExactly $sourceWord
+                    ($written[$i].Name.ToCharArray() | Sort-Object) -join "" | Should -BeExactly (($sourceWord.ToCharArray() | Sort-Object) -join "")
+                }
+            }
+
+            It "Replays all Cyrillic keys and replacements from CSV" {
+                $wordReplayWarning | Should -BeNullOrEmpty
+                ($wordReplay | Where-Object Table -eq "Word").Status | Should -Be "Successful"
+                $replayedWords.Name | Should -BeExactly $written.Name
+            }
         }
     }
 
