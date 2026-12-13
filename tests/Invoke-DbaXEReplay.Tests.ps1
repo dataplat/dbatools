@@ -192,10 +192,13 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             # writes only a few lines: a sqlcmd that writes more than the pipe holds after the caller stopped reading
             # fails on the full or closed pipe, and would never reach the second batch, with or without the command
             # stopping it.
+            # Both batches name the table of this context, which no other replay names. By that name the test finds its own
+            # replay file and its own sqlcmd, and never touches those of another replay that runs at the same time, in
+            # this process or in another one of the same user.
             $stopEvents = @(
                 [PSCustomObject]@{
                     Name       = "sql_batch_completed"
-                    batch_text = "SELECT TOP (3) REPLICATE('x', 20) AS dbatoolsci_replay_first FROM sys.objects"
+                    batch_text = "SELECT TOP (3) REPLICATE('x', 20) AS dbatoolsci_replay_first FROM sys.objects /* $stopTable */"
                 }
                 [PSCustomObject]@{
                     Name       = "sql_batch_completed"
@@ -203,13 +206,23 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
                 }
             )
             $stopTempPath = ([System.IO.Path]::GetTempPath()).TrimEnd("\")
-            $stopFilesBefore = @((Get-ChildItem -Path $stopTempPath -Filter "dbatools-replay-*.sql").FullName)
             $firstLine = $stopEvents | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle | Select-Object -First 1
             $stopWarn = $WarnVar
-            $stopFilesLeft = @(Get-ChildItem -Path $stopTempPath -Filter "dbatools-replay-*.sql" | Where-Object FullName -notin $stopFilesBefore)
+            $stopFilesLeft = @(Get-ChildItem -Path $stopTempPath -Filter "dbatools-replay-*.sql" | Where-Object { Select-String -LiteralPath $PSItem.FullName -Pattern $stopTable -SimpleMatch -Quiet })
             # By now the second batch would have written its row.
             Start-Sleep -Seconds 8
-            $sqlcmdLeft = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $PID" | Where-Object Name -eq "sqlcmd.exe")
+            # The sqlcmd of this replay is the client of the session whose last batch names the table; SQL Server knows the
+            # process id of every client. The session of dbatools that created the table names it as well, so only a
+            # process named sqlcmd counts.
+            $sessionParameter = @{
+                tableName = $stopTable
+            }
+            $splatReplaySession = @{
+                SqlInstance  = $TestConfig.InstanceSingle
+                Query        = "SELECT s.host_process_id AS ProcessId FROM sys.dm_exec_sessions AS s INNER JOIN sys.dm_exec_connections AS c ON c.session_id = s.session_id CROSS APPLY sys.dm_exec_sql_text(c.most_recent_sql_handle) AS t WHERE CHARINDEX(@tableName, t.text) > 0 AND s.session_id <> @@SPID AND s.host_process_id IS NOT NULL"
+                SqlParameter = $sessionParameter
+            }
+            $sqlcmdLeft = @(Invoke-DbaQuery @splatReplaySession | ForEach-Object { Get-Process -Id $PSItem.ProcessId -ErrorAction Ignore } | Where-Object Name -eq "sqlcmd")
             $rowsWritten = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "SELECT COUNT(*) AS RowsWritten FROM dbo.$stopTable").RowsWritten
         }
 
@@ -217,7 +230,7 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
             foreach ($leftProcess in $sqlcmdLeft) {
-                Stop-Process -Id $leftProcess.ProcessId -Force -ErrorAction SilentlyContinue
+                Stop-Process -Id $leftProcess.Id -Force -ErrorAction SilentlyContinue
             }
             if ($stopFilesLeft) {
                 Remove-Item -Path $stopFilesLeft.FullName -ErrorAction SilentlyContinue
@@ -294,11 +307,13 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
         BeforeAll {
             # The replay file holds the captured statements, so it is removed also when the replay fails, here because the
             # instance does not exist and -EnableException turns the failure into an exception.
+            # The batch names a column that no other replay names. By that name the test finds its own replay file, and
+            # never touches the file of another replay that runs at the same time, in this process or in another one.
+            $cleanupColumn = "dbatoolsci_replay_cleanup_$(Get-Random)"
             $tempPath = ([System.IO.Path]::GetTempPath()).TrimEnd("\")
-            $replayFilesBefore = @((Get-ChildItem -Path $tempPath -Filter "dbatools-replay-*.sql").FullName)
             $batch = [PSCustomObject]@{
                 Name       = "sql_batch_completed"
-                batch_text = "SELECT 1 AS dbatoolsci_replay_cleanup"
+                batch_text = "SELECT 1 AS $cleanupColumn"
             }
             $replayError = $null
             try {
@@ -306,7 +321,7 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             } catch {
                 $replayError = $PSItem
             }
-            $replayFilesLeft = @(Get-ChildItem -Path $tempPath -Filter "dbatools-replay-*.sql" | Where-Object FullName -notin $replayFilesBefore)
+            $replayFilesLeft = @(Get-ChildItem -Path $tempPath -Filter "dbatools-replay-*.sql" | Where-Object { Select-String -LiteralPath $PSItem.FullName -Pattern $cleanupColumn -SimpleMatch -Quiet })
         }
 
         AfterAll {
@@ -454,8 +469,12 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
 
             # Two replays in two runspaces of this process, each as a login of its own, whose batches overlap for three
             # seconds. Each sqlcmd has to log in with the password of its own login.
-            $parallelCredentials = foreach ($number in 1, 2) {
-                $parallelLogin = "dbatoolsci_replaypar$($number)_$(Get-Random)"
+            # Both names are set before the first login is created, so that AfterAll also removes the first login when the
+            # second one cannot be created.
+            $parallelLogins = foreach ($number in 1, 2) {
+                "dbatoolsci_replaypar$($number)_$(Get-Random)"
+            }
+            $parallelCredentials = foreach ($parallelLogin in $parallelLogins) {
                 $parallelPassword = ConvertTo-SecureString -String "P@ssw0rd$(Get-Random)!" -AsPlainText -Force
                 $null = New-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $parallelLogin -SecurePassword $parallelPassword
                 New-Object System.Management.Automation.PSCredential($parallelLogin, $parallelPassword)
@@ -518,7 +537,7 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
             # The command connected as the logins through the connection pool, so -Force ends those sessions first.
-            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $parallelCredentials.UserName -Force
+            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $parallelLogins -Force
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
