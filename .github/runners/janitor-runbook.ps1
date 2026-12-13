@@ -366,8 +366,30 @@ switch ($mode) {
     }
 }
 
+# Only a complete, matching lease can supply missing creation evidence.
+# A malformed lease preserves networking for inspection. Untagged resources
+# continue to follow the original age and attachment checks.
+function Get-SmokeExpiry {
+    param($Tags, [string]$Number)
+
+    if (-not $Tags -or -not ($Tags.smokeRunId -or $Tags.smokeRunNumber -or $Tags.smokeExpiresAt)) {
+        return
+    }
+    if ($Tags.smokeRunId -match "^[1-9][0-9]*$" -and $Tags.smokeRunNumber -eq $Number -and
+        $Tags.smokeExpiresAt -match "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$") {
+        $expires = ConvertTo-JanitorUtc -Value $Tags.smokeExpiresAt
+        if ($expires) {
+            return $expires
+        }
+    }
+    Write-Warning "Inconsistent smoke tags for ps3smoke-$Number"
+    [datetime]::MaxValue
+}
+
 $deleted = 0
 $vms = Get-AzVM -ResourceGroupName $rg
+# A smoke VM can be created during the GitHub activity checks.
+$latestSmokeExpiry = (Get-Date).ToUniversalTime().AddHours(2)
 $protectedRunners = @()
 foreach ($pool in $desiredPools.Keys) {
     $protectedRunners += @(
@@ -392,6 +414,13 @@ foreach ($vm in $vms) {
         $cap = $runnerMaxHours
     } elseif ($vm.Name -like "ps3smoke*") {
         $cap = 2
+        if (-not $vm.TimeCreated -and $vm.Name -match "^ps3smoke-([1-9][0-9]*)$") {
+            $expires = Get-SmokeExpiry -Tags $vm.Tags -Number $Matches[1]
+            if ($expires -gt $utcNow -and $expires -le $latestSmokeExpiry) {
+                Write-Output "Preserving $($vm.Name) without a creation time until $expires UTC"
+                continue
+            }
+        }
     }
     if (-not $cap) {
         Write-Output "skipping unmanaged VM $($vm.Name)"
@@ -433,6 +462,19 @@ function Test-JanitorOrphanOldEnough {
     } catch {
         Write-Warning "preserving orphan candidate $($Resource.Name); creation time lookup failed: $($PSItem.Exception.Message)"
         return $false
+    }
+    if ($Resource.Name -match "^ps3smoke-([1-9][0-9]*)(VMNic|PublicIP)$") {
+        $expires = Get-SmokeExpiry -Tags $resourceDetails.Tags -Number $Matches[1]
+        if ($expires -gt $utcNow) {
+            if ($expires -ne [datetime]::MaxValue -and $expires -gt (Get-Date).ToUniversalTime().AddHours(2)) {
+                Write-Warning "Preserving $($Resource.Name) for inspection because its smoke expiry is over two hours away"
+            }
+            return $false
+        }
+        if ($expires -and -not $resourceDetails.CreatedTime) {
+            Write-Verbose "Expired smoke run $($resourceDetails.Tags.smokeRunId) owns $($Resource.Name)"
+            return $true
+        }
     }
     if (-not $resourceDetails.CreatedTime) {
         Write-Warning "preserving orphan candidate $($Resource.Name); creation time is unavailable"

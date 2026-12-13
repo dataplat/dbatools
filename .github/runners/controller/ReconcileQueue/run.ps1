@@ -1,7 +1,5 @@
-# The only thing that reconciles. Serialization comes from three settings that have to
-# stay together: maximumInstanceCount 1 on the app, and batchSize 1 with
-# newBatchThreshold 0 in host.json. That triple is what the runner-fleet concurrency
-# group used to do in GitHub Actions.
+# Queue batch size limits concurrency within one host. Replacement hosts can
+# overlap, so live reconciliation also acquires a finite storage lease.
 #
 # The queue message is a hint about why we woke up. Invoke-FleetReconcile re-reads the
 # whole GitHub queue and the whole Azure inventory regardless, and corroborates the
