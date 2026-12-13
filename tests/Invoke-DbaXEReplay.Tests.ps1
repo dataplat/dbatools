@@ -29,6 +29,25 @@ Describe $CommandName -Tag UnitTests {
     for more guidence.
 #>
 Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcmd -ErrorAction Ignore)) {
+    BeforeAll {
+        # Tells whether a replay file holds a name that only the batches of one context hold. The file is opened with
+        # every sharing mode, so that another replay can still write and remove its own file while a test reads it.
+        function Test-OwnReplayFile {
+            param($Path, $Name)
+            try {
+                $stream = [System.IO.File]::Open($Path, "Open", "Read", "ReadWrite, Delete")
+            } catch [System.IO.FileNotFoundException] {
+                # Removed in the meantime.
+                return $false
+            }
+            try {
+                (New-Object System.IO.StreamReader($stream)).ReadToEnd().Contains($Name)
+            } finally {
+                $stream.Dispose()
+            }
+        }
+    }
+
     Context "When replaying into a database context" {
         It "Runs the batch in the requested database" {
             # -Database was declared and documented but never handed to sqlcmd, so every replay ran in the default
@@ -206,25 +225,22 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
                 }
             )
             $stopTempPath = ([System.IO.Path]::GetTempPath()).TrimEnd("\")
+            $stopStart = Get-Date
             $firstLine = $stopEvents | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle | Select-Object -First 1
             $stopWarn = $WarnVar
-            $splatOwnStopFile = @{
-                Pattern     = $stopTable
-                SimpleMatch = $true
-                Quiet       = $true
-            }
-            $stopFilesLeft = @(Get-ChildItem -Path $stopTempPath -Filter "dbatools-replay-*.sql" | Where-Object { Select-String -LiteralPath $PSItem.FullName @splatOwnStopFile })
+            $stopFilesLeft = @(Get-ChildItem -Path $stopTempPath -Filter "dbatools-replay-*.sql" | Where-Object { Test-OwnReplayFile -Path $PSItem.FullName -Name $stopTable })
             # The command stops sqlcmd before it returns, while sqlcmd would still wait in the second batch. The sqlcmd of
-            # this replay is a child of this process that reads a replay file with the name of the table, or one that the
-            # command removed already; the sqlcmd of another replay that still runs reads a file that is still there.
+            # this replay is a child of this process, started during the call, that reads a replay file with the name of
+            # the table, or one that the command removed already; the sqlcmd of another replay that still runs reads a
+            # file that is still there.
             $sqlcmdLeft = @(
                 foreach ($sqlcmdProcess in Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $PID AND Name = 'sqlcmd.exe'") {
                     $inputFile = [regex]::Match("$($sqlcmdProcess.CommandLine)", "dbatools-replay-[^\s`"]+\.sql").Value
-                    if (-not $inputFile) {
+                    if (-not $inputFile -or $sqlcmdProcess.CreationDate -lt $stopStart) {
                         continue
                     }
                     $inputPath = Join-Path -Path $stopTempPath -ChildPath $inputFile
-                    if (-not (Test-Path -LiteralPath $inputPath) -or (Select-String -LiteralPath $inputPath @splatOwnStopFile)) {
+                    if (-not (Test-Path -LiteralPath $inputPath) -or (Test-OwnReplayFile -Path $inputPath -Name $stopTable)) {
                         $sqlcmdProcess
                     }
                 }
@@ -329,12 +345,7 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             } catch {
                 $replayError = $PSItem
             }
-            $splatOwnReplayFile = @{
-                Pattern     = $cleanupColumn
-                SimpleMatch = $true
-                Quiet       = $true
-            }
-            $replayFilesLeft = @(Get-ChildItem -Path $tempPath -Filter "dbatools-replay-*.sql" | Where-Object { Select-String -LiteralPath $PSItem.FullName @splatOwnReplayFile })
+            $replayFilesLeft = @(Get-ChildItem -Path $tempPath -Filter "dbatools-replay-*.sql" | Where-Object { Test-OwnReplayFile -Path $PSItem.FullName -Name $cleanupColumn })
         }
 
         AfterAll {
@@ -482,14 +493,14 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
 
             # Two replays in two runspaces of this process, each as a login of its own, whose batches overlap for three
             # seconds. Each sqlcmd has to log in with the password of its own login.
-            # Each login is recorded as soon as it exists, so that AfterAll also removes the first one when the second one
-            # cannot be created.
-            $parallelLogins = @()
-            $parallelCredentials = foreach ($number in 1, 2) {
-                $parallelLogin = "dbatoolsci_replaypar$($number)_$(Get-Random)"
+            # Both names are recorded before the first login is created, and AfterAll removes those of them that exist: also
+            # the first login when the second one cannot be created, and a login that New-DbaLogin created before it failed.
+            $parallelLogins = foreach ($number in 1, 2) {
+                "dbatoolsci_replaypar$($number)_$(Get-Random)"
+            }
+            $parallelCredentials = foreach ($parallelLogin in $parallelLogins) {
                 $parallelPassword = ConvertTo-SecureString -String "P@ssw0rd$(Get-Random)!" -AsPlainText -Force
                 $null = New-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $parallelLogin -SecurePassword $parallelPassword
-                $parallelLogins += $parallelLogin
                 New-Object System.Management.Automation.PSCredential($parallelLogin, $parallelPassword)
             }
 
@@ -550,9 +561,7 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
             # The command connected as the logins through the connection pool, so -Force ends those sessions first.
-            if ($parallelLogins) {
-                $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $parallelLogins -Force
-            }
+            $null = Get-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $parallelLogins | Remove-DbaLogin -Force
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
