@@ -83,7 +83,7 @@ choose it with the user environment variable `CLAUDE_CODEX_REVIEW_WINDOWS_SANDBO
 | Value | Needs | Network isolation |
 |---|---|---|
 | `mxc` | a recent Windows 11 build with MXC; no setup (test: `codex -c windows.sandbox=mxc sandbox --include-managed-config --permission-profile :workspace -- cmd.exe /d /c echo MXC_OK`) | OpenAI's recommended mode; services on loopback stay reachable |
-| `elevated` | a one-time setup from an elevated prompt: `codex sandbox setup --elevated --current-user`. It creates two local accounts (CodexSandboxOffline, CodexSandboxOnline), a local group and firewall rules; `codex sandbox uninstall` removes them | dedicated offline user with firewall rules |
+| `elevated` | a one-time setup from an elevated prompt: `codex sandbox setup --elevated --current-user`. It creates two local accounts (CodexSandboxOffline, CodexSandboxOnline), a local group and firewall rules; `codex sandbox uninstall` removes them | dedicated offline user with firewall rules; they only work while Windows Firewall is on (with it off, a sandboxed `curl http://...` gets through, direct DNS queries do not) |
 
 Without the variable the gate keeps codex's default, which on most machines
 is the blind review described above. Any other value skips the review with a
