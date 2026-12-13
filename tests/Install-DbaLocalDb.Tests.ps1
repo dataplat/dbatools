@@ -326,6 +326,47 @@ Describe $CommandName -Tag IntegrationTests {
             @($listed | Where-Object { $PSItem.Version.Major -eq $newestMajor }).Count | Should -Be 1
         }
 
+        It "starts nothing when the instance is replaced by another version while waiting for confirmation" {
+            # This test sets up its own precondition: both versions are installed. The mock only marks
+            # the moment between the first read and the confirmation; LocalDB really replaces the instance.
+            if (-not (Test-Path -LiteralPath "$versionsKey\$targetMajor.0")) {
+                $null = Install-DbaLocalDb -Path $packagePath -EnableException
+            }
+            if (-not (Test-Path -LiteralPath "$versionsKey\$newestMajor.0")) {
+                $null = Install-DbaLocalDb -Version $newestRelease -EnableException
+            }
+            $newestLocalDb = Get-ChildItem "$env:ProgramFiles\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe" |
+                Sort-Object -Property FullName -Descending |
+                Select-Object -First 1 -ExpandProperty FullName
+            $replacedName = "dbatoolsci_replaced_$(Get-Random)"
+            $splatReplacedInstance = @{
+                Name            = $replacedName
+                Version         = "$targetMajor.0"
+                EnableException = $true
+            }
+            $null = New-DbaLocalDbInstance @splatReplacedInstance
+            try {
+                $splatReplaceDuringConfirmation = @{
+                    CommandName = "Get-LocalDbTargetMismatch"
+                    ModuleName  = "dbatools"
+                    MockWith    = {
+                        $null = & $newestLocalDb delete $replacedName
+                        $null = & $newestLocalDb create $replacedName "$newestMajor.0"
+                    }
+                }
+                Mock @splatReplaceDuringConfirmation
+                @(Start-DbaLocalDbInstance -Name $replacedName).Count | Should -Be 0
+                $WarnVar | Should -Match "changed from version $targetMajor\.\S+ to $newestMajor\."
+                $WarnVar | Should -Match "It was not started"
+                $replaced = Get-DbaLocalDbInstance -Name $replacedName
+                $replaced.Version.Major | Should -Be $newestMajor
+                $replaced.State | Should -Be "Stopped"
+            } finally {
+                $null = & $newestLocalDb stop $replacedName -k
+                $null = & $newestLocalDb delete $replacedName
+            }
+        }
+
         It "runs the installer again with Force" {
             # This test sets up its own precondition, so it does not depend on the tests above.
             if (-not (Test-Path -LiteralPath "$versionsKey\$targetMajor.0")) {

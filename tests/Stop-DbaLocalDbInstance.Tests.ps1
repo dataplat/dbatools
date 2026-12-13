@@ -203,6 +203,36 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    It "stops nothing when the instance is removed while waiting for confirmation" {
+        # The mock only marks the moment between the first read and the confirmation; LocalDB
+        # really removes the instance. The instance of the other tests stays in place.
+        $removedName = "dbatoolsci_stopremoved_$(Get-Random)"
+        $null = & $localDb create $removedName
+        $LASTEXITCODE | Should -Be 0
+        $null = & $localDb start $removedName
+        $LASTEXITCODE | Should -Be 0
+        try {
+            $splatRemoveDuringConfirmation = @{
+                CommandName = "Get-LocalDbTargetMismatch"
+                ModuleName  = "dbatools"
+                MockWith    = {
+                    $null = & $localDb stop $removedName -k
+                    $null = & $localDb delete $removedName
+                }
+            }
+            Mock @splatRemoveDuringConfirmation
+            @(Stop-DbaLocalDbInstance -Name $removedName).Count | Should -Be 0
+            $WarnVar | Should -Match "was removed while waiting for confirmation"
+            $WarnVar | Should -Match "It was not stopped"
+            @(Get-DbaLocalDbInstance -Name $removedName).Count | Should -Be 0
+        } finally {
+            if (@(Get-DbaLocalDbInstance -Name $removedName).Count -gt 0) {
+                $null = & $localDb stop $removedName -k
+                $null = & $localDb delete $removedName
+            }
+        }
+    }
+
     It "warns about a missing instance" {
         $result = @(Stop-DbaLocalDbInstance -Name "$testName-missing")
         $result.Count | Should -Be 0

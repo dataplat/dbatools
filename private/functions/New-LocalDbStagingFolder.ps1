@@ -41,7 +41,12 @@ function New-LocalDbStagingFolder {
         $appliedSecurity = Get-Acl -LiteralPath $stagingPath
         $appliedRules = @($appliedSecurity.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
         $foreignRules = @($appliedRules | Where-Object { $PSItem.IdentityReference.Value -notin $allowedSids })
-        $content = @(Get-ChildItem -LiteralPath $stagingPath -Force -ErrorAction Stop)
+        $splatStagingContent = @{
+            LiteralPath = $stagingPath
+            Force       = $true
+            ErrorAction = "Stop"
+        }
+        $content = @(Get-ChildItem @splatStagingContent)
         if (-not $appliedSecurity.AreAccessRulesProtected -or $foreignRules.Count -gt 0 -or $content.Count -gt 0) {
             throw "Could not make the staging folder $stagingPath private to the current user and the administrators."
         }

@@ -164,9 +164,14 @@ Describe $CommandName -Tag IntegrationTests {
         $LASTEXITCODE | Should -Be 0
         try {
             (Get-DbaLocalDbInstance -Name $startedName).State | Should -Be "Stopped"
-            Mock -CommandName Get-LocalDbTargetMismatch -ModuleName dbatools -MockWith {
-                $null = & $localDb start $startedName
+            $splatStartDuringConfirmation = @{
+                CommandName = "Get-LocalDbTargetMismatch"
+                ModuleName  = "dbatools"
+                MockWith    = {
+                    $null = & $localDb start $startedName
+                }
             }
+            Mock @splatStartDuringConfirmation
             @(Remove-DbaLocalDbInstance -Name $startedName -Force).Count | Should -Be 0
             $WarnVar | Should -Match "was started while waiting for confirmation"
             $remaining = @(Get-DbaLocalDbInstance -Name $startedName)
@@ -383,15 +388,19 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         # A shared name can be pointed to another instance while a confirmation prompt waits.
-        # The mock only marks that moment; LocalDB really moves the shared name.
+        # The mock only marks that moment; LocalDB really moves the shared name. An instance has
+        # one shared name, and only an administrator can share, so every test moves a name of its
+        # own to an instance of its own of the other user, and nothing has to be unshared between.
         Context "Shared name moved to the other user while waiting for confirmation" {
             BeforeAll {
                 $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
                 $movedOwn = "dbatoolsci_movedown_$(Get-Random)"
-                $movedOther = "dbatoolsci_movedother_$(Get-Random)"
-                $movedAlias = "dbatoolsci_moved_$(Get-Random)"
+                $movedOtherStart = "dbatoolsci_movedstart_$(Get-Random)"
+                $movedOtherStop = "dbatoolsci_movedstop_$(Get-Random)"
+                $aliasStart = "dbatoolsci_aliasstart_$(Get-Random)"
+                $aliasStop = "dbatoolsci_aliasstop_$(Get-Random)"
                 $movedOwnCreated = $false
-                $movedOtherCreated = $false
+                $movedOtherCreated = @()
 
                 # Runs SqlLocalDB.exe as the other user and returns its exit code.
                 function Invoke-OtherLocalDb {
@@ -410,32 +419,18 @@ Describe $CommandName -Tag IntegrationTests {
                     (Start-Process @splatOtherLocalDb).ExitCode
                 }
 
-                # Shares the owned instance under the moving name.
-                function Set-AliasToOwn {
-                    # Unshare takes the private name in the namespace of the owner.
-                    $null = Invoke-OtherLocalDb -Arguments "unshare", $movedOther
-                    $null = & $localDb share $movedOwn $movedAlias
-                    if ($LASTEXITCODE -ne 0) {
-                        throw "Could not share LocalDB instance $movedOwn as $movedAlias."
-                    }
-                }
-
-                # Points the moving name to the instance of the other user.
-                function Move-AliasToOther {
-                    $null = & $localDb unshare $movedOwn
-                    $null = & $localDb share "$env:COMPUTERNAME\$otherUser" $movedOther $movedAlias
-                }
-
                 $null = & $localDb create $movedOwn
                 if ($LASTEXITCODE -ne 0) {
                     throw "Could not create LocalDB instance $movedOwn."
                 }
                 $movedOwnCreated = $true
-                $otherExitCode = Invoke-OtherLocalDb -Arguments "create", $movedOther
-                if ($otherExitCode -ne 0) {
-                    throw "Could not create LocalDB instance $movedOther as $otherUser (exit code $otherExitCode)."
+                foreach ($otherName in $movedOtherStart, $movedOtherStop) {
+                    $otherExitCode = Invoke-OtherLocalDb -Arguments "create", $otherName
+                    if ($otherExitCode -ne 0) {
+                        throw "Could not create LocalDB instance $otherName as $otherUser (exit code $otherExitCode)."
+                    }
+                    $movedOtherCreated += $otherName
                 }
-                $movedOtherCreated = $true
                 $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
             }
 
@@ -443,13 +438,12 @@ Describe $CommandName -Tag IntegrationTests {
                 $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
                 try {
                     if ($movedOwnCreated) {
-                        $null = & $localDb unshare $movedOwn
                         $null = & $localDb stop $movedOwn -k
                         $null = & $localDb delete $movedOwn
                     }
-                    if ($movedOtherCreated) {
-                        $null = Invoke-OtherLocalDb -Arguments "unshare", $movedOther
-                        $null = Invoke-OtherLocalDb -Arguments "delete", $movedOther
+                    foreach ($otherName in $movedOtherCreated) {
+                        $null = Invoke-OtherLocalDb -Arguments "unshare", $otherName
+                        $null = Invoke-OtherLocalDb -Arguments "delete", $otherName
                     }
                 } finally {
                     $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
@@ -457,26 +451,46 @@ Describe $CommandName -Tag IntegrationTests {
             }
 
             It "does not start the instance of the other user" {
-                Set-AliasToOwn
-                (Get-DbaLocalDbInstance -Name ".\$movedAlias").Owner | Should -Be $currentUser
-                Mock -CommandName Get-LocalDbTargetMismatch -ModuleName dbatools -MockWith { Move-AliasToOther }
-                @(Start-DbaLocalDbInstance -Name ".\$movedAlias").Count | Should -Be 0
+                $null = & $localDb share $movedOwn $aliasStart
+                $LASTEXITCODE | Should -Be 0
+                (Get-DbaLocalDbInstance -Name ".\$aliasStart").Owner | Should -Be $currentUser
+                $splatMoveStart = @{
+                    CommandName = "Get-LocalDbTargetMismatch"
+                    ModuleName  = "dbatools"
+                    MockWith    = {
+                        $null = & $localDb unshare $movedOwn
+                        $null = & $localDb share "$env:COMPUTERNAME\$otherUser" $movedOtherStart $aliasStart
+                    }
+                }
+                Mock @splatMoveStart
+                @(Start-DbaLocalDbInstance -Name ".\$aliasStart").Count | Should -Be 0
                 $WarnVar | Should -Match "belongs to $([regex]::Escape("$env:COMPUTERNAME\$otherUser")) since the confirmation"
                 $WarnVar | Should -Match "It was not started"
-                $moved = Get-DbaLocalDbInstance -Name ".\$movedAlias"
+                $moved = Get-DbaLocalDbInstance -Name ".\$aliasStart"
                 $moved.Owner | Should -Be "$env:COMPUTERNAME\$otherUser"
                 $moved.State | Should -Be "Stopped"
             }
 
             It "does not stop through the moved name" {
-                Set-AliasToOwn
+                (Get-DbaLocalDbInstance -Name $movedOwn).SharedName | Should -BeNullOrEmpty
+                $null = & $localDb share $movedOwn $aliasStop
+                $LASTEXITCODE | Should -Be 0
                 $null = & $localDb start $movedOwn
                 $LASTEXITCODE | Should -Be 0
-                (Get-DbaLocalDbInstance -Name ".\$movedAlias").Owner | Should -Be $currentUser
-                Mock -CommandName Get-LocalDbTargetMismatch -ModuleName dbatools -MockWith { Move-AliasToOther }
-                @(Stop-DbaLocalDbInstance -Name ".\$movedAlias").Count | Should -Be 0
+                (Get-DbaLocalDbInstance -Name ".\$aliasStop").Owner | Should -Be $currentUser
+                $splatMoveStop = @{
+                    CommandName = "Get-LocalDbTargetMismatch"
+                    ModuleName  = "dbatools"
+                    MockWith    = {
+                        $null = & $localDb unshare $movedOwn
+                        $null = & $localDb share "$env:COMPUTERNAME\$otherUser" $movedOtherStop $aliasStop
+                    }
+                }
+                Mock @splatMoveStop
+                @(Stop-DbaLocalDbInstance -Name ".\$aliasStop").Count | Should -Be 0
                 $WarnVar | Should -Match "belongs to $([regex]::Escape("$env:COMPUTERNAME\$otherUser")) since the confirmation"
                 $WarnVar | Should -Match "It was not stopped"
+                (Get-DbaLocalDbInstance -Name ".\$aliasStop").Owner | Should -Be "$env:COMPUTERNAME\$otherUser"
                 (Get-DbaLocalDbInstance -Name $movedOwn).State | Should -Be "Running"
             }
         }

@@ -31,6 +31,26 @@ Describe $CommandName -Tag UnitTests {
             @(Start-DbaLocalDbInstance).Count | Should -Be 0
             $WarnVar | Should -Match "not both and not neither"
         }
+
+        It "stops after refusing the input with an explicit -Confirm, without a prompt of its own" {
+            # An explicit -Confirm lowers the confirmation preference for everything the command
+            # calls, Stop-Function included. A non-interactive session throws on any prompt.
+            $libraryBase = (Get-Module dbatools.library | Select-Object -First 1).ModuleBase
+            $modulePath = (Get-Module dbatools | Where-Object ModuleType -eq "Script").Path
+            $childScript = @"
+Import-Module "$libraryBase"
+Import-Module "$modulePath"
+try {
+    `$result = @(Start-DbaLocalDbInstance -Name "a" -InputObject "b" -Confirm -WarningAction SilentlyContinue)
+    "returned `$(`$result.Count)"
+} catch {
+    "threw `$(`$PSItem.Exception.Message)"
+}
+"@
+            $encodedScript = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($childScript))
+            $output = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -EncodedCommand $encodedScript
+            $output | Should -Contain "returned 0"
+        }
     }
 }
 
