@@ -83,6 +83,53 @@ Describe $CommandName -Tag IntegrationTests {
         @(Get-DbaLocalDbInstance -Name "$testName-missing").Count | Should -Be 0
     }
 
+    Context "Instance deleted while listing" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $vanishingNames = @(
+                "dbatoolsci_vanish1_$(Get-Random)",
+                "dbatoolsci_vanish2_$(Get-Random)"
+            )
+            foreach ($vanishingName in $vanishingNames) {
+                $null = & $localDb create $vanishingName
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Could not create LocalDB instance $vanishingName."
+                }
+            }
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            try {
+                foreach ($vanishingName in $vanishingNames) {
+                    $null = & $localDb delete $vanishingName
+                }
+            } finally {
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+        }
+
+        It "skips an instance that was deleted after the list was read" {
+            # The command lists the names first and reads every instance as it emits the reports.
+            # The first report deletes the other instance before the command reads it.
+            $deletedNames = @()
+            $result = @(Get-DbaLocalDbInstance -Name $vanishingNames | ForEach-Object {
+                    $reportedName = $_.Name
+                    if (-not $deletedNames) {
+                        $otherName = $vanishingNames | Where-Object { $PSItem -ne $reportedName }
+                        $null = & $localDb delete $otherName
+                        $deletedNames += $otherName
+                    }
+                    $_
+                })
+            $WarnVar | Should -BeNullOrEmpty
+            @($deletedNames).Count | Should -Be 1
+            $result.Count | Should -Be 1
+            $result[0].Name | Should -Not -Be $deletedNames[0]
+        }
+    }
+
     # Sharing requires elevation. Only publish an alias on the disposable hosted Windows runner.
     Context "Shared instance" -Skip:($env:RUNNER_ENVIRONMENT -ne "github-hosted") {
         BeforeAll {

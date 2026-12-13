@@ -76,8 +76,8 @@ function Get-DbaLocalDbInstance {
         }
 
         try {
-            Initialize-LocalDbApi
-            $instanceNames = [Dataplat.Dbatools.LocalDb.NativeMethods]::GetNames()
+            $localDbApi = Initialize-LocalDbApi
+            $instanceNames = $localDbApi::GetNames()
             $currentOwner = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
         } catch {
             Stop-Function -Message "Could not list LocalDB instances. $($PSItem.Exception.Message)" -ErrorRecord $PSItem
@@ -90,7 +90,7 @@ function Get-DbaLocalDbInstance {
             }
 
             try {
-                $info = [Dataplat.Dbatools.LocalDb.NativeMethods]::GetInfo($instanceName)
+                $info = $localDbApi::GetInfo($instanceName)
             } catch {
                 $splatFailure = @{
                     Message     = "Could not read LocalDB instance $instanceName. $($PSItem.Exception.Message)"
@@ -98,6 +98,10 @@ function Get-DbaLocalDbInstance {
                     Continue    = $true
                 }
                 Stop-Function @splatFailure
+            }
+            # GetInfo reports Exists = false for an instance deleted since it was listed.
+            if (-not $info.Exists) {
+                continue
             }
 
             $owner = $currentOwner

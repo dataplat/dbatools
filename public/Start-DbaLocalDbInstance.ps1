@@ -1,0 +1,156 @@
+function Start-DbaLocalDbInstance {
+    <#
+    .SYNOPSIS
+        Starts SQL Server Express LocalDB instances of the current Windows user.
+
+    .DESCRIPTION
+        Starts LocalDB instances that belong to the Windows user running the command. The engine
+        runs as a process of that user, not as a Windows service, and listens on a named pipe
+        that changes with every start. An instance that is already running is reported unchanged.
+        Starting the automatic instance (MSSQLLocalDB, or v11.0 for LocalDB 2012) creates it first
+        if the user has none yet.
+
+        A shared name (.\Name) that belongs to another Windows user is never started, even when
+        the current user has a private instance with the same name. Only its owner can start it.
+
+    .PARAMETER Name
+        The name of the instance to start, such as ProjectTests or MSSQLLocalDB. Accepts the
+        output of Get-DbaLocalDbInstance from the pipeline.
+
+    .PARAMETER WhatIf
+        Shows what would happen if the command were to run. No actions are actually performed.
+
+    .PARAMETER Confirm
+        Prompts you for confirmation before executing any changing operations within the command.
+
+    .PARAMETER EnableException
+        Throws exceptions instead of writing warnings so that callers can handle failures
+        with try and catch.
+
+    .OUTPUTS
+        Dataplat.Dbatools.Discovery.DbaInstanceReport
+
+        Returns the LocalDB instance report of Get-DbaLocalDbInstance for each instance, read
+        after the start.
+
+        Default display properties:
+        - SqlInstance (String) - LocalDB connection name, such as (localdb)\ProjectTests
+        - State (String) - Running
+        - Version (Version) - SQL Server engine version
+        - Owner (String) - Windows account that owns the instance
+        - SharedName (String) - Shared alias, if any
+
+        The additional properties, including NamedPipe, are described in Get-DbaLocalDbInstance.
+
+    .NOTES
+        Tags: LocalDB, Instance
+        Author: the dbatools team + Claude
+
+        Website: https://dbatools.io
+        Copyright: (c) 2026 by dbatools, licensed under MIT
+        License: MIT https://opensource.org/licenses/MIT
+
+    .LINK
+        https://dbatools.io/Start-DbaLocalDbInstance
+
+    .EXAMPLE
+        PS C:\> Start-DbaLocalDbInstance -Name "ProjectTests"
+
+        Starts the instance ProjectTests of the current user.
+
+    .EXAMPLE
+        PS C:\> Get-DbaLocalDbInstance -Name "ProjectTests" | Start-DbaLocalDbInstance | Connect-DbaInstance
+
+        Starts the instance ProjectTests and connects to it.
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = "Low")]
+    param (
+        [Parameter(Mandatory, ValueFromPipeline, ValueFromPipelineByPropertyName)]
+        [ValidateNotNullOrEmpty()]
+        [string[]]$Name,
+        [switch]$EnableException
+    )
+
+    begin {
+        if (-not $script:isWindows) {
+            Stop-Function -Message "Start-DbaLocalDbInstance is only supported on Windows."
+            return
+        }
+
+        try {
+            $localDbApi = Initialize-LocalDbApi
+            $installedMajors = @(Get-LocalDbInstalledVersion | Where-Object IsValid | ForEach-Object { $PSItem.Version.Major })
+        } catch {
+            Stop-Function -Message "Could not load LocalDB. $($PSItem.Exception.Message)" -ErrorRecord $PSItem
+            return
+        }
+
+        # LocalDB 2012 (11.0) names its automatic instance v11.0, later versions MSSQLLocalDB.
+        $automaticNames = @()
+        if ($installedMajors | Where-Object { $PSItem -ge 12 }) {
+            $automaticNames += "MSSQLLocalDB"
+        }
+        if ($installedMajors -contains 11) {
+            $automaticNames += "v11.0"
+        }
+    }
+
+    process {
+        if (Test-FunctionInterrupt) { return }
+
+        foreach ($requestedName in $Name) {
+            # LocalDB ignores leading and trailing white space in instance names.
+            $instanceName = $requestedName.Trim()
+            try {
+                $state = Get-LocalDbInstanceState -Api $localDbApi -Name $instanceName
+            } catch {
+                $splatReadFailure = @{
+                    Message     = "Could not read LocalDB instance $instanceName. $($PSItem.Exception.Message)"
+                    ErrorRecord = $PSItem
+                    Target      = $instanceName
+                    Continue    = $true
+                }
+                Stop-Function @splatReadFailure
+            }
+            # LocalDB creates the automatic instance of the current user on its first start.
+            $isAutomaticName = $instanceName -in $automaticNames
+            if (-not $state.Exists -and -not $isAutomaticName) {
+                $splatMissing = @{
+                    Message  = "LocalDB instance $instanceName does not exist for $([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)."
+                    Target   = $instanceName
+                    Continue = $true
+                }
+                Stop-Function @splatMissing
+            }
+            if ($state.Exists -and -not $state.IsOwned) {
+                $splatNotOwned = @{
+                    Message  = "LocalDB instance $instanceName belongs to $($state.Owner). Only its owner can start it."
+                    Target   = $instanceName
+                    Continue = $true
+                }
+                Stop-Function @splatNotOwned
+            }
+
+            if ($state.IsRunning) {
+                Write-Message -Level Verbose -Message "LocalDB instance $instanceName is already running."
+            } else {
+                if (-not $PSCmdlet.ShouldProcess($instanceName, "Start LocalDB instance")) {
+                    continue
+                }
+                try {
+                    $null = $localDbApi::Start($instanceName)
+                } catch {
+                    $splatStartFailure = @{
+                        Message     = "Could not start LocalDB instance $instanceName. $($PSItem.Exception.Message)"
+                        ErrorRecord = $PSItem
+                        Target      = $instanceName
+                        Continue    = $true
+                    }
+                    Stop-Function @splatStartFailure
+                }
+            }
+
+            Get-DbaLocalDbInstance -Name $instanceName -EnableException:$EnableException
+        }
+    }
+}

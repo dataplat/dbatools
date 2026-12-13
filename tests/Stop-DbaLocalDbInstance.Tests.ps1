@@ -1,0 +1,163 @@
+#Requires -Module @{ ModuleName="Pester"; ModuleVersion="5.0" }
+param(
+    $ModuleName  = "dbatools",
+    $CommandName = "Stop-DbaLocalDbInstance",
+    $PSDefaultParameterValues = $TestConfig.Defaults
+)
+
+Describe $CommandName -Tag UnitTests {
+    Context "Parameter validation" {
+        It "Should have the expected parameters" {
+            $hasParameters = (Get-Command $CommandName).Parameters.Values.Name | Where-Object { $PSItem -notin ("WhatIf", "Confirm") }
+            $expectedParameters = $TestConfig.CommonParameters
+            $expectedParameters += @(
+                "Name",
+                "Timeout",
+                "NoWait",
+                "Kill",
+                "EnableException"
+            )
+            Compare-Object -ReferenceObject $expectedParameters -DifferenceObject $hasParameters | Should -BeNullOrEmpty
+        }
+
+        It "rejects empty names and negative timeouts before loading LocalDB" {
+            { Stop-DbaLocalDbInstance -Name "" } | Should -Throw -ExceptionType ([System.Management.Automation.ParameterBindingException])
+            { Stop-DbaLocalDbInstance -Name "x" -Timeout -1 } | Should -Throw -ExceptionType ([System.Management.Automation.ParameterBindingException])
+        }
+    }
+}
+
+Describe $CommandName -Tag IntegrationTests {
+    BeforeAll {
+        $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+        $localDb = (Get-Command SqlLocalDB.exe -ErrorAction SilentlyContinue).Source
+        if (-not $localDb) {
+            $localDb = Get-ChildItem "$env:ProgramFiles\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe" |
+                Sort-Object -Property FullName -Descending |
+                Select-Object -First 1 -ExpandProperty FullName
+        }
+        if (-not $localDb) {
+            throw "LocalDB integration tests require SqlLocalDB.exe."
+        }
+        $testName = "dbatoolsci_stop_$(Get-Random)"
+        $created = $false
+        $null = & $localDb create $testName
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not create LocalDB instance $testName."
+        }
+        $created = $true
+        $null = & $localDb start $testName
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not start LocalDB instance $testName."
+        }
+        # The engine starts a new error.log on every start. A SHUTDOWN writes message 6006 to it,
+        # "Server shut down by request from login ..." or "Server shut down by NOWAIT request from login ...",
+        # and a killed process writes no such line. That tells the shutdown modes apart.
+        $errorLogPath = "$env:LOCALAPPDATA\Microsoft\Microsoft SQL Server Local DB\Instances\$testName\error.log"
+        $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+    }
+
+    AfterAll {
+        $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+        try {
+            if ($created) {
+                $null = & $localDb stop $testName -k
+                $null = & $localDb delete $testName
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Could not delete LocalDB instance $testName."
+                }
+            }
+        } finally {
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+    }
+
+    BeforeEach {
+        # Every test starts from a running instance.
+        $null = & $localDb start $testName
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not start LocalDB instance $testName."
+        }
+        if ((Get-DbaLocalDbInstance -Name $testName).State -ne "Running") {
+            throw "LocalDB instance $testName is not running before the test."
+        }
+    }
+
+    It "leaves the instance running with WhatIf" {
+        $result = @(Stop-DbaLocalDbInstance -Name $testName -WhatIf)
+        $result.Count | Should -Be 0
+        (Get-DbaLocalDbInstance -Name $testName).State | Should -Be "Running"
+    }
+
+    It "stops the instance from the pipeline and reports it unchanged on a repeated call" {
+        (Get-DbaLocalDbInstance -Name $testName).State | Should -Be "Running"
+        $result = @(Get-DbaLocalDbInstance -Name $testName | Stop-DbaLocalDbInstance)
+        $WarnVar | Should -BeNullOrEmpty
+        $result.Count | Should -Be 1
+        $result[0].Name | Should -Be $testName
+        $result[0].State | Should -Be "Stopped"
+        $result[0].NamedPipe | Should -BeNullOrEmpty
+        $errorLog = Get-Content -LiteralPath $errorLogPath -Raw
+        $errorLog | Should -Match "Server shut down by request from login"
+
+        $repeated = @(Stop-DbaLocalDbInstance -Name $testName)
+        $WarnVar | Should -BeNullOrEmpty
+        $repeated.Count | Should -Be 1
+        $repeated[0].State | Should -Be "Stopped"
+    }
+
+    It "shuts down with NoWait" {
+        $result = @(Stop-DbaLocalDbInstance -Name $testName -NoWait)
+        $WarnVar | Should -BeNullOrEmpty
+        $result[0].State | Should -Be "Stopped"
+        $errorLog = Get-Content -LiteralPath $errorLogPath -Raw
+        $errorLog | Should -Match "Server shut down by NOWAIT request from login"
+    }
+
+    It "terminates the engine process with Kill" {
+        $result = @(Stop-DbaLocalDbInstance -Name $testName -Kill)
+        $WarnVar | Should -BeNullOrEmpty
+        $result[0].State | Should -Be "Stopped"
+        # The log exists, because the engine wrote its startup, but holds no SHUTDOWN.
+        $errorLog = Get-Content -LiteralPath $errorLogPath -Raw
+        $errorLog | Should -Match "Recovery is complete|SQL Server is now ready"
+        $errorLog | Should -Not -Match "Server shut down by"
+    }
+
+    It "returns without waiting with Timeout 0 and the instance stops afterwards" {
+        # SHUTDOWN waits for running statements, so a WAITFOR of 20 seconds delays the shutdown.
+        # With Timeout 0 the command has to return while the instance is still running.
+        $connectionString = "Data Source=(localdb)\$testName;Integrated Security=True;Encrypt=False"
+        $delayConnection = New-Object Microsoft.Data.SqlClient.SqlConnection $connectionString
+        try {
+            $delayConnection.Open()
+            $delayCommand = $delayConnection.CreateCommand()
+            $delayCommand.CommandText = "WAITFOR DELAY '00:00:20'"
+            $delayCommand.CommandTimeout = 120
+            $null = $delayCommand.ExecuteNonQueryAsync()
+            Start-Sleep -Seconds 1
+
+            $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+            $result = @(Stop-DbaLocalDbInstance -Name $testName -Timeout 0)
+            $stopwatch.Stop()
+            $WarnVar | Should -BeNullOrEmpty
+            $result.Count | Should -Be 1
+            $stopwatch.Elapsed.TotalSeconds | Should -BeLessThan 10
+            $result[0].State | Should -Be "Running"
+
+            $deadline = (Get-Date).AddSeconds(60)
+            while ((Get-DbaLocalDbInstance -Name $testName).State -ne "Stopped" -and (Get-Date) -lt $deadline) {
+                Start-Sleep -Milliseconds 500
+            }
+            (Get-DbaLocalDbInstance -Name $testName).State | Should -Be "Stopped"
+        } finally {
+            $delayConnection.Dispose()
+        }
+    }
+
+    It "warns about a missing instance" {
+        $result = @(Stop-DbaLocalDbInstance -Name "$testName-missing")
+        $result.Count | Should -Be 0
+        $WarnVar | Should -Match "does not exist"
+    }
+}

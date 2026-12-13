@@ -1,0 +1,321 @@
+#Requires -Module @{ ModuleName="Pester"; ModuleVersion="5.0" }
+param(
+    $ModuleName  = "dbatools",
+    $CommandName = "Remove-DbaLocalDbInstance",
+    $PSDefaultParameterValues = $TestConfig.Defaults
+)
+
+Describe $CommandName -Tag UnitTests {
+    Context "Parameter validation" {
+        It "Should have the expected parameters" {
+            $hasParameters = (Get-Command $CommandName).Parameters.Values.Name | Where-Object { $PSItem -notin ("WhatIf", "Confirm") }
+            $expectedParameters = $TestConfig.CommonParameters
+            $expectedParameters += @(
+                "Name",
+                "Force",
+                "EnableException"
+            )
+            Compare-Object -ReferenceObject $expectedParameters -DifferenceObject $hasParameters | Should -BeNullOrEmpty
+        }
+
+        It "asks for confirmation by default" {
+            (Get-Command $CommandName).ScriptBlock.Attributes |
+                Where-Object { $PSItem -is [System.Management.Automation.CmdletBindingAttribute] } |
+                ForEach-Object ConfirmImpact |
+                Should -Be ([System.Management.Automation.ConfirmImpact]::High)
+        }
+    }
+}
+
+Describe $CommandName -Tag IntegrationTests {
+    BeforeAll {
+        $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+        $localDb = (Get-Command SqlLocalDB.exe -ErrorAction SilentlyContinue).Source
+        if (-not $localDb) {
+            $localDb = Get-ChildItem "$env:ProgramFiles\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe" |
+                Sort-Object -Property FullName -Descending |
+                Select-Object -First 1 -ExpandProperty FullName
+        }
+        if (-not $localDb) {
+            throw "LocalDB integration tests require SqlLocalDB.exe."
+        }
+        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+
+        # A running instance that the tests must leave in place.
+        $keepName = "dbatoolsci_keep_$(Get-Random)"
+        # A running instance with a user database that one test removes.
+        $removeName = "dbatoolsci_remove_$(Get-Random)"
+        foreach ($instanceName in $keepName, $removeName) {
+            $null = & $localDb create $instanceName
+            if ($LASTEXITCODE -ne 0) {
+                throw "Could not create LocalDB instance $instanceName."
+            }
+            $null = & $localDb start $instanceName
+            if ($LASTEXITCODE -ne 0) {
+                throw "Could not start LocalDB instance $instanceName."
+            }
+        }
+
+        $instanceFolder = Join-Path $env:LOCALAPPDATA "Microsoft\Microsoft SQL Server Local DB\Instances\$removeName"
+        # A user database in the default data path shows what removing the instance leaves on disk.
+        $testDbName = "dbatoolsci_removedb_$(Get-Random)"
+        $server = Connect-DbaInstance -SqlInstance "(localdb)\$removeName" -NonPooledConnection
+        try {
+            $null = $server.Query("CREATE DATABASE [$testDbName]")
+            $databaseFiles = @($server.Query("SELECT physical_name FROM sys.master_files WHERE database_id = DB_ID('$testDbName')").physical_name)
+        } finally {
+            $server.ConnectionContext.Disconnect()
+        }
+        if ($databaseFiles.Count -lt 2) {
+            throw "Could not read the files of database $testDbName."
+        }
+        $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+    }
+
+    AfterAll {
+        $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+        try {
+            foreach ($instanceName in $keepName, $removeName) {
+                $null = & $localDb stop $instanceName -k 2>&1
+                $null = & $localDb delete $instanceName 2>&1
+            }
+            Remove-Item -LiteralPath $databaseFiles -ErrorAction SilentlyContinue
+        } finally {
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+    }
+
+    It "keeps the instance with WhatIf" {
+        $splatWhatIf = @{
+            Name   = $keepName
+            Force  = $true
+            WhatIf = $true
+        }
+        $result = @(Remove-DbaLocalDbInstance @splatWhatIf)
+        $result.Count | Should -Be 0
+        @(Get-DbaLocalDbInstance -Name $keepName).Count | Should -Be 1
+    }
+
+    It "refuses a name with a null character instead of removing the instance before it" {
+        # LocalDB would read only the part before the null character, which names $keepName.
+        $result = @(Remove-DbaLocalDbInstance -Name "$keepName$([char]0)suffix" -Force)
+        $result.Count | Should -Be 0
+        $WarnVar | Should -Match "null character"
+        @(Get-DbaLocalDbInstance -Name $keepName).Count | Should -Be 1
+    }
+
+    It "refuses a running instance without Force" {
+        $result = @(Remove-DbaLocalDbInstance -Name $keepName)
+        $result.Count | Should -Be 0
+        $WarnVar | Should -Match "is running"
+        (Get-DbaLocalDbInstance -Name $keepName).State | Should -Be "Running"
+    }
+
+    It "stops and removes the instance from the pipeline with Force and warns on a repeated call" {
+        $result = @(Get-DbaLocalDbInstance -Name $removeName | Remove-DbaLocalDbInstance -Force)
+        $WarnVar | Should -BeNullOrEmpty
+        $result.Count | Should -Be 1
+        $result[0].Name | Should -Be $removeName
+        $result[0].SqlInstance | Should -Be "(localdb)\$removeName"
+        $result[0].Owner | Should -Be $currentUser
+        $result[0].Version | Should -BeOfType System.Version
+        $result[0].Status | Should -Be "Removed"
+        @(Get-DbaLocalDbInstance -Name $removeName).Count | Should -Be 0
+
+        # LocalDB deletes the system databases in the instance folder; it can leave log files there.
+        # User database files in the default data path stay on disk.
+        Test-Path -LiteralPath (Join-Path $instanceFolder "master.mdf") | Should -BeFalse
+        foreach ($databaseFile in $databaseFiles) {
+            Test-Path -LiteralPath $databaseFile | Should -BeTrue
+        }
+
+        $repeated = @(Remove-DbaLocalDbInstance -Name $removeName)
+        $repeated.Count | Should -Be 0
+        $WarnVar | Should -Match "does not exist"
+    }
+
+    # The automatic instance belongs to the account running the tests. Only touch it on the
+    # disposable hosted Windows runner, never on a developer's computer.
+    Context "Automatic instance" -Skip:($env:RUNNER_ENVIRONMENT -ne "github-hosted") {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            # Creating the automatic instance is a no-op when it exists already.
+            $null = & $localDb create MSSQLLocalDB
+            if ($LASTEXITCODE -ne 0) {
+                throw "Could not create the automatic LocalDB instance."
+            }
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "refuses the automatic instance without Force" {
+            $result = @(Remove-DbaLocalDbInstance -Name MSSQLLocalDB)
+            $result.Count | Should -Be 0
+            $WarnVar | Should -Match "automatic LocalDB instance"
+            @(Get-DbaLocalDbInstance -Name MSSQLLocalDB).Count | Should -Be 1
+        }
+    }
+
+    # Sharing needs elevation and a second Windows account. Only change accounts and shared
+    # names on the disposable hosted Windows runner.
+    Context "Instance of another user with the same name" -Skip:($env:RUNNER_ENVIRONMENT -ne "github-hosted") {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $sameName = "dbatoolsci_same_$(Get-Random)"
+            $otherUser = "dbaci$(Get-Random -Maximum 99999)"
+            $otherPassword = "Aa1!$([guid]::NewGuid())"
+            $userCreated = $false
+            $otherCreated = $false
+            $shared = $false
+            $ownCreated = $false
+
+            # ADSI keeps the password out of any process command line.
+            $localComputer = [ADSI]"WinNT://$env:COMPUTERNAME,computer"
+            $account = $localComputer.Create("User", $otherUser)
+            $account.SetPassword($otherPassword)
+            $account.SetInfo()
+            $userCreated = $true
+            $securePassword = (New-Object System.Net.NetworkCredential("", $otherPassword)).SecurePassword
+            $otherCredential = New-Object System.Management.Automation.PSCredential("$env:COMPUTERNAME\$otherUser", $securePassword)
+
+            $splatOtherCreate = @{
+                FilePath        = $localDb
+                ArgumentList    = "create", $sameName
+                Credential      = $otherCredential
+                LoadUserProfile = $true
+                WindowStyle     = "Hidden"
+                Wait            = $true
+                PassThru        = $true
+            }
+            $otherCreate = Start-Process @splatOtherCreate
+            if ($otherCreate.ExitCode -ne 0) {
+                throw "Could not create LocalDB instance $sameName as $otherUser (exit code $($otherCreate.ExitCode))."
+            }
+            $otherCreated = $true
+
+            # The shared name of the other user's instance equals the private name of ours.
+            $null = & $localDb share "$env:COMPUTERNAME\$otherUser" $sameName $sameName
+            if ($LASTEXITCODE -ne 0) {
+                throw "Could not share LocalDB instance $sameName of $otherUser."
+            }
+            $shared = $true
+
+            $null = & $localDb create $sameName
+            if ($LASTEXITCODE -ne 0) {
+                throw "Could not create LocalDB instance $sameName."
+            }
+            $ownCreated = $true
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            try {
+                if ($ownCreated) {
+                    $null = & $localDb stop $sameName -k 2>&1
+                    $null = & $localDb delete $sameName 2>&1
+                }
+                if ($shared) {
+                    $null = & $localDb unshare $sameName 2>&1
+                }
+                if ($otherCreated) {
+                    $splatOtherDelete = @{
+                        FilePath        = $localDb
+                        ArgumentList    = "delete", $sameName
+                        Credential      = $otherCredential
+                        LoadUserProfile = $true
+                        WindowStyle     = "Hidden"
+                        Wait            = $true
+                    }
+                    Start-Process @splatOtherDelete
+                }
+                if ($userCreated) {
+                    $localComputer.Delete("User", $otherUser)
+                    Get-CimInstance -ClassName Win32_UserProfile |
+                        Where-Object { $PSItem.LocalPath -like "*\$otherUser" } |
+                        Remove-CimInstance -ErrorAction SilentlyContinue
+                }
+            } finally {
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+        }
+
+        It "lists the owned instance and the shared instance of the other user apart" {
+            $own = @(Get-DbaLocalDbInstance -Name $sameName)
+            $own.Count | Should -Be 1
+            $own[0].Owner | Should -Be $currentUser
+            $other = @(Get-DbaLocalDbInstance -Name ".\$sameName")
+            $other.Count | Should -Be 1
+            $other[0].Owner | Should -Be "$env:COMPUTERNAME\$otherUser"
+        }
+
+        It "never starts or stops the shared instance of the other user" {
+            @(Start-DbaLocalDbInstance -Name ".\$sameName").Count | Should -Be 0
+            $WarnVar | Should -Match "belongs to $([regex]::Escape("$env:COMPUTERNAME\$otherUser"))"
+            @(Stop-DbaLocalDbInstance -Name ".\$sameName").Count | Should -Be 0
+            $WarnVar | Should -Match "belongs to"
+        }
+
+        It "removes only the owned instance when both are piped" {
+            $result = @(Get-DbaLocalDbInstance -Name $sameName, ".\$sameName" | Remove-DbaLocalDbInstance)
+            $WarnVar | Should -Match "is a shared name"
+            $result.Count | Should -Be 1
+            $result[0].Name | Should -Be $sameName
+            $result[0].Owner | Should -Be $currentUser
+            @(Get-DbaLocalDbInstance -Name $sameName).Count | Should -Be 0
+            @(Get-DbaLocalDbInstance -Name ".\$sameName").Count | Should -Be 1
+        }
+    }
+
+    Context "Shared instance of the current user" -Skip:($env:RUNNER_ENVIRONMENT -ne "github-hosted") {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $sharedOwnName = "dbatoolsci_sharedown_$(Get-Random)"
+            $aliasName = "dbatoolsci_alias_$(Get-Random)"
+            $sharedOwnCreated = $false
+            $aliasShared = $false
+            $null = & $localDb create $sharedOwnName
+            if ($LASTEXITCODE -ne 0) {
+                throw "Could not create LocalDB instance $sharedOwnName."
+            }
+            $sharedOwnCreated = $true
+            $null = & $localDb share $sharedOwnName $aliasName
+            if ($LASTEXITCODE -ne 0) {
+                throw "Could not share LocalDB instance $sharedOwnName."
+            }
+            $aliasShared = $true
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            try {
+                if ($aliasShared) {
+                    $null = & $localDb unshare $aliasName 2>&1
+                }
+                if ($sharedOwnCreated) {
+                    $null = & $localDb delete $sharedOwnName 2>&1
+                }
+            } finally {
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+        }
+
+        It "refuses to remove an instance through its shared name" {
+            @(Remove-DbaLocalDbInstance -Name ".\$aliasName" -Force).Count | Should -Be 0
+            $WarnVar | Should -Match "is a shared name"
+        }
+
+        It "refuses to remove an instance that is still shared and removes it once the shared name is gone" {
+            @(Remove-DbaLocalDbInstance -Name $sharedOwnName -Force).Count | Should -Be 0
+            $WarnVar | Should -Match "is shared as"
+            @(Get-DbaLocalDbInstance -Name $sharedOwnName).Count | Should -Be 1
+
+            $null = & $localDb unshare $aliasName
+            $LASTEXITCODE | Should -Be 0
+            $result = @(Remove-DbaLocalDbInstance -Name $sharedOwnName)
+            $WarnVar | Should -BeNullOrEmpty
+            $result[0].Status | Should -Be "Removed"
+            @(Get-DbaLocalDbInstance -Name $sharedOwnName).Count | Should -Be 0
+        }
+    }
+}
