@@ -789,7 +789,12 @@ function Copy-DbaLogin {
                     if ($Pscmdlet.ShouldProcess($destinstance, "Updating SQL login $newUserName permissions")) {
                         # In rare cases, when the instance has a case sensitive collation and there are two logins that differ only in case, New-DbaLogin will return them both into $destLogin
                         # So we loop, just in case...
-                        foreach ($dl in $destLogin) {
+                        # Only the login that the destination finds under the name is the one created here, as for the check
+                        # whether it exists above. The other one belongs to someone else: the sync would grant and revoke
+                        # permissions of it and of its database users.
+                        $destServer.Logins.Refresh()
+                        $createdLoginId = $destServer.Logins.Item($newUserName).ID
+                        foreach ($dl in ($destLogin | Where-Object ID -eq $createdLoginId)) {
                             $splatPermission = @{
                                 SourceServer           = $sourceServer
                                 SourceLogin            = $Login
