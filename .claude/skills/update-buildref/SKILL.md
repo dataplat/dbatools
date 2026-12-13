@@ -38,7 +38,7 @@ git fetch origin development
 git diff origin/development...refs/remotes/pr/<number> -- bin/dbatools-buildref-index.json
 ```
 
-Each added or changed entry must be a build on the page of Microsoft with exactly the KB numbers that the page lists for it, or a hand change of step 5, such as `"Retired": true`. Example: had #10920 added KB5136060 to 15.0.4520 and kept KB5136061, the script would print nothing; the diff shows both numbers in its `KBList`.
+Each added or changed entry must be a build on the page of Microsoft with exactly the KB numbers that the page lists for it, or a hand change of step 5, such as `"Retired": true`. An entry that the diff removes needs a reason, because `Get-DbaBuild` no longer knows that build. Example: had #10920 added KB5136060 to 15.0.4520 and kept KB5136061, the script would print nothing; the diff shows both numbers in its `KBList`.
 
 A maintainer can push the fix to the branch of the contributor instead of waiting for it, when the pull request allows edits from maintainers. Run the script of your own `development` checkout against a worktree of the pull request, never the copy of the script in the pull request: its branch can change the script as well, and the script would run with your rights. For the same reason, a pull request that changes more files than `bin/dbatools-buildref-index.json` is no plain buildref pull request - review it like any other instead.
 
