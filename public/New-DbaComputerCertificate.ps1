@@ -609,7 +609,15 @@ function New-DbaComputerCertificate {
                                 Folder          = $Folder
                                 EnableException = $true
                             }
-                            Get-DbaComputerCertificate @splatGet
+                            # The certificate is in the store, so a lookup that finds nothing is reported, not passed over in silence.
+                            $readBack = $false
+                            Get-DbaComputerCertificate @splatGet | ForEach-Object {
+                                $readBack = $true
+                                $PSItem
+                            }
+                            if (-not $readBack) {
+                                Write-Message -Level Warning -Message "The certificate $($imported.Thumbprint -join ", ") was imported into $Store\$Folder on $computer, but could not be read back from there." -Target $computer
+                            }
                         } catch {
                             Remove-Item -Path $certDir -Recurse -Force -ErrorAction SilentlyContinue
                             Stop-Function -Message "Issue importing new cert on $computer" -ErrorRecord $_ -Target $computer -Continue

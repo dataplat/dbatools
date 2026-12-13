@@ -1,9 +1,8 @@
 function Export-ComputerCertificate {
     # Get-DbaComputerCertificate returns selected properties. RawData alone cannot carry the private key.
     # Export in the source session so the client never has to install the key to forward it.
-    # Returns Data, the PFX bytes, and MachineIdentity, which Import-ComputerCertificate compares to recognize the source computer
-    # under another name. MachineIdentity is empty for an X509Certificate2, which is exported where it is.
     [CmdletBinding()]
+    [OutputType([byte[]])]
     param (
         [Parameter(Mandatory)]
         [object]$Certificate,
@@ -20,10 +19,7 @@ function Export-ComputerCertificate {
     }
 
     if ($Certificate -is [System.Security.Cryptography.X509Certificates.X509Certificate2]) {
-        [PSCustomObject]@{
-            Data            = $Certificate.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $SecurePassword)
-            MachineIdentity = $null
-        }
+        $PSCmdlet.WriteObject($Certificate.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $SecurePassword), $false)
         return
     }
 
@@ -47,36 +43,15 @@ function Export-ComputerCertificate {
             }
 
             try {
-                $exportedData = $matchesByThumbprint[0].Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $Password)
+                # Keep the byte array together across PowerShell remoting.
+                [PSCustomObject]@{
+                    Data = $matchesByThumbprint[0].Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $Password)
+                }
             } catch {
                 throw "Could not export certificate $Thumbprint on $env:COMPUTERNAME. Check that the private key is accessible and exportable. $PSItem"
             }
         } finally {
             $sourceStore.Close()
-        }
-
-        # Built the same way in Import-ComputerCertificate. The computer name alone is not unique across domains, and a cloned
-        # computer that was not generalized keeps the MachineGuid of its image.
-        $machineGuid = $null
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey("LocalMachine", "Registry64")
-        try {
-            $cryptographyKey = $baseKey.OpenSubKey("SOFTWARE\Microsoft\Cryptography")
-            if ($cryptographyKey) {
-                $machineGuid = $cryptographyKey.GetValue("MachineGuid")
-                $cryptographyKey.Close()
-            }
-        } finally {
-            $baseKey.Close()
-        }
-        $identity = "$env:COMPUTERNAME|$machineGuid"
-        if ($Store -eq "CurrentUser") {
-            $identity += "|$([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
-        }
-
-        # Keep the byte array together across PowerShell remoting.
-        [PSCustomObject]@{
-            Data            = $exportedData
-            MachineIdentity = $identity
         }
     }
 
@@ -93,8 +68,5 @@ function Export-ComputerCertificate {
     if (-not $exported.Data) {
         throw "Could not export certificate $($Certificate.Thumbprint) from $($Certificate.ComputerName)."
     }
-    [PSCustomObject]@{
-        Data            = $exported.Data
-        MachineIdentity = $exported.MachineIdentity
-    }
+    $PSCmdlet.WriteObject($exported.Data, $false)
 }

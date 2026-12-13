@@ -81,10 +81,19 @@ function Invoke-Command2 {
     if (-not $ComputerName.IsLocalHost) {
         $runspaceId = [System.Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId
         # sessions with different Authentication should have different session names
-        if ($ConfigurationName) {
-            $sessionName = "dbatools_$($Authentication)_$($ConfigurationName)_$($runspaceId)_$($ComputerName.ComputerName)"
+        # The same for different accounts: a session opened with one credential ran later calls with another credential, or with
+        # none, as the account of the first call.
+        if ($Credential.UserName) {
+            $sessionAccount = $Credential.UserName -replace "[^\w.@-]", "_"
+        } elseif ($Credential) {
+            $sessionAccount = "$Credential" -replace "[^\w.@-]", "_"
         } else {
-            $sessionName = "dbatools_$($Authentication)_$($runspaceId)_$($ComputerName.ComputerName)"
+            $sessionAccount = "current"
+        }
+        if ($ConfigurationName) {
+            $sessionName = "dbatools_$($Authentication)_$($sessionAccount)_$($ConfigurationName)_$($runspaceId)_$($ComputerName.ComputerName)"
+        } else {
+            $sessionName = "dbatools_$($Authentication)_$($sessionAccount)_$($runspaceId)_$($ComputerName.ComputerName)"
         }
 
         # Retrieve a session from the session cache, if available (it's unique per runspace)

@@ -141,15 +141,21 @@ function Get-DbaComputerCertificate {
                 param (
                     [ValidateSet("CurrentUser", "LocalMachine")]
                     [string]$Store,
-                    [ValidateSet("AddressBook", "AuthRoot, CertificateAuthority", "Disallowed", "My", "Root", "TrustedPeople", "TrustedPublisher")]
                     [string]$Folder,
                     [ValidateSet("ReadOnly", "ReadWrite")]
                     [string]$Flag = "ReadOnly"
                 )
 
                 $storename = [System.Security.Cryptography.X509Certificates.StoreLocation]$Store
-                $foldername = [System.Security.Cryptography.X509Certificates.StoreName]$Folder
-                $flags = [System.Security.Cryptography.X509Certificates.OpenFlags]$Flag
+                # A folder of the StoreName enum by its enum name, so that CertificateAuthority opens CA. Every other folder, such as
+                # WebHosting or Remote Desktop, by its own name. Those used to fail the validation of the parameter, which the catch
+                # below hid, so that the folder looked empty.
+                $foldername = $Folder -as [System.Security.Cryptography.X509Certificates.StoreName]
+                if ($null -eq $foldername) {
+                    $foldername = [string]$Folder
+                }
+                # OpenExistingOnly, so that a misspelled folder is not created by reading it
+                $flags = [System.Security.Cryptography.X509Certificates.OpenFlags]"$Flag, OpenExistingOnly"
                 $certstore = New-Object System.Security.Cryptography.X509Certificates.X509Store -ArgumentList $foldername, $storename
                 $certstore.Open($flags)
 
@@ -161,7 +167,6 @@ function Get-DbaComputerCertificate {
                 param (
                     [ValidateSet("CurrentUser", "LocalMachine")]
                     [string]$Store,
-                    [ValidateSet("AddressBook", "AuthRoot, CertificateAuthority", "Disallowed", "My", "Root", "TrustedPeople", "TrustedPublisher")]
                     [string]$Folder,
                     [ValidateSet("ReadOnly", "ReadWrite")]
                     [string]$Flag = "ReadOnly",

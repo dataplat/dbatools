@@ -8,8 +8,7 @@ function Import-ComputerCertificate {
         [SecureString]$SecurePassword,
         [string]$Store,
         [string]$Folder,
-        [string[]]$Flag,
-        [string]$SourceIdentity
+        [string[]]$Flag
     )
 
     if ("NonExportable" -in $Flag) {
@@ -39,35 +38,8 @@ function Import-ComputerCertificate {
             [SecureString]$SecurePassword,
             $Store,
             $Folder,
-            $flags,
-            $SourceIdentity
+            $flags
         )
-
-        # A computer can be reached by several names, so the names alone cannot tell that this is the computer the key came
-        # from. Importing the PFX into its own source store would replace the key of the original entry.
-        if ($SourceIdentity) {
-            $machineGuid = $null
-            $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey("LocalMachine", "Registry64")
-            try {
-                $cryptographyKey = $baseKey.OpenSubKey("SOFTWARE\Microsoft\Cryptography")
-                if ($cryptographyKey) {
-                    $machineGuid = $cryptographyKey.GetValue("MachineGuid")
-                    $cryptographyKey.Close()
-                }
-            } finally {
-                $baseKey.Close()
-            }
-            $identity = "$env:COMPUTERNAME|$machineGuid"
-            if ($Store -eq "CurrentUser") {
-                $identity += "|$([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
-            }
-            if ($identity -eq $SourceIdentity) {
-                [PSCustomObject]@{
-                    IsSourceStore = $true
-                }
-                return
-            }
-        }
 
         # Use X509Certificate2Collection to import the full certificate chain
         $certCollection = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
@@ -95,9 +67,62 @@ function Import-ComputerCertificate {
             }
 
             # Import all certificates in the chain
-            foreach ($cert in $certCollection) {
-                $tempStore.Add($cert)
-                Write-Verbose -Message "Imported certificate: $($cert.Subject) (Thumbprint: $($cert.Thumbprint))"
+            $addedThumbprints = @()
+            try {
+                foreach ($cert in $certCollection) {
+                    $tempStore.Add($cert)
+                    $addedThumbprints += $cert.Thumbprint
+                    Write-Verbose -Message "Imported certificate: $($cert.Subject) (Thumbprint: $($cert.Thumbprint))"
+                }
+            } catch {
+                # With PersistKeySet the import above already wrote the key of every certificate to a key store, and Reset below
+                # leaves a persisted key in place. The key of a certificate that did not make it into the store would stay behind
+                # without any certificate, so it is removed here - unless an entry of the store already uses that key.
+                foreach ($cert in $certCollection) {
+                    if (-not $cert.HasPrivateKey -or $cert.Thumbprint -in $addedThumbprints) {
+                        continue
+                    }
+                    try {
+                        $privateKey = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
+                        if (-not $privateKey) {
+                            $privateKey = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($cert)
+                        }
+                        if ($privateKey -is [System.Security.Cryptography.RSACryptoServiceProvider]) {
+                            $keyName = $privateKey.CspKeyContainerInfo.UniqueKeyContainerName
+                        } else {
+                            $keyName = $privateKey.Key.UniqueName
+                        }
+                        $usedByEntry = $false
+                        foreach ($existingCert in (Get-ChildItem -Path "Cert:\$Store" -Recurse | Where-Object Thumbprint -eq $cert.Thumbprint)) {
+                            $existingKey = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($existingCert)
+                            if (-not $existingKey) {
+                                $existingKey = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($existingCert)
+                            }
+                            if ($existingKey -is [System.Security.Cryptography.RSACryptoServiceProvider]) {
+                                $existingName = $existingKey.CspKeyContainerInfo.UniqueKeyContainerName
+                            } elseif ($existingKey) {
+                                $existingName = $existingKey.Key.UniqueName
+                            } else {
+                                $existingName = $null
+                            }
+                            if ($existingName -and $existingName -eq $keyName) {
+                                $usedByEntry = $true
+                            }
+                        }
+                        if ($keyName -and -not $usedByEntry) {
+                            if ($privateKey -is [System.Security.Cryptography.RSACryptoServiceProvider]) {
+                                $privateKey.PersistKeyInCsp = $false
+                                $privateKey.Clear()
+                            } else {
+                                $privateKey.Key.Delete()
+                            }
+                            Write-Verbose -Message "Removed the key of certificate $($cert.Thumbprint), which was not added to $Store\$Folder"
+                        }
+                    } catch {
+                        Write-Verbose -Message "Could not remove the key of certificate $($cert.Thumbprint): $PSItem"
+                    }
+                }
+                throw
             }
 
             Write-Verbose -Message "Searching Cert:\$Store\$Folder for imported certificates"
@@ -128,14 +153,8 @@ function Import-ComputerCertificate {
         ComputerName = $ComputerName
         Credential   = $Credential
         ScriptBlock  = $scriptBlock
-        ArgumentList = $CertificateData, $SecurePassword, $Store, $Folder, $flags, $SourceIdentity
+        ArgumentList = $CertificateData, $SecurePassword, $Store, $Folder, $flags
         ErrorAction  = "Stop"
     }
-    Invoke-Command2 @splatImport | ForEach-Object {
-        if ($PSItem.PSObject.Properties["IsSourceStore"]) {
-            Write-Message -Level Verbose -Message "Skipping $Store\$Folder on $ComputerName. It is the source store of the certificate."
-        } else {
-            $PSItem
-        }
-    }
+    Invoke-Command2 @splatImport
 }

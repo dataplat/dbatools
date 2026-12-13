@@ -356,10 +356,14 @@ namespace AddDbaComputerCertificateTest {
         It "Should keep the key of the source when the computer is also given under another name" {
             # Read by the short name and given back by the full name, the names do not match. Before, the PFX went back into
             # its own source store, and -Flag NonExportable replaced the key of the original entry with one that cannot be
-            # exported. On CI the computer is local and the local check skips it; with a remote instance the computer itself
-            # recognizes that it is the source.
+            # exported. Now both computers are asked who they are, on CI the local one and in a lab the computer of the instance.
             $resolvedComputer = Resolve-DbaNetworkName -ComputerName $keyComputerName -EnableException
-            $sourceEntry = Get-DbaComputerCertificate -ComputerName $resolvedComputer.ComputerName -Thumbprint $keyThumbprint -EnableException
+            $splatSourceEntry = @{
+                ComputerName    = $resolvedComputer.ComputerName
+                Thumbprint      = $keyThumbprint
+                EnableException = $true
+            }
+            $sourceEntry = Get-DbaComputerCertificate @splatSourceEntry
             $splatSameComputer = @{
                 ComputerName    = $resolvedComputer.FQDN
                 SecurePassword  = $keyPfxPassword
@@ -415,6 +419,8 @@ Describe "$CommandName from a Windows certificate store" -Tag IntegrationTests {
                     }
                     Remove-Item @splatRemove
                 }
+                # New-SelfSignedCertificate also puts a copy without the key into the intermediate authorities
+                Remove-Item -LiteralPath "Cert:\CurrentUser\CA\$($cert.Thumbprint)" -ErrorAction SilentlyContinue
             }
         }
         $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
@@ -456,27 +462,18 @@ Describe "$CommandName from a Windows certificate store" -Tag IntegrationTests {
         $signatureLength | Should -BeGreaterThan 0
     }
 
-    It "recognizes its own source store by the identity of the computer and keeps the key" {
-        # Every name of this computer counts as local, so Add-DbaComputerCertificate skips it before the export. A remote source
-        # given under another name gets through that check and only the computer itself can tell. This runs that comparison
-        # against the real store: the export records the identity, and the import into the same store must not replace the key.
-        $entry = Get-DbaComputerCertificate -Store CurrentUser -Thumbprint $aliased.Thumbprint
-        $dbatoolsModule = Get-Module -Name dbatools | Where-Object ModuleType -eq "Script"
-        $importIntoSource = {
-            param ($Certificate, $SecurePassword)
-            $exported = Export-ComputerCertificate -Certificate $Certificate -SecurePassword $SecurePassword
-            $splatImportSource = @{
-                ComputerName    = "localhost"
-                CertificateData = $exported.Data
-                SecurePassword  = $SecurePassword
-                Store           = "CurrentUser"
-                Folder          = "My"
-                Flag            = "NonExportable"
-                SourceIdentity  = $exported.MachineIdentity
-            }
-            Import-ComputerCertificate @splatImportSource
+    It "leaves the store of a certificate from the Cert: drive alone and keeps its key" {
+        # A certificate read from the Cert: drive carries its store only in its provider path. It was exported and imported
+        # back into its own store, and -Flag NonExportable replaced its key with one that cannot be exported.
+        $driveEntry = Get-Item -LiteralPath "Cert:\CurrentUser\My\$($aliased.Thumbprint)"
+        $splatOwnStore = @{
+            SecurePassword  = Get-RandomPassword
+            Store           = "CurrentUser"
+            Folder          = "My"
+            Flag            = "NonExportable"
+            EnableException = $true
         }
-        $result = & $dbatoolsModule $importIntoSource $entry (Get-RandomPassword)
+        $result = $driveEntry | Add-DbaComputerCertificate @splatOwnStore
         $result | Should -BeNullOrEmpty
         $stored = Get-Item -LiteralPath "Cert:\CurrentUser\My\$($aliased.Thumbprint)"
         $stored.HasPrivateKey | Should -BeTrue
@@ -502,5 +499,194 @@ Describe "$CommandName from a Windows certificate store" -Tag IntegrationTests {
         $entry = Get-DbaComputerCertificate -Store CurrentUser -Thumbprint $locked.Thumbprint
         { $entry | Add-DbaComputerCertificate @splatCopy -EnableException } | Should -Throw "*Export*"
         Test-Path -LiteralPath "Cert:\CurrentUser\AddressBook\$($locked.Thumbprint)" | Should -BeFalse
+    }
+}
+Describe "$CommandName with a certificate of another computer" -Tag IntegrationTests {
+    BeforeDiscovery {
+        # These tests need WinRM sessions to a second computer: the computer of InstanceSingle in a lab whose instance runs on a
+        # computer of its own. On CI the instance is local, every name of the computer counts as local and no session is
+        # opened, so the credentials and the copy between computers cannot be tested there. Approved by the maintainer for this
+        # boundary, like the Windows failover clusters: the lab runs these tests, CI skips them.
+        $instanceComputerIsRemote = [bool]$TestConfig.InstanceSingle -and -not ([DbaInstanceParameter]$TestConfig.InstanceSingle).IsLocalHost
+    }
+
+    Context "Copying and backing up a certificate of the computer of the instance" -Skip:(-not $instanceComputerIsRemote) {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $remoteComputer = Resolve-DbaNetworkName -ComputerName ([DbaInstanceParameter]$TestConfig.InstanceSingle).ComputerName
+            $remoteShortName = $remoteComputer.ComputerName
+            $remoteFullName = $remoteComputer.FQDN
+            $remotePassword = Get-RandomPassword
+            # An account that does not exist, so that the failed logons cannot lock out a real one
+            $wrongCredential = New-Object System.Management.Automation.PSCredential ("$env:USERDOMAIN\dbatoolsci_nobody_$(Get-Random)", (Get-RandomPassword))
+            $remoteBackupPath = "$($TestConfig.Temp)\$CommandName-$(Get-Random)"
+            $null = New-Item -Path $remoteBackupPath -ItemType Directory
+
+            $newRemoteCertificate = {
+                param ($Subject)
+                $splatRemoteCertificate = @{
+                    Subject           = $Subject
+                    CertStoreLocation = "Cert:\LocalMachine\My"
+                    KeyExportPolicy   = "Exportable"
+                }
+                (New-SelfSignedCertificate @splatRemoteCertificate).Thumbprint
+            }
+            $splatNewRemote = @{
+                ComputerName = $remoteShortName
+                ScriptBlock  = $newRemoteCertificate
+                ArgumentList = "CN=dbatoolsci-$(Get-Random)"
+                Raw          = $true
+            }
+            $remoteThumbprint = Invoke-Command2 @splatNewRemote
+
+            # Remove-Item -DeleteKey cannot remove a key in a WinRM session (#10823), so the key file is deleted by name.
+            $removeEntryAndKey = {
+                param ($Thumbprint, $Folders)
+                foreach ($folder in $Folders) {
+                    $storeCert = Get-Item -Path "Cert:\LocalMachine\$folder\$Thumbprint" -ErrorAction SilentlyContinue
+                    if ($storeCert) {
+                        $rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($storeCert)
+                        Remove-Item -Path "Cert:\LocalMachine\$folder\$Thumbprint"
+                        if ($rsa) {
+                            # A key imported from a PFX can be a CryptoAPI key, which has its name somewhere else
+                            if ($rsa -is [System.Security.Cryptography.RSACryptoServiceProvider]) {
+                                $keyName = $rsa.CspKeyContainerInfo.UniqueKeyContainerName
+                            } else {
+                                $keyName = $rsa.Key.UniqueName
+                            }
+                            foreach ($keyFile in "$env:ProgramData\Microsoft\Crypto\RSA\MachineKeys\$keyName", "$env:ProgramData\Microsoft\Crypto\Keys\$keyName") {
+                                if (Test-Path -Path $keyFile -PathType Leaf) {
+                                    [System.IO.File]::Delete($keyFile)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            if ($remoteThumbprint) {
+                $splatRemoveRemote = @{
+                    ComputerName = $remoteShortName
+                    ScriptBlock  = $removeEntryAndKey
+                    ArgumentList = $remoteThumbprint, @("My", "AddressBook", "TrustedPeople")
+                }
+                $null = Invoke-Command2 @splatRemoveRemote
+                # New-SelfSignedCertificate also put a copy without the key into the intermediate authorities of the account there
+                $splatRemoveRemoteCopy = @{
+                    ComputerName = $remoteShortName
+                    ScriptBlock  = { param ($Thumbprint) Remove-Item -Path "Cert:\CurrentUser\CA\$Thumbprint" -ErrorAction SilentlyContinue }
+                    ArgumentList = $remoteThumbprint
+                }
+                $null = Invoke-Command2 @splatRemoveRemoteCopy
+                Remove-Item -LiteralPath "Cert:\CurrentUser\AddressBook\$remoteThumbprint" -DeleteKey -ErrorAction SilentlyContinue
+            }
+            Remove-Item -Path $remoteBackupPath -Recurse -Force -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Should export with the source credential, not in the open session of the current account" {
+            # Reading the certificate opens a session of the current account to the source, which the export used to reuse
+            # whatever SourceCredential said.
+            $entry = Get-DbaComputerCertificate -ComputerName $remoteShortName -Thumbprint $remoteThumbprint
+            $splatWrongSource = @{
+                ComputerName     = "localhost"
+                SecurePassword   = $remotePassword
+                Store            = "CurrentUser"
+                Folder           = "AddressBook"
+                SourceCredential = $wrongCredential
+                EnableException  = $true
+            }
+            { $entry | Add-DbaComputerCertificate @splatWrongSource } | Should -Throw
+            Test-Path -LiteralPath "Cert:\CurrentUser\AddressBook\$remoteThumbprint" | Should -BeFalse
+        }
+
+        It "Should import with the destination credential, not in the open session of the current account" {
+            $entry = Get-DbaComputerCertificate -ComputerName $remoteShortName -Thumbprint $remoteThumbprint
+            $splatWrongDestination = @{
+                ComputerName    = $remoteShortName
+                SecurePassword  = $remotePassword
+                Folder          = "TrustedPeople"
+                Credential      = $wrongCredential
+                EnableException = $true
+            }
+            { $entry | Add-DbaComputerCertificate @splatWrongDestination } | Should -Throw
+            $splatTestRemote = @{
+                ComputerName = $remoteShortName
+                ScriptBlock  = { param ($Thumbprint) Test-Path -Path "Cert:\LocalMachine\TrustedPeople\$Thumbprint" }
+                ArgumentList = $remoteThumbprint
+                Raw          = $true
+            }
+            Invoke-Command2 @splatTestRemote | Should -BeFalse
+        }
+
+        It "Should back up with the credential of Backup-DbaComputerCertificate" {
+            $entry = Get-DbaComputerCertificate -ComputerName $remoteShortName -Thumbprint $remoteThumbprint
+            $splatWrongBackup = @{
+                Path            = $remoteBackupPath
+                Type            = "Pfx"
+                SecurePassword  = $remotePassword
+                Credential      = $wrongCredential
+                EnableException = $true
+            }
+            { $entry | Backup-DbaComputerCertificate @splatWrongBackup } | Should -Throw
+            Get-ChildItem -Path $remoteBackupPath | Should -BeNullOrEmpty
+        }
+
+        It "Should leave the source alone when it is given by its full name" {
+            $entry = Get-DbaComputerCertificate -ComputerName $remoteShortName -Thumbprint $remoteThumbprint
+            $splatFullName = @{
+                ComputerName    = $remoteFullName
+                SecurePassword  = $remotePassword
+                Flag            = "NonExportable"
+                EnableException = $true
+            }
+            $entry | Add-DbaComputerCertificate @splatFullName | Should -BeNullOrEmpty
+            $splatRemoteBackup = @{
+                Path            = $remoteBackupPath
+                Type            = "Pfx"
+                SecurePassword  = $remotePassword
+                EnableException = $true
+            }
+            $remoteBackup = $entry | Backup-DbaComputerCertificate @splatRemoteBackup
+            @($remoteBackup).Count | Should -Be 1
+            $remoteBackup.Length | Should -BeGreaterThan 0
+        }
+
+        It "Should give a copy on that computer a key of its own" {
+            $entry = Get-DbaComputerCertificate -ComputerName $remoteShortName -Thumbprint $remoteThumbprint
+            $splatRemoteCopy = @{
+                ComputerName    = $remoteFullName
+                SecurePassword  = $remotePassword
+                Folder          = "AddressBook"
+                Flag            = "Exportable"
+                EnableException = $true
+            }
+            $copy = $entry | Add-DbaComputerCertificate @splatRemoteCopy
+            $copy.HasPrivateKey | Should -BeTrue
+            # Without PersistKeySet the key of the copy was gone once the import had ended, or it was the key of the source.
+            # So remove the source with its key and sign with the copy, in a session of its own.
+            $removeSourceAndSign = {
+                param ($Thumbprint, $RemoveEntryAndKey)
+                & ([scriptblock]::Create($RemoveEntryAndKey)) $Thumbprint @("My")
+                $stored = Get-Item -Path "Cert:\LocalMachine\AddressBook\$Thumbprint"
+                $key = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($stored)
+                $key.SignData([byte[]](1..32), [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1).Length
+            }
+            $splatSign = @{
+                ComputerName = $remoteShortName
+                ScriptBlock  = $removeSourceAndSign
+                ArgumentList = $remoteThumbprint, $removeEntryAndKey.ToString()
+            }
+            $signatureLength = Invoke-Command @splatSign
+            $signatureLength | Should -BeGreaterThan 0
+        }
     }
 }

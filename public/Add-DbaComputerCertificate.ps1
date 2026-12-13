@@ -255,6 +255,8 @@ function Add-DbaComputerCertificate {
             Folder         = $Folder
             Flag           = $Flag
         }
+        # The identity of each destination, asked once per computer
+        $destinationIdentities = @{ }
     }
     process {
         if (Test-FunctionInterrupt) { return }
@@ -267,13 +269,51 @@ function Add-DbaComputerCertificate {
         # Handle individual certificates from pipeline
         :nextCertificate foreach ($cert in $Certificate) {
             $certData = $collectionData
-            $sourceIdentity = $null
             if (-not $collectionData -and (-not $cert.RawData -or -not $cert.Thumbprint -or $cert.HasPrivateKey -isnot [bool])) {
                 Stop-Function -Message "Provide an X509Certificate2 or a certificate from Get-DbaComputerCertificate." -Continue
             }
+
+            # The store the certificate comes from. Get-DbaComputerCertificate records it, and a certificate read from the Cert:
+            # drive of this computer carries it in its provider path. Importing a certificate into its own store would replace the
+            # key of the original entry, with -Flag NonExportable by one that cannot be exported any more.
+            $sourceComputer = $null
+            $sourceAccount = $null
+            $sourceStore = $null
+            $sourceFolder = $null
+            $sourceIdentity = $null
+            if (-not $collectionData) {
+                if ($cert.ComputerName -and $cert.Store -and $cert.Folder) {
+                    $sourceComputer = if ($cert.SourceComputerName) { $cert.SourceComputerName } else { $cert.ComputerName }
+                    $sourceAccount = $SourceCredential
+                    $sourceStore = $cert.Store
+                    $sourceFolder = $cert.Folder
+                } elseif ($cert -is [System.Security.Cryptography.X509Certificates.X509Certificate2] -and $cert.PSParentPath -match "::(CurrentUser|LocalMachine)\\([^\\]+)$") {
+                    $sourceComputer = $env:COMPUTERNAME
+                    $sourceStore = $Matches[1]
+                    $sourceFolder = $Matches[2]
+                }
+            }
+
             foreach ($computer in $ComputerName) {
-                if (-not $collectionData -and $cert.Store -eq $Store -and $cert.Folder -eq $Folder -and $cert.ComputerName) {
-                    if ($computer.ComputerName -in $cert.ComputerName, $cert.SourceComputerName -or ($computer.IsLocalHost -and $cert.ComputerName -eq $env:COMPUTERNAME)) {
+                if ($sourceComputer -and $sourceStore -eq $Store -and $sourceFolder -eq $Folder) {
+                    # The names cannot tell: one computer has several, and two computers in different domains can share one.
+                    try {
+                        if (-not $sourceIdentity) {
+                            $sourceIdentity = Get-ComputerCertificateStoreIdentity -ComputerName $sourceComputer -Credential $sourceAccount -Store $sourceStore
+                        }
+                        if (-not $destinationIdentities.ContainsKey($computer.ComputerName)) {
+                            $destinationIdentities[$computer.ComputerName] = Get-ComputerCertificateStoreIdentity -ComputerName $computer -Credential $Credential -Store $Store
+                        }
+                    } catch {
+                        $splatFailure = @{
+                            Message     = "Could not tell whether $computer is the source computer of certificate $($cert.Thumbprint)"
+                            ErrorRecord = $PSItem
+                            Target      = $computer
+                            Continue    = $true
+                        }
+                        Stop-Function @splatFailure
+                    }
+                    if ($destinationIdentities[$computer.ComputerName] -eq $sourceIdentity) {
                         Write-Message -Level Verbose -Message "Skipping the source store $Store\$Folder on $computer."
                         continue
                     }
@@ -296,12 +336,7 @@ function Add-DbaComputerCertificate {
                                 SecurePassword = $SecurePassword
                                 Credential     = $SourceCredential
                             }
-                            $exported = Export-ComputerCertificate @splatExport
-                            $certData = $exported.Data
-                            # Only an import into the store the certificate came from can hit its own source.
-                            if ($cert.Store -eq $Store -and $cert.Folder -eq $Folder) {
-                                $sourceIdentity = $exported.MachineIdentity
-                            }
+                            $certData = Export-ComputerCertificate @splatExport
                         }
                     } catch {
                         $splatFailure = @{
@@ -316,7 +351,6 @@ function Add-DbaComputerCertificate {
                 try {
                     $splatImport.ComputerName = $computer
                     $splatImport.CertificateData = $certData
-                    $splatImport.SourceIdentity = $sourceIdentity
                     Import-ComputerCertificate @splatImport |
                         Restore-StoreEntryProperty |
                         Select-DefaultView -Property FriendlyName, DnsNameList, Thumbprint, NotBefore, NotAfter, Subject, Issuer

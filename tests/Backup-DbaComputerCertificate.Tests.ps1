@@ -71,6 +71,8 @@ Describe $CommandName -Tag IntegrationTests {
                 }
                 Remove-Item @splatRemove
             }
+            # New-SelfSignedCertificate also puts a copy without the key into the intermediate authorities
+            Remove-Item -LiteralPath "Cert:\CurrentUser\CA\$certThumbprint" -ErrorAction SilentlyContinue
         }
 
         # Remove the backup directory.
