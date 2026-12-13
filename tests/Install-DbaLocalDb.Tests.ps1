@@ -269,7 +269,9 @@ Describe $CommandName -Tag IntegrationTests {
             if (-not (Test-Path -LiteralPath "$versionsKey\$targetMajor.0")) {
                 $null = Install-DbaLocalDb -Path $packagePath -EnableException
             }
-            $null = Get-DbaLocalDbInstance -EnableException
+            # Only the test instance is read: the runner's automatic instance belongs to the
+            # version uninstalled above, and LocalDB cannot read an instance of a missing version.
+            $null = Get-DbaLocalDbInstance -Name $instanceName -EnableException
 
             $result = @(Install-DbaLocalDb -Version $newestRelease)
             $WarnVar | Should -BeNullOrEmpty
