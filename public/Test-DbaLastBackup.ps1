@@ -814,14 +814,16 @@ function Test-DbaLastBackup {
                 )
                 if ($CopiedWorkItem.RemoveArray) {
                     Write-Message -Level Verbose -Message "Removing copied backup file from $($CopiedWorkItem.DestinationName)."
-                    try {
-                        $CopiedWorkItem.RemoveArray | Remove-Item -ErrorAction Stop
-                    } catch {
-                        Write-Message -Level Warning -Message $_ -ErrorRecord $_ -Target $CopiedWorkItem.Source
-                    }
-                    # Removed or not, the finally at the end of the loops does not try these files again.
+                    # Each file on its own, so a file that cannot be removed does not keep the others. Copy-Item gives the copy of a
+                    # read-only backup file that attribute too, so -Force. A file that stays is tried again by the finally at the
+                    # end of the loops, which warns when it still cannot remove it.
                     foreach ($copiedFile in $CopiedWorkItem.RemoveArray) {
-                        $stagedBackupFiles.Remove($copiedFile)
+                        try {
+                            Remove-Item -LiteralPath $copiedFile -Force -ErrorAction Stop
+                            $stagedBackupFiles.Remove($copiedFile)
+                        } catch {
+                            Write-Message -Level Verbose -Message "Failed to remove the copied backup file $copiedFile, trying again at the end - $_"
+                        }
                     }
                 }
             }
@@ -1014,7 +1016,7 @@ function Test-DbaLastBackup {
             # removal every stopped run left another full copy of the backups in the folder.
             foreach ($stagedBackupFile in @($stagedBackupFiles.Keys)) {
                 try {
-                    Remove-Item -LiteralPath $stagedBackupFile -ErrorAction Stop
+                    Remove-Item -LiteralPath $stagedBackupFile -Force -ErrorAction Stop
                 } catch {
                     Write-Message -Level Warning -Message "Failed to remove the copied backup file $stagedBackupFile - $_"
                 }

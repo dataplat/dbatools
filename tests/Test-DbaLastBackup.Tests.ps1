@@ -556,6 +556,107 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "Removing the copies of a striped backup with -CopyFile" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Each run gives its copies names of their own, so a copy that a run cannot remove is never replaced, and every run
+            # would leave another one. The first file of this striped backup is read-only: Copy-Item gives its copy that
+            # attribute too, and Remove-Item removes a read-only file only with -Force.
+            $copyRemovalDbName = "dbatoolsci_copyremoval$random"
+            $server = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            $server.Query("CREATE DATABASE [$copyRemovalDbName]")
+            $splatCopyRemovalBackup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $copyRemovalDbName
+                Path        = $backupPath
+                FileCount   = 2
+            }
+            $copyRemovalBackup = Backup-DbaDatabase @splatCopyRemovalBackup
+            $readOnlyBackupFile = Get-Item -Path $copyRemovalBackup.BackupPath[0]
+            $readOnlyBackupFile.IsReadOnly = $true
+
+            $splatCopyRemovalTest = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $copyRemovalDbName
+                CopyFile    = $true
+            }
+            $readOnlyCopyPath = "$backupPath\readonlycopy$random"
+            $lockedCopyPath = "$backupPath\lockedcopy$random"
+            $null = New-Item -Path $readOnlyCopyPath, $lockedCopyPath -ItemType Directory
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $copyRemovalDbName, "dbatools-testrestore-$copyRemovalDbName" | Remove-DbaDatabase
+            # The backup folder of the whole file is removed without -Force.
+            $readOnlyBackupFile.IsReadOnly = $false
+            Remove-Item -Path $readOnlyCopyPath, $lockedCopyPath -Recurse -Force -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Should remove the copy of a read-only backup file" {
+            $readOnlyResults = Test-DbaLastBackup @splatCopyRemovalTest -CopyPath $readOnlyCopyPath
+            $WarnVar | Should -BeNullOrEmpty
+            $readOnlyResults.RestoreResult | Should -Be "Success"
+            @(Get-ChildItem -Path $readOnlyCopyPath -File) | Should -BeNullOrEmpty
+        }
+
+        It "Should remove the other copies when one of them cannot be removed" {
+            # A second runspace opens the first copy as soon as it is there and keeps it open, without letting anybody delete
+            # it, until the command is done. The restore can still read it.
+            $lockState = [hashtable]::Synchronized(@{
+                    LockedFile = $null
+                    Release    = $false
+                })
+            $locker = [powershell]::Create()
+            $null = $locker.AddScript( {
+                    param($Folder, $State)
+                    $stream = $null
+                    $waitUntil = (Get-Date).AddMinutes(10)
+                    while (-not $stream -and (Get-Date) -lt $waitUntil) {
+                        $firstCopy = Get-ChildItem -Path $Folder -File | Sort-Object -Property Name | Select-Object -First 1
+                        if ($firstCopy) {
+                            try {
+                                $stream = [System.IO.File]::Open($firstCopy.FullName, "Open", "Read", "ReadWrite")
+                                $State.LockedFile = $firstCopy.Name
+                            } catch {
+                                # The copy is still being written.
+                            }
+                        }
+                        if (-not $stream) {
+                            Start-Sleep -Milliseconds 50
+                        }
+                    }
+                    while (-not $State.Release -and (Get-Date) -lt $waitUntil) {
+                        Start-Sleep -Milliseconds 100
+                    }
+                    if ($stream) {
+                        $stream.Dispose()
+                    }
+                }).AddArgument($lockedCopyPath).AddArgument($lockState)
+            $lockerHandle = $locker.BeginInvoke()
+            try {
+                $lockedResults = Test-DbaLastBackup @splatCopyRemovalTest -CopyPath $lockedCopyPath -WarningAction SilentlyContinue
+                $lockedWarn = $WarnVar
+                $lockedCopiesLeft = @(Get-ChildItem -Path $lockedCopyPath -File)
+            } finally {
+                $lockState.Release = $true
+                $null = $locker.EndInvoke($lockerHandle)
+                $locker.Dispose()
+            }
+            $lockState.LockedFile | Should -Not -BeNullOrEmpty
+            $lockedResults.RestoreResult | Should -Be "Success"
+            $lockedCopiesLeft.Name | Should -Be $lockState.LockedFile
+            @($lockedWarn) | Should -HaveCount 1
+            "$lockedWarn" | Should -BeLike "*Failed to remove the copied backup file*$($lockState.LockedFile)*"
+        }
+    }
+
     Context "Backup files of the same name of two databases with -CopyFile" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
