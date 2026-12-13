@@ -981,6 +981,19 @@ function Get-ReleasedCiJob {
     }
 }
 
+function Get-RemainingFleetVm {
+    param($State)
+
+    # ARM can still list a VM after this pass has submitted its deletion.
+    # Exclude it from pool decisions, but leave the original inventory intact
+    # for physical headroom and the VMSS empty-fleet check.
+    foreach ($vm in $State.Vms) {
+        if (-not ($script:Fleet.DeletedVms -and $script:Fleet.DeletedVms.Contains($vm.name))) {
+            $vm
+        }
+    }
+}
+
 function Get-FleetPoolPlan {
     param($Desired, $State, [object[]]$Jobs)
 
@@ -999,9 +1012,10 @@ function Get-FleetPoolPlan {
     }
     $spent = @{}
     $uncertain = @()
+    $remaining = @(Get-RemainingFleetVm -State $State)
     foreach ($lane in $script:Fleet.DemandPools) {
         $limit = if ($lane -eq "community") { $script:Fleet.CommunityCount } else { $script:Fleet.MaintainerCount }
-        $members = @($State.Vms | Where-Object { (Get-VmPool -Vm $PSItem) -eq $lane })
+        $members = @($remaining | Where-Object { (Get-VmPool -Vm $PSItem) -eq $lane })
         $busy = @($State.Runners | Where-Object { $PSItem.busy -and (Get-RunnerPool -Runner $PSItem) -eq $lane })
         $splatReleased = @{
             Jobs            = $Jobs
@@ -1043,8 +1057,8 @@ function Repair-BusyRunnerPool {
     # A tag can disappear between the initial migration and a later inventory.
     # Only repair a missing tag from one busy runner with one configured pool.
     # Keep the assignment hold until Azure itself reports the repaired tag.
-    foreach ($vm in $State.Vms) {
-        if ($vm.tags.runnerPool -or ($script:Fleet.DeletedVms -and $script:Fleet.DeletedVms.Contains($vm.name))) {
+    foreach ($vm in Get-RemainingFleetVm -State $State) {
+        if ($vm.tags.runnerPool) {
             continue
         }
         $runners = @($State.Runners | Where-Object name -EQ $vm.name)
@@ -1450,11 +1464,7 @@ function Get-UnallocatedVmPlan {
     $missing = 0
     $canDrain = -not ($State.Runners | Where-Object busy)
     $available = New-Object -TypeName "System.Collections.Generic.Queue[object]"
-    # Do not assign or credit a VM deleted earlier in this pass. The original
-    # inventory still counts against physical headroom until Azure drops it.
-    $remaining = @($State.Vms | Where-Object {
-            -not ($script:Fleet.DeletedVms -and $script:Fleet.DeletedVms.Contains($PSItem.name))
-        })
+    $remaining = @(Get-RemainingFleetVm -State $State)
     foreach ($vm in $remaining | Sort-Object created) {
         $runner = Get-RunnerForVm -State $State -VmName $vm.name
         $pool = Get-VmPool -Vm $vm
@@ -1547,11 +1557,12 @@ function Get-FleetGrowthStep {
 function Get-FleetTrimCandidate {
     param($State, $Plan)
 
+    $remaining = @(Get-RemainingFleetVm -State $State)
     foreach ($pool in $Plan.Desired.Keys) {
         if ($pool -in $Plan.UncertainPools) {
             continue
         }
-        $members = @($State.Vms | Where-Object { (Get-VmPool -Vm $PSItem) -eq $pool })
+        $members = @($remaining | Where-Object { (Get-VmPool -Vm $PSItem) -eq $pool })
         $excess = $members.Count - $Plan.Desired[$pool]
         if ($excess -le 0) {
             continue
@@ -1688,11 +1699,7 @@ function Invoke-VmRunCommand {
 function Get-PoolRegistration {
     param($State, $Desired)
 
-    foreach ($vm in $State.Vms) {
-        # ARM can still list a VM after this pass has submitted its deletion.
-        if ($script:Fleet.DeletedVms -and $script:Fleet.DeletedVms.Contains($vm.name)) {
-            continue
-        }
+    foreach ($vm in Get-RemainingFleetVm -State $State) {
         $pool = Get-VmPool -Vm $vm
         $runner = Get-RunnerForVm -State $State -VmName $vm.name
         if (-not $pool -or $Desired[$pool] -le 0 -or ($runner -and $runner.status -ne "offline")) {
@@ -1995,6 +2002,11 @@ function Invoke-FleetReconcile {
             $vmPool = Get-VmPool -Vm $vm
             $runnerPool = Get-RunnerPool -Runner $runner
             if (-not $vmPool -and $runnerPool) {
+                # Read-FleetPoolPlan repairs busy demand runners after checking
+                # label ambiguity and holds their pool if the tag write fails.
+                if ($runner.busy -and $runnerPool -in $script:Fleet.DemandPools) {
+                    continue
+                }
                 Set-VmPool -Vm $vm -Pool $runnerPool
             } elseif ($runner -and -not $runnerPool -and -not $runner.busy) {
                 Remove-FleetVm -State $state -Vm $vm -Reason "legacy runner lacks a pool label"

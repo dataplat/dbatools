@@ -192,8 +192,10 @@ pwsh .github/runners/infra.ps1 -ImageId <gallery image id>
   A known VM creation time takes precedence over tags. Without one, the
   janitor accepts a valid expiry at most two hours ahead. Only matching,
   expired smoke tags can substitute for missing creation times on unattached
-  smoke networking. Known creation times retain the 15-minute provisioning
-  grace period. The managed identity holds
+  smoke networking. The janitor preserves networking with unexpired or
+  inconsistent tags for inspection, even with a known creation time.
+  Known creation times retain the 15-minute provisioning grace period.
+  The managed identity holds
   only the `dbatools-ci-operator` role on RG `dbatools-ci` -- no storage, no
   other resource groups. There is no all-day baseline; the switch caps runaway cost.
 

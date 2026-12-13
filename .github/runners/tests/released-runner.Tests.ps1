@@ -225,6 +225,12 @@ Describe "Pool selection and reconciliation" -Tag UnitTests {
             $tasks = @(Get-PoolRegistration -State $state -Desired @{ community = 2 })
             $tasks.Count | Should -Be 1
             $tasks[0].Vm.name | Should -Be "fresh"
+            $plan = @{ Desired = @{ community = 1 } }
+            Get-FleetTrimCandidate -State $state -Plan $plan | Should -BeNullOrEmpty
+            $plan.Desired.community = 0
+            $trim = @(Get-FleetTrimCandidate -State $state -Plan $plan)
+            $trim.Count | Should -Be 1
+            $trim[0].Vm.name | Should -Be "fresh"
         }
     }
 

@@ -367,7 +367,7 @@ switch ($mode) {
 }
 
 # Only a complete, matching lease can supply missing creation evidence.
-# A malformed lease keeps the resource for inspection. Untagged resources
+# A malformed lease preserves networking for inspection. Untagged resources
 # continue to follow the original age and attachment checks.
 function Get-SmokeExpiry {
     param($Tags, [string]$Number)
@@ -388,6 +388,8 @@ function Get-SmokeExpiry {
 
 $deleted = 0
 $vms = Get-AzVM -ResourceGroupName $rg
+# A smoke VM can be created during the GitHub activity checks.
+$latestSmokeExpiry = (Get-Date).ToUniversalTime().AddHours(2)
 $protectedRunners = @()
 foreach ($pool in $desiredPools.Keys) {
     $protectedRunners += @(
@@ -414,7 +416,7 @@ foreach ($vm in $vms) {
         $cap = 2
         if (-not $vm.TimeCreated -and $vm.Name -match "^ps3smoke-([1-9][0-9]*)$") {
             $expires = Get-SmokeExpiry -Tags $vm.Tags -Number $Matches[1]
-            if ($expires -gt $utcNow -and $expires -le $utcNow.AddHours(2)) {
+            if ($expires -gt $utcNow -and $expires -le $latestSmokeExpiry) {
                 Write-Output "Preserving $($vm.Name) without a creation time until $expires UTC"
                 continue
             }
@@ -464,6 +466,9 @@ function Test-JanitorOrphanOldEnough {
     if ($Resource.Name -match "^ps3smoke-([1-9][0-9]*)(VMNic|PublicIP)$") {
         $expires = Get-SmokeExpiry -Tags $resourceDetails.Tags -Number $Matches[1]
         if ($expires -gt $utcNow) {
+            if ($expires -ne [datetime]::MaxValue -and $expires -gt (Get-Date).ToUniversalTime().AddHours(2)) {
+                Write-Warning "Preserving $($Resource.Name) for inspection because its smoke expiry is over two hours away"
+            }
             return $false
         }
         if ($expires -and -not $resourceDetails.CreatedTime) {
