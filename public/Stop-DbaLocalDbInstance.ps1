@@ -103,7 +103,9 @@ function Stop-DbaLocalDbInstance {
     )
 
     begin {
-        if ((Test-Bound -ParameterName Name) -eq $PSCmdlet.MyInvocation.ExpectingInput) {
+        # Instances come from -Name, or from -InputObject, given directly or through the pipeline.
+        $hasInputObject = (Test-Bound -ParameterName InputObject) -or $PSCmdlet.MyInvocation.ExpectingInput
+        if ((Test-Bound -ParameterName Name) -eq $hasInputObject) {
             Stop-Function -Message "Name the instances with -Name or pipe them from Get-DbaLocalDbInstance, not both and not neither."
             return
         }

@@ -12,6 +12,7 @@ function ConvertTo-LocalDbTarget {
         [PSCustomObject]@{
             Name           = $item
             ReportOwner    = $null
+            ReportOwnerSid = $null
             ReportComputer = $null
         }
     }
@@ -24,6 +25,7 @@ function ConvertTo-LocalDbTarget {
             [PSCustomObject]@{
                 Name           = $item
                 ReportOwner    = $null
+                ReportOwnerSid = $null
                 ReportComputer = $null
             }
             continue
@@ -43,6 +45,11 @@ function ConvertTo-LocalDbTarget {
         if ($properties["Owner"] -and $properties["Owner"].Value) {
             $reportOwner = "$($properties["Owner"].Value)"
         }
+        # The SID identifies the account even when an account with the same name was created again.
+        $reportOwnerSid = $null
+        if ($properties["OwnerSid"] -and $properties["OwnerSid"].Value) {
+            $reportOwnerSid = "$($properties["OwnerSid"].Value)"
+        }
         $itemName = $null
         if ($properties["Name"] -and $properties["Name"].Value) {
             $itemName = "$($properties["Name"].Value)"
@@ -51,6 +58,7 @@ function ConvertTo-LocalDbTarget {
         [PSCustomObject]@{
             Name           = $itemName
             ReportOwner    = $reportOwner
+            ReportOwnerSid = $reportOwnerSid
             ReportComputer = $reportComputer
         }
     }

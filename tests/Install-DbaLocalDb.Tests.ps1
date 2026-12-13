@@ -264,14 +264,16 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         It "downloads a newer version and switches the session to its API" {
-            # This test sets up its own precondition: an older version is installed and its API
-            # is loaded in this session before the newer version is installed.
+            # This test sets up its own precondition: an older version is installed, an instance
+            # of it exists, and its API is loaded in this session before the newer version is
+            # installed. Only the test instance is read: the runner's automatic instance belongs to
+            # the version uninstalled above, and LocalDB cannot read an instance of a missing version.
             if (-not (Test-Path -LiteralPath "$versionsKey\$targetMajor.0")) {
                 $null = Install-DbaLocalDb -Path $packagePath -EnableException
             }
-            # Only the test instance is read: the runner's automatic instance belongs to the
-            # version uninstalled above, and LocalDB cannot read an instance of a missing version.
-            $null = Get-DbaLocalDbInstance -Name $instanceName -EnableException
+            if (-not (Get-DbaLocalDbInstance -Name $instanceName -EnableException)) {
+                $null = New-DbaLocalDbInstance -Name $instanceName -Version "$targetMajor.0" -EnableException
+            }
 
             $result = @(Install-DbaLocalDb -Version $newestRelease)
             $WarnVar | Should -BeNullOrEmpty

@@ -21,7 +21,9 @@ function Get-LocalDbInstanceState {
     $isSharedName = $Name.StartsWith(".\")
 
     $owner = $null
+    $ownerSid = $null
     if ($info.OwnerSid) {
+        $ownerSid = $info.OwnerSid
         try {
             $sid = New-Object System.Security.Principal.SecurityIdentifier $info.OwnerSid
             $owner = $sid.Translate([System.Security.Principal.NTAccount]).Value
@@ -30,6 +32,7 @@ function Get-LocalDbInstanceState {
         }
     } elseif (-not $isSharedName) {
         $owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $ownerSid = $currentSid
     }
 
     $isOwned = $false
@@ -53,6 +56,7 @@ function Get-LocalDbInstanceState {
         IsSharedName = $isSharedName
         IsOwned      = $isOwned
         Owner        = $owner
+        OwnerSid     = $ownerSid
         IsRunning    = [bool]$info.IsRunning
         SharedName   = $info.SharedName
         IsAutomatic  = [bool]$info.IsAutomatic

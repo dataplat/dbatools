@@ -26,10 +26,12 @@ Describe $CommandName -Tag UnitTests {
                 Should -Be ([System.Management.Automation.ConfirmImpact]::High)
         }
 
-        It "needs either -Name or pipeline input, before loading LocalDB" {
-            @(Remove-DbaLocalDbInstance).Count | Should -Be 0
+        It "refuses -Name together with -InputObject, given directly or piped, before loading LocalDB" {
+            @(Remove-DbaLocalDbInstance -Name "a" -InputObject "b").Count | Should -Be 0
             $WarnVar | Should -Match "not both and not neither"
-            @("x" | Remove-DbaLocalDbInstance -Name "y").Count | Should -Be 0
+            @("b" | Remove-DbaLocalDbInstance -Name "a").Count | Should -Be 0
+            $WarnVar | Should -Match "not both and not neither"
+            @(Remove-DbaLocalDbInstance).Count | Should -Be 0
             $WarnVar | Should -Match "not both and not neither"
         }
     }
@@ -102,6 +104,31 @@ Describe $CommandName -Tag IntegrationTests {
         $result = @(Remove-DbaLocalDbInstance @splatWhatIf)
         $result.Count | Should -Be 0
         @(Get-DbaLocalDbInstance -Name $keepName).Count | Should -Be 1
+    }
+
+    It "removes nothing when -Name and -InputObject are both given" {
+        # Both are eligible: each one alone would be removed with -Force.
+        $splatBoth = @{
+            Name        = $keepName
+            InputObject = Get-DbaLocalDbInstance -Name $removeName
+            Force       = $true
+        }
+        @(Remove-DbaLocalDbInstance @splatBoth).Count | Should -Be 0
+        $WarnVar | Should -Match "not both and not neither"
+        @(Get-DbaLocalDbInstance -Name $keepName, $removeName).Count | Should -Be 2
+    }
+
+    It "refuses a report whose owner SID differs, even when the account name matches" {
+        # An account that was deleted and created again keeps its name but gets a new SID.
+        $report = Get-DbaLocalDbInstance -Name $keepName
+        $report.OwnerSid | Should -Be ([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+        $serializer = [System.Management.Automation.PSSerializer]
+        $staleReport = $serializer::Deserialize($serializer::Serialize($report))
+        $staleReport.OwnerSid = "S-1-5-21-1000000000-1000000000-1000000000-1001"
+        $staleReport.Owner | Should -Be $currentUser
+        @($staleReport | Remove-DbaLocalDbInstance -Force).Count | Should -Be 0
+        $WarnVar | Should -Match "describes LocalDB instance $keepName of"
+        (Get-DbaLocalDbInstance -Name $keepName).State | Should -Be "Running"
     }
 
     It "refuses a name with a null character instead of removing the instance before it" {

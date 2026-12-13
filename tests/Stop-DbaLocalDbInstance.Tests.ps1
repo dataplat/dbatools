@@ -25,6 +25,15 @@ Describe $CommandName -Tag UnitTests {
             { Stop-DbaLocalDbInstance -Name "" } | Should -Throw -ExceptionType ([System.Management.Automation.ParameterBindingException])
             { Stop-DbaLocalDbInstance -Name "x" -Timeout -1 } | Should -Throw -ExceptionType ([System.Management.Automation.ParameterBindingException])
         }
+
+        It "refuses -Name together with -InputObject, given directly or piped, before loading LocalDB" {
+            @(Stop-DbaLocalDbInstance -Name "a" -InputObject "b").Count | Should -Be 0
+            $WarnVar | Should -Match "not both and not neither"
+            @("b" | Stop-DbaLocalDbInstance -Name "a").Count | Should -Be 0
+            $WarnVar | Should -Match "not both and not neither"
+            @(Stop-DbaLocalDbInstance).Count | Should -Be 0
+            $WarnVar | Should -Match "not both and not neither"
+        }
     }
 }
 
