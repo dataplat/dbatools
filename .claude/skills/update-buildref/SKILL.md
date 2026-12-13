@@ -28,8 +28,17 @@ git show refs/remotes/pr/<number>:bin/dbatools-buildref-index.json | Set-Content
 ./.github/scripts/Sync-BuildReferenceIndex.ps1 -Path $prIndex | Format-Table -AutoSize
 ```
 
-- **No output** - the pull request has every build, with the values of Microsoft. Check its `LastUpdated` too, with the check of "Newer than development" in step 4: when it prints nothing, report the pull request as right and stop; when it prints a value, say so on the pull request.
+- **No output** - every build on the pages of Microsoft is in the index, with its KB numbers, CU and release date. That alone does not make the pull request right, see "Read the diff" below. Check its `LastUpdated` too, with the check of "Newer than development" in step 4. Report the pull request as right only when every change in the diff checks out and the check prints nothing; otherwise say so on the pull request.
 - **Missing or Differs** - look up the rows on the page of Microsoft, then say so on the pull request, with the page as the source. Example: #10920 listed 15.0.4520 (2019 CU32 + GDR) with KB5136061, the KB of the GDR build 15.0.2220; Microsoft lists KB5136060.
+
+**Read the diff.** The script looks into the index only for the builds on the pages of Microsoft, and it reports a KB number only when the index lacks it. An extra number next to the right one, or an entry for a build that no page lists, passes without a word, and `Get-DbaBuild` reports every number of a `KBList` as a KB of that build. So read every change that the pull request makes to the index, counted from where it left `development`:
+
+```powershell
+git fetch origin development
+git diff origin/development...refs/remotes/pr/<number> -- bin/dbatools-buildref-index.json
+```
+
+Each added or changed entry must be a build on the page of Microsoft with exactly the KB numbers that the page lists for it, or a hand change of step 5, such as `"Retired": true`. Example: had #10920 added KB5136060 to 15.0.4520 and kept KB5136061, the script would print nothing; the diff shows both numbers in its `KBList`.
 
 A maintainer can push the fix to the branch of the contributor instead of waiting for it, when the pull request allows edits from maintainers. Run the script of your own `development` checkout against a worktree of the pull request, never the copy of the script in the pull request: its branch can change the script as well, and the script would run with your rights. For the same reason, a pull request that changes more files than `bin/dbatools-buildref-index.json` is no plain buildref pull request - review it like any other instead.
 
