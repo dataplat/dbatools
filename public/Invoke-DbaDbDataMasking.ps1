@@ -1403,6 +1403,10 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                                     }
 
                                                     Invoke-DbaQuery @queryParams
+
+                                                    # Standard updates can already be committed when a failed action or
+                                                    # composite skips the table result. Keep their mappings for export.
+                                                    $maskedTable = $true
                                                 } catch {
                                                     $maskingErrorFlag = $true
                                                     # The statements of the batch are no longer part of the message or its target: they
@@ -1421,10 +1425,6 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                 } finally {
                                     Write-ProgressHelper -Completed
                                 }
-
-                                # Standard updates can already be committed when a failed action or
-                                # composite skips the table result. Keep their mappings for export.
-                                $maskedTable = $true
 
                                 # Process Actions separately
                                 if ($columnsWithActions.Count -ge 1) {
@@ -1568,6 +1568,7 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                 }
 
                                 # Return the masking results
+                                $maskedTable = $true
                                 if ($maskingErrorFlag) {
                                     $maskingStatus = "Failed"
                                 } else {

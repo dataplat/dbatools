@@ -2505,6 +2505,47 @@ INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
                 $earlierDictionary[0].ValueKey | Should -BeExactly "earlier"
                 $earlierDictionary[0].NewValue | Should -BeExactly $earlierValue
             }
+
+            Context "When SQL Server rejects both the standard update and the action" {
+                BeforeEach {
+                    if (-not $supportsWideIndex) {
+                        return
+                    }
+                    # Save a real export for a different key at the same destination.
+                    $splatRejectedMask = $splatEarlierMask.Clone()
+                    $splatRejectedMask.DictionaryExportPath = Join-Path $widePath "rejected"
+                    $null = Invoke-DbaDbDataMasking @splatRejectedMask -ExcludeTable "WideCode" -EnableException
+
+                    $splatEarlierQuery.Query = @"
+UPDATE dbo.WideCopy SET Code = 'original';
+ALTER TABLE dbo.WideCopy ADD CONSTRAINT CK_WideCopy_Code CHECK (Code = 'original');
+"@
+                    $null = Invoke-DbaQuery @splatEarlierQuery -EnableException
+                    $splatRejectedMask.FilePath = $earlierActionPath
+                }
+
+                AfterEach {
+                    if ($supportsWideIndex) {
+                        $splatEarlierQuery.Query = "ALTER TABLE dbo.WideCopy DROP CONSTRAINT CK_WideCopy_Code"
+                        $null = Invoke-DbaQuery @splatEarlierQuery -EnableException -ErrorAction SilentlyContinue
+                    }
+                }
+
+                It "Preserves the previous export when no update committed before the dictionary failure" {
+                    if (-not $supportsWideIndex) {
+                        Set-ItResult -Skipped -Because "Nonclustered keys over 900 bytes require SQL Server 2016 or later"
+                        return
+                    }
+                    $savedFile = Get-ChildItem -Path $splatRejectedMask.DictionaryExportPath -Filter "*.Dictionary.csv"
+                    $savedCsv = Get-Content -Path $savedFile.FullName -Raw
+                    $null = Invoke-DbaDbDataMasking @splatRejectedMask
+                    @($WarnVar | Where-Object { "$PSItem" -like "*Error updating dbo.WideCopy*" }).Count | Should -Be 2
+                    ($WarnVar -join " ") | Should -BeLike "*Could not save a deterministic value*WideCode*SQL Server error*"
+                    $splatEarlierQuery.Query = "SELECT Code FROM dbo.WideCopy"
+                    (Invoke-DbaQuery @splatEarlierQuery -EnableException).Code | Should -BeExactly "original"
+                    Get-Content -Path $savedFile.FullName -Raw | Should -BeExactly $savedCsv
+                }
+            }
         }
 
         Context "When only the 900-character key remains" {
