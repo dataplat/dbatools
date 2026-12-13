@@ -12,6 +12,13 @@ function Get-AzureRelatedTest {
         if (-not (Test-Path -LiteralPath (Join-Path $ModuleBase $path) -PathType Leaf)) {
             return
         }
+        # The Windows runner-tests workflow covers fleet logic separately.
+        # Keep the module smoke check and continue checking every other path.
+        # Changes to the matrix planner, image or bootstrap still need all lanes.
+        if ($path -cmatch "^\.github/runners/(?:controller/|tests/[^/]+\.Tests\.ps1$|(?:runner-policy|janitor-runbook)\.ps1$)") {
+            $selected["dbatools.Tests.ps1"] = $true
+            continue
+        }
         if ($path -match "^tests/([\w.-]+\.Tests\.ps1)$") {
             # A change to a test alone does not change all users of the command.
             $selected[$Matches[1]] = $true
