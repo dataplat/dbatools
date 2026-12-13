@@ -34,8 +34,10 @@ Keep the legacy manual scaler off while the Function owns the fleet.
 ## Selecting tests before allocating runners
 
 After GitHub grants any required approval, the hosted `authorize` job in
-`ci-azure.yml` checks for superseded builds before planning the matrix. Development pushes and manual
-dispatches keep their ten parallel jobs and existing commit-message controls.
+`ci-azure.yml` checks for superseded builds before planning the matrix. Development pushes
+and full dispatches get the full file plan. A dispatch with an explicit
+`(do ...)` filter keeps the ten legacy jobs and worker-side command selection.
+A marker in a merge commit cannot narrow development coverage.
 GitHub still marks a superseded development build successful without releasing
 any self-hosted jobs.
 
@@ -43,17 +45,102 @@ For a pull request, the hosted job and each Windows worker check out the same
 GitHub merge commit. The planner compares it with its first parent. It
 includes changed tests, tests for changed commands and their transitive callers,
 and the general dbatools tests. Editing a test alone does not select callers of
-the command it tests. The PR title does not narrow coverage. A shared file,
-deletion, unknown source or unavailable diff falls back to the full suite.
+the command it tests. Updating a PR branch from development keeps the diff
+limited to the PR while using the merged checkout to discover new callers.
+The PR title does not narrow coverage.
+
+The Windows runner fleet workflow covers controller, runner policy, janitor
+and fleet test additions and edits. For those files and for additions and edits
+under `.claude/`, the Azure matrix keeps one worker running `dbatools.Tests.ps1`.
+That check scans PowerShell files for byte order marks and tabs.
+A mixed PR also runs the tests selected by its other files.
+Other runner files, including the matrix planner, image and bootstrap, still
+run all scenarios. Deletions and renames also keep the full suite, even for
+fleet files. Unmapped shared changes, unknown sources and unavailable diffs
+retain full coverage.
 Dynamic invocation can escape static caller discovery.
 
-Only nonempty scenarios request VMs. SINGLE uses one worker per five selected
-files, rounded up and capped at five workers. The other scenarios use one VM
-each. The PowerShell 7 SSPI check runs once when its file is selected.
-Every PR job receives its own stable list of filenames. Both prep and Pester
-consume that list, including on a failed-job retry. Invalid or missing files
-fail the job. The planner never picks a pool. Routing still uses the actor
-or dispatch input and existing pool labels.
+Only nonempty scenarios request VMs on a planned run. The planner uses
+`Get-TestsForScenario` from `tests/appveyor.common.ps1` and the instance markers
+in `tests/pester.groups.ps1`. Only SINGLE (SQL 2022) can split. MULTI (2022 and
+2017), COPY (2017 to 2022), HADR and RESTART (separate 2019 machines) and
+default (no SQL setup) each keep their own job. RESTART changes service and
+machine state, including certificates, accounts, ports and FILESTREAM.
+Never fill spare time there with unrelated files.
+
+Prep and Pester consume the same explicit filenames on each job and retry.
+Pester still sorts by name and invokes one file at a time with its own fixtures,
+cleanup and retry budget. The PowerShell 7 SSPI check follows its file onto one
+SINGLE worker. No pool routing or capacity policy is part of this plan.
+
+### Balancing SINGLE
+
+Use the median file seconds in `azure-test-seconds.csv`, six seconds for an
+unknown file (about the SINGLE mean) and another 18 seconds for the separate
+SSPI steps. Group by noun within the selection. Split families over 120 seconds
+at file boundaries. Place the longest groups first on the least loaded job,
+breaking ties by name and worker number.
+
+A SINGLE worker repeats about 120 seconds of setup and harness overhead.
+Start with one worker. For n workers, the ideal parallel time is at least the
+larger of total file seconds divided by n and the longest indivisible group. Stop adding
+workers when the next one would improve this bound by less than 60 seconds.
+That threshold trades a minute of potential build time for two worker-minutes.
+Keep the previous ceiling of one per five files rounded up, at most five.
+The full suite currently uses five SINGLE workers and ten jobs overall.
+
+### Refreshing timings
+
+Use existing successful full runs with all ten jobs and no job reruns.
+In PowerShell 7.4 or newer with authenticated `gh`, list recent candidates,
+then supply their database IDs. Replace expired runs with recent full runs.
+The initial sample used the following runs.
+
+```powershell
+gh run list -R dataplat/dbatools -w ci-azure.yml --status success -L 50 --json number,databaseId,event,attempt
+$ids = @(
+    49022388039
+    49024548250
+    49028691965
+    49037612307
+    49052900343
+    49053640730
+    49095260413
+    49097844624
+)
+./.github/runners/Update-AzureTestTiming.ps1 -RunId $ids
+git diff -- .github/runners/azure-test-seconds.csv
+Invoke-Pester -Path .github/runners/tests/azure-test-matrix.Tests.ps1
+```
+
+When a file has changed substantially, an older median can be misleading.
+For this snapshot only, replace the Remove-DbaDatabase row with the median
+after #10917. Use the same approach with recent IDs for future changes.
+
+```powershell
+$recent = New-TemporaryFile
+try {
+    $changedRuns = @(
+        49126178517
+        49129560542
+        49131679715
+    )
+    ./.github/runners/Update-AzureTestTiming.ps1 -RunId $changedRuns -Path $recent.FullName
+    Import-Csv $recent.FullName | Where-Object File -eq "Remove-DbaDatabase.Tests.ps1"
+} finally {
+    Remove-Item -LiteralPath $recent.FullName
+}
+```
+
+The script downloads one log archive per run, reads only combined job logs
+and deletes the temporary archive. Each file contributes one observation
+per run from first Running to final Completed. The retry loop in
+`appveyor.pester.ps1` completes before the next file starts, so this includes
+recurring retries and their wait time.
+The median reduces the influence of occasional slow downloads and retries.
+Review file counts and large changes before committing. Keep newer runs out
+of the sample to check the plan. CI reads the committed CSV offline. Missing
+data affects weights only. No workflow dispatch or Azure access is needed.
 
 ## Allocation policies
 
@@ -77,8 +164,16 @@ existing policies. This setting does not change the legacy CLI or the janitor.
   grace. It may pay a cold-start delay on the next release.
 * Match assignments against busy runners. Hold a pool at its observed size
   when those records disagree. Preserve unallocated machines until a reliable
-  inventory and job snapshot identify them as surplus. Incomplete pages stop
-  the pass. A subsequent event or the safety timer retries with fresh state.
+  inventory and job snapshot identify them as surplus. A run can change status
+  during the scan. If a workflow page fails validation, discard all four status
+  listings. Repeat the full scan after one second and, if necessary, again
+  after three more seconds. Three failed scans or an incomplete job or runner
+  page stop the pass. The next event or safety timer retries with fresh state.
+* When Azure lists no VMs but still reports a positive scale set capacity,
+  wait three seconds before increasing it. Verify the inventory is still
+  empty with no online runners. If nominal capacity fell to zero, request
+  only the quota-limited increase. Keep the original target for unchanged
+  drift and defer on other changes.
 * Check `MAX_RUNNERS` against the combined targets for selected and legacy pools.
   Before cleanup, count each pool’s busy, idle and starting machines. Credit
   an unassigned VM to at most one deficit. A surplus in a different pool
@@ -108,6 +203,31 @@ existing policies. This setting does not change the legacy CLI or the janitor.
   removal and reading inventory for the next stage. Reclaim nominal capacity
   downward only on a verified empty fleet.
 
+### East US core quota
+
+For the `dbatools-ci/dbatools-runners` scale set in East US, each
+`Standard_D4ds_v5` VM consumes four cores against both the regional
+`cores` limit and `standardDDSv5Family`. Before growing, FleetCore takes
+the smaller whole-VM allowance across those two limits. It uses at least
+four cores per actual instance even if the usage response lags. This clips
+only the increase in nominal capacity. Pool demand, cleanup, registration
+and the verified empty-fleet reclaim stay independent of quota.
+
+The resource-group role alone cannot read subscription compute usage.
+The controller backs off for an hour per worker after a 403. For an
+unavailable limit it estimates from the 65 cores verified on December 13,
+2026 and actual runner count. With 16 VMs and 33 nominal slots it requests
+nothing. After one removal it can request 34 nominal, restoring 16 VMs.
+The log distinguishes `source=fleet-estimate` from `source=subscription`.
+
+The fallback cannot see other consumers such as the image builder. Azure
+can also reject a request after a successful read. A synchronous quota
+rejection ends that purchase attempt. Subsequent passes recompute room.
+When quotas change, verify both rows with `az vm list-usage --location eastus`
+and update `$fallbackLimit` in `Get-FleetQuotaSlots` to the smaller confirmed
+limit if the controller still lacks access. Update the quota tests with it.
+Other SKUs and regions keep the existing policy until explicitly mapped.
+
 ### Rollout and rollback
 
 Merging code does not deploy the Function. Before a pilot, verify the deployed
@@ -121,6 +241,26 @@ separately. Watch the other pools for queue delays.
 To restore the previous policy, remove the pool from the setting after it drains.
 Remove the setting entirely to restore all default policies. A Function app
 settings change can restart the worker. Use the saved package for a code rollback.
+
+### Reconciliation across hosts
+
+Two hosts have run the same queue concurrently
+even at one configured instance and one message per batch. A live pass takes
+a 60-second lease on the empty `fleet-reconcile` container before reading
+demand. It renews every 15 seconds and releases on exit. If another host holds
+the lease for 30 seconds the invocation fails so the queue can retry its hint.
+If renewal fails, the pass stops issuing new operations. Requests already
+accepted by Azure can still finish. Deletions submitted in this pass also
+stay out of allocation, trimming and registration while Azure catches up.
+They still count against physical headroom.
+
+Before deploying this controller, provision the private container under the
+existing storage account, scope Storage Blob Data Contributor to that container
+for the Function identity, and set `FLEET_LOCK_ACCOUNT` to the account name.
+`controller-infra.ps1` includes those steps. Preserve the current dry-run
+setting and existing app configuration. A live pass fails closed if it cannot
+acquire the lease. Dry runs do not take a lease. For local verification, run
+`tests/Test-ReconcileLease.ps1` against Azurite as described in its header.
 
 ## Security model (public repo + self-hosted)
 
@@ -171,6 +311,13 @@ pwsh .github/runners/infra.ps1 -ImageId <gallery image id>
 - Reconcile removes stale offline and never-registered instances. Inspect
   `FLEETSTAT` for VM age, boot and first observed online time. Observations
   are sampled by the controller and can lag actual startup.
+- FleetCore reports `servedJob=True` for a completed assignment matched to the
+  VM's lifetime during the pass. It also infers usage when a tagged runner has
+  disappeared. It reports `False` for a tagged, online, idle runner it successfully
+  deregistered. Other cases are `Unknown`. A spent bootstrap probe alone can
+  mean setup failed. The legacy CLI still reports `False` when the registration
+  timestamp is missing. Treat legacy `False` with `bootMin=unknown` as unknown.
+  Cross-check GitHub assignments against the VM lifetime before counting waste.
 - Reconcile reaps orphaned NICs and instance public IPs every pass (snapshot at the start,
   delete only what was orphaned then and still is), so IP-hours track VM-hours instead of
   outliving them.
@@ -187,9 +334,15 @@ pwsh .github/runners/infra.ps1 -ImageId <gallery image id>
   creation, and 45m to register plus 20m completion grace plus a 90m job timeout is ~2.6h
   of legitimate life, so a tighter cap would kill busy VMs.
   If GitHub is unreachable, conservative age caps apply to all capacity.
-  ps3smoke VMs past 2h and orphaned CI NICs/public IPs older than a 15-minute
-  provisioning grace period
-  die in every mode. Its managed identity holds
+  Smoke VMs have a two-hour limit. The smoke workflow tags the VM, NIC and
+  public IP with `smokeRunId`, `smokeRunNumber` and `smokeExpiresAt` (UTC).
+  A known VM creation time takes precedence over tags. Without one, the
+  janitor accepts a valid expiry at most two hours ahead. Only matching,
+  expired smoke tags can substitute for missing creation times on unattached
+  smoke networking. The janitor preserves networking with unexpired or
+  inconsistent tags for inspection, even with a known creation time.
+  Known creation times retain the 15-minute provisioning grace period.
+  The managed identity holds
   only the `dbatools-ci-operator` role on RG `dbatools-ci` -- no storage, no
   other resource groups. There is no all-day baseline; the switch caps runaway cost.
 

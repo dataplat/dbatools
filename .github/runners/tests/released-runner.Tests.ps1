@@ -172,6 +172,77 @@ Describe "Pool selection and reconciliation" -Tag UnitTests {
         }
     }
 
+    It "refuses further controller operations after losing the fleet lease" {
+        InModuleScope FleetCore {
+            $script:Fleet.Lease = @{ Deadline = [Environment]::TickCount64 - 1 }
+            { Invoke-WithRetry -Operation "read inventory" -Action { "unexpected" } } | Should -Throw "*Fleet lease lost*"
+            $script:Fleet.Lease.Deadline = [Environment]::TickCount64 + 50000
+            Invoke-WithRetry -Operation "read inventory" -Action { "ok" } | Should -Be "ok"
+        }
+    }
+
+    It "repairs only a missing tag from an unambiguous busy runner and waits for Azure confirmation" {
+        InModuleScope FleetCore {
+            $state = $script:splatPlan.State
+            $state.Vms = @(
+                @{ name = "busy"; tags = @{} }
+                @{ name = "other"; tags = @{ runnerPool = "community" } }
+                @{ name = "ambiguous"; tags = @{} }
+                @{ name = "idle"; tags = @{} }
+            )
+            $poolLabel = @{ name = "dbatools-pool-potatoqualitee" }
+            $state.Runners = @(
+                @{ name = "busy"; busy = $true; labels = @($poolLabel) }
+                @{ name = "other"; busy = $true; labels = @($poolLabel) }
+                @{ name = "ambiguous"; busy = $true; labels = @($poolLabel, @{ name = "dbatools-pool-community" }) }
+                @{ name = "idle"; busy = $false; labels = @($poolLabel) }
+            )
+            $script:Fleet.DryRun | Should -BeTrue
+            $decisions = @(Repair-BusyRunnerPool -State $state 6>&1)
+            $decisions.Count | Should -Be 1
+            $decisions[0].ToString() | Should -Be "DECISION tag vm=busy pool=potatoqualitee"
+            $state.Runners = @($state.Runners[0])
+            $state.Runners[0].id = 123
+            $script:splatPlan.Jobs[0].status = "in_progress"
+            $script:splatPlan.Jobs[0].runner_id = 123
+            $plan = Get-FleetPoolPlan @script:splatPlan
+            $plan.UncertainPools | Should -Contain "potatoqualitee"
+            $state.Vms[0].tags.runnerPool | Should -BeNullOrEmpty
+            $state.Vms[0].tags.runnerPool = "potatoqualitee"
+            $plan = Get-FleetPoolPlan @script:splatPlan
+            $plan.UncertainPools | Should -Not -Contain "potatoqualitee"
+        }
+    }
+
+    It "does not allocate, credit or register deleted VMs returned by a stale Azure listing" {
+        InModuleScope FleetCore {
+            $state = $script:splatPlan.State
+            $state.Vms = @(
+                @{ name = "removed-untagged"; tags = @{}; created = 1 }
+                @{ name = "available"; tags = @{}; created = 2 }
+                @{ name = "removed"; tags = @{ runnerPool = "community" }; provisioning = "Succeeded" }
+                @{ name = "fresh"; tags = @{ runnerPool = "community" }; provisioning = "Succeeded" }
+            )
+            $script:Fleet.DeletedVms = New-Object -TypeName "System.Collections.Generic.HashSet[string]"
+            $null = $script:Fleet.DeletedVms.Add("removed")
+            $null = $script:Fleet.DeletedVms.Add("removed-untagged")
+            $allocation = Get-UnallocatedVmPlan -State $state -Plan @{ Desired = @{ community = 3 } }
+            $allocation.Assignments.Count | Should -Be 1
+            $allocation.Assignments[0].Vm.name | Should -Be "available"
+            $allocation.Missing | Should -Be 1
+            $allocation.Surplus | Should -BeNullOrEmpty
+            $tasks = @(Get-PoolRegistration -State $state -Desired @{ community = 2 })
+            $tasks.Count | Should -Be 1
+            $tasks[0].Vm.name | Should -Be "fresh"
+            $plan = @{ Desired = @{ community = 1 } }
+            Get-FleetTrimCandidate -State $state -Plan $plan | Should -BeNullOrEmpty
+            $plan.Desired.community = 0
+            $trim = @(Get-FleetTrimCandidate -State $state -Plan $plan)
+            $trim.Count | Should -Be 1
+            $trim[0].Vm.name | Should -Be "fresh"
+        }
+    }
+
     It "leaves every legacy target intact by default" {
         $defaults = Import-PowerShellDataFile -Path "$PSScriptRoot/../controller/fleet-config.psd1"
         $defaults["DEMAND_POOLS"] | Should -BeNullOrEmpty
@@ -734,6 +805,200 @@ Describe "Azure operation completion" -Tag UnitTests {
     }
 }
 
+Describe "East US runner quota" -Tag UnitTests {
+    BeforeEach {
+        InModuleScope FleetCore {
+            $script:Fleet = @{
+                ResourceGroup  = "dbatools-ci"
+                Vmss           = "dbatools-runners"
+                SubscriptionId = "test-subscription"
+                MaxRunners     = 35
+                DemandPools    = @("andreasjordan", "potatoqualitee")
+            }
+            $script:QuotaReadDeniedUntil["https://management.azure.com/subscriptions/test-subscription/providers/Microsoft.Compute/locations/eastus/usages"] = [DateTimeOffset]::UtcNow.AddHours(1)
+            $script:usage = @(
+                @{ name = @{ value = "cores" }; unit = "Count"; currentValue = 64; limit = 65 }
+                @{ name = @{ value = "standardDDSv5Family" }; unit = "Count"; currentValue = 64; limit = 65 }
+            )
+        }
+    }
+
+    It "requires whole slots in both quotas and includes other East US workloads" {
+        InModuleScope FleetCore {
+            Get-FleetQuotaSlots -Actual 12 -Usage $script:usage | Should -Be 0
+            $script:usage[1].currentValue = 48
+            Get-FleetQuotaSlots -Actual 12 -Usage $script:usage | Should -Be 0
+            $script:usage[0].currentValue = 58
+            Get-FleetQuotaSlots -Actual 12 -Usage $script:usage | Should -Be 1
+            $script:usage[1].limit = 51
+            Get-FleetQuotaSlots -Actual 12 -Usage $script:usage | Should -Be 0
+            $script:usage[1].limit = 80
+            $script:usage[0].limit = 80
+            Get-FleetQuotaSlots -Actual 12 -Usage $script:usage | Should -Be 5
+            Get-FleetQuotaSlots -Actual 19 -Usage $script:usage | Should -Be 1
+        }
+    }
+
+    It "keeps a tighter known bound when another quota is incomplete" {
+        InModuleScope FleetCore {
+            Get-FleetQuotaSlots -Actual 8 -Usage @($script:usage[0]) | Should -Be 0
+            $script:usage[0].currentValue = 32
+            $script:usage[1].currentValue = "unavailable"
+            Get-FleetQuotaSlots -Actual 8 -Usage $script:usage | Should -Be 8
+            Get-FleetQuotaSlots -Actual 16 -Usage @() | Should -Be 0
+        }
+    }
+
+    It "clips growth against actual membership without changing demand, cleanup or reclaim" {
+        InModuleScope FleetCore {
+            $state = @{
+                Vms     = @(1..16 | ForEach-Object {
+                        @{
+                            name         = "vm-$PSItem"
+                            provisioning = "Succeeded"
+                            tags         = @{ runnerPool = if ($PSItem -le 9) { "andreasjordan" } else { "potatoqualitee" } }
+                        }
+                    })
+                Runners = @(@{ name = "vm-16"; status = "online"; busy = $true })
+            }
+            $snapshot = @{
+                Sku               = "Standard_D4ds_v5"
+                Location          = "eastus"
+                State             = $state
+                Nominal           = 33
+                ProvisioningState = "Failed"
+            }
+            $plan = @{
+                Desired = @{ andreasjordan = 10; potatoqualitee = 10 }
+                Spent   = @{ "vm-1" = $true }
+            }
+            $allocation = Get-UnallocatedVmPlan -State $state -Plan $plan
+            $allocation.Total | Should -Be 20
+            Get-FleetGrowthStep -Snapshot $snapshot -Allocation $allocation | Should -BeNullOrEmpty
+            Get-FleetFinalCapacityStep -Snapshot $snapshot -Target 20 | Should -BeNullOrEmpty
+            $probes = @(Get-PoolRegistration -State $state -Desired $plan.Desired)
+            $probes.Vm.name | Should -Contain "vm-1"
+            $probes.Vm.name | Should -Not -Contain "vm-16"
+
+            # A confirmed removal releases one physical slot even with 33 nominal.
+            $state.Vms = @($state.Vms | Where-Object name -ne "vm-1")
+            $allocation = Get-UnallocatedVmPlan -State $state -Plan $plan
+            $growth = Get-FleetGrowthStep -Snapshot $snapshot -Allocation $allocation
+            $growth | Should -Be 34
+            Get-FleetFinalCapacityStep -Snapshot $snapshot -Target 20 | Should -Be 34
+            $splatFinal = @{
+                Snapshot    = $snapshot
+                Target      = 20
+                EarlyGrowth = $growth
+            }
+            Get-FleetFinalCapacityStep @splatFinal | Should -BeNullOrEmpty
+            $allocation.Total | Should -Be 20
+            $snapshot.Nominal = 35
+            Get-FleetFinalCapacityStep -Snapshot $snapshot -Target 20 | Should -BeNullOrEmpty
+            $state.Vms = @()
+            $state.Runners = @()
+            Get-FleetFinalCapacityStep -Snapshot $snapshot -Target 20 | Should -Be 0
+            $snapshot.Nominal = 0
+            Get-FleetFinalCapacityStep -Snapshot $snapshot -Target 20 | Should -Be 16
+            $snapshot.Sku = "another-size"
+            Get-FleetFinalCapacityStep -Snapshot $snapshot -Target 20 | Should -Be 20
+        }
+    }
+
+    It "requests one VM when the last deletion clears the old nominal capacity" {
+        InModuleScope FleetCore {
+            $state = @{ Vms = @(); Runners = @() }
+            $confirmation = @{ Nominal = 0; ProvisioningState = "Succeeded"; State = $state }
+            $splatConfirm = @{
+                Snapshot     = @{ Nominal = 1; ProvisioningState = "Succeeded"; State = $state }
+                Confirmation = $confirmation
+                NewCapacity  = 2
+            }
+            Get-ConfirmedEmptyFleetCapacity @splatConfirm | Should -Be 1
+            $confirmation.Nominal = 1
+            Get-ConfirmedEmptyFleetCapacity @splatConfirm | Should -Be 2
+            $confirmation.Nominal = 2
+            Get-ConfirmedEmptyFleetCapacity @splatConfirm | Should -BeNullOrEmpty
+            $confirmation.Nominal = 0
+            $confirmation.ProvisioningState = "Updating"
+            Get-ConfirmedEmptyFleetCapacity @splatConfirm | Should -BeNullOrEmpty
+            $confirmation.ProvisioningState = "Succeeded"
+            $state.Runners = @(@{ status = "online" })
+            Get-ConfirmedEmptyFleetCapacity @splatConfirm | Should -BeNullOrEmpty
+            $state.Runners = @()
+            $state.Vms = @(@{ name = "new" })
+            Get-ConfirmedEmptyFleetCapacity @splatConfirm | Should -BeNullOrEmpty
+            $state.Vms = $null
+            Get-ConfirmedEmptyFleetCapacity @splatConfirm | Should -BeNullOrEmpty
+        }
+    }
+
+    It "does not retry the same quota rejection during the pass" {
+        InModuleScope FleetCore {
+            $failures = New-Object -TypeName System.Collections.Queue
+            $failures.Enqueue("OperationNotAllowed exceeding approved Total Regional Cores quota")
+            $splatScale = @{
+                Operation = "scale VMSS to 22"
+                ScaleOut  = $true
+                Action    = { throw $failures.Dequeue() }
+            }
+            $warnings = Invoke-WithRetry @splatScale 3>&1
+            "$warnings" | Should -Match "rejected by Azure quota"
+        }
+    }
+}
+
+Describe "Fleet removal telemetry" -Tag UnitTests {
+    BeforeEach {
+        InModuleScope FleetCore {
+            $script:Fleet = @{
+                DryRun    = $false
+                ServedVms = @{}
+            }
+        }
+    }
+
+    It "distinguishes missing registration evidence from a registered runner" {
+        InModuleScope FleetCore {
+            $splatReport = @{
+                Vm     = @{
+                    name    = "vm-1"
+                    created = [DateTimeOffset]::UtcNow.AddMinutes(-13).ToString("o")
+                    tags    = @{ runnerPool = "potatoqualitee" }
+                }
+                Runner = $null
+                Reason = "pool potatoqualitee is 3 above desired capacity"
+            }
+            $report = Write-FleetVmRemoval @splatReport 6>&1
+            "$report" | Should -Match "servedJob=Unknown reason=pool potatoqualitee"
+
+            $idleRunner = @{
+                name   = "vm-1"
+                status = "online"
+                busy   = $false
+            }
+            $splatReport.Runner = $idleRunner
+            $report = Write-FleetVmRemoval @splatReport 6>&1
+            "$report" | Should -Match "servedJob=Unknown "
+
+            $splatReport.Runner = $null
+            $splatReport.Vm.tags.registeredAt = [DateTimeOffset]::UtcNow.AddMinutes(-10).ToString("o")
+            $report = Write-FleetVmRemoval @splatReport 6>&1
+            "$report" | Should -Match "servedJob=True "
+            $splatReport.Runner = $idleRunner
+            $report = Write-FleetVmRemoval @splatReport 6>&1
+            "$report" | Should -Match "servedJob=False "
+            $script:Fleet.DryRun = $true
+            $report = Write-FleetVmRemoval @splatReport 6>&1
+            "$report" | Should -Match "servedJob=Unknown "
+            $script:Fleet.DryRun = $false
+            $splatReport.Runner.status = "offline"
+            $report = Write-FleetVmRemoval @splatReport 6>&1
+            "$report" | Should -Match "servedJob=Unknown "
+        }
+    }
+}
+
 Describe "GitHub inventory page validation" -Tag UnitTests {
     BeforeEach {
         InModuleScope FleetCore {
@@ -748,6 +1013,32 @@ Describe "GitHub inventory page validation" -Tag UnitTests {
                 runners     = @(@{ id = 1 })
             }
             Add-FleetGitHubPage -Listing $script:listing -Response $first
+        }
+    }
+
+    It "leaves transport errors outside the workflow listing retry" {
+        InModuleScope FleetCore {
+            $requests = New-Object -TypeName System.Collections.Queue
+            $requests.Enqueue("pending")
+            $read = {
+                param($Status)
+                $null = $requests.Dequeue()
+                throw (New-TransientFleetException -Message "transport exhausted")
+            }
+            { Get-ReleasedCiRun -ReadStatus $read } | Should -Throw "*transport exhausted*"
+        }
+    }
+
+    It "stops at the first incomplete runner page" {
+        InModuleScope FleetCore {
+            $pages = New-Object -TypeName System.Collections.Queue
+            $pages.Enqueue(@{ runners = @(); total_count = 1 })
+            $splatPage = @{
+                Collection = "runners"
+                PageSize   = 100
+                ReadPage   = { $pages.Dequeue() }
+            }
+            { Read-FleetGitHubListing @splatPage } | Should -Throw "*Incomplete runners listing*"
         }
     }
 
@@ -796,6 +1087,74 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
         }
     }
 
+    It "rescans earlier statuses after a short final listing and discards the first sweep" {
+        InModuleScope FleetCore {
+            # Ask GitHub itself for a short page. Bound the search to recent
+            # successful pushes so the result fits below the API search limit.
+            $path = "repos/dataplat/dbatools/actions/workflows/ci-azure.yml/runs?event=push&status=success"
+            $recent = Invoke-GhJson -Path "$path&per_page=2" -Operation "read recent CI pushes"
+            @($recent.workflow_runs).Count | Should -Be 2
+            $since = ([DateTimeOffset]$recent.workflow_runs[1].created_at).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ")
+            $query = "$path&created=%3E%3D$since"
+            $splatShort = @{
+                Collection = "workflow_runs"
+                PageSize   = 100
+                ReadPage   = {
+                    param($Page)
+                    Invoke-GhJson -Path "$query&per_page=1&page=$Page" -Operation "read CI pushes"
+                }
+            }
+
+            # Replay a run moving into queued after we passed that status.
+            # The older run seen only on the abandoned sweep must disappear.
+            $statuses = New-Object -TypeName System.Collections.Queue
+            $readStatus = {
+                param($Status)
+                $statuses.Enqueue($Status)
+                if ($Status -eq "queued") {
+                    if ($statuses.Count -lt 4) {
+                        $recent.workflow_runs[1]
+                    } else {
+                        $recent.workflow_runs[0]
+                    }
+                } elseif ($Status -eq "in_progress" -and $statuses.Count -eq 4) {
+                    Read-FleetGitHubListing @splatShort
+                }
+            }
+            $runs = @(Get-ReleasedCiRun -ReadStatus $readStatus)
+            @($runs).Count | Should -Be 1
+            $runs[0].id | Should -Be $recent.workflow_runs[0].id
+            $sweep = @("pending", "waiting", "queued", "in_progress")
+            $statuses.ToArray() | Should -Be ($sweep + $sweep)
+
+            # A second partial listing can arrive during rapid transitions.
+            # Only the last full sweep contributes runs.
+            $statuses.Clear()
+            $twiceShort = {
+                param($Status)
+                $statuses.Enqueue($Status)
+                if ($Status -eq "pending" -and $statuses.Count -lt 3) {
+                    Read-FleetGitHubListing @splatShort
+                } elseif ($Status -eq "queued") {
+                    $recent.workflow_runs[0]
+                }
+            }
+            $runs = @(Get-ReleasedCiRun -ReadStatus $twiceShort)
+            $runs.Count | Should -Be 1
+            $runs[0].id | Should -Be $recent.workflow_runs[0].id
+            $statuses.ToArray() | Should -Be (@("pending", "pending") + $sweep)
+
+            $statuses.Clear()
+            $alwaysShort = {
+                param($Status)
+                $statuses.Enqueue($Status)
+                Read-FleetGitHubListing @splatShort
+            }
+            { Get-ReleasedCiRun -ReadStatus $alwaysShort } | Should -Throw "*Incomplete workflow_runs listing*"
+            $statuses.ToArray() | Should -Be @("pending", "pending", "pending")
+        }
+    }
+
     # Small PRs can now be a single job. Exercise pagination and two
     # distinct assignments with a full development matrix instead.
     It "replays the release and completion of the same real development matrix" {
@@ -817,6 +1176,18 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
             }
             $jobs.Count | Should -BeGreaterThan $splatPages.PageSize
             $matrix.Count | Should -BeGreaterThan 1
+            $pageRequests = New-Object -TypeName System.Collections.Queue
+            $shortJobs = @{
+                Collection = "jobs"
+                PageSize   = 100
+                ReadPage   = {
+                    param($Page)
+                    $pageRequests.Enqueue($Page)
+                    Invoke-GhJson -Path "${path}?per_page=1&page=$Page" -Operation "read one job"
+                }
+            }
+            { Read-FleetGitHubListing @shortJobs } | Should -Throw "*Incomplete jobs listing*"
+            $pageRequests.Count | Should -Be 1
             $pool = Get-CiRunLane -Run $run -Maintainers $script:Fleet.Maintainers
             $cap = if ($pool -eq "community") { 5 } else { 10 }
             $splatReplay = @{
@@ -837,7 +1208,7 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
                 Vms     = @(
                     @{
                         name    = $served.runner_name
-                        created = ([DateTimeOffset]$served.started_at).AddMinutes(-1)
+                        created = ([DateTimeOffset]$served.started_at).AddMinutes(-1).ToString("o")
                         tags    = @{ runnerPool = $pool }
                     }
                 )
@@ -846,7 +1217,31 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
                 $served
                 @{ id = $matrix[1].id; labels = $matrix[1].labels; status = "queued" }
             )
+            # A real completed assignment can outlive the VM registration tag.
+            $splatRemoval = @{
+                Vm     = $splatReplay.State.Vms[0]
+                Runner = $null
+                Reason = "pool $pool is 1 above desired capacity"
+            }
+            $report = Write-FleetVmRemoval @splatRemoval 6>&1
+            "$report" | Should -Match "servedJob=Unknown "
+            $script:Fleet.ServedVms = @{}
+            $splatReplay.ServedVms = $script:Fleet.ServedVms
+            $splatRemoval.Runner = @{ name = $served.runner_name; status = "offline"; busy = $false }
+            $splatReplay.State.Runners = @($splatRemoval.Runner)
+            $registered = Get-FleetPoolPlan @splatReplay
+            $registered.Spent.Count | Should -Be 0
+            $report = Write-FleetVmRemoval @splatRemoval 6>&1
+            "$report" | Should -Match "servedJob=True "
+            $splatRemoval.Runner = $null
+            $splatReplay.State.Runners = @()
             $waiting = Get-FleetPoolPlan @splatReplay
+            $report = Write-FleetVmRemoval @splatRemoval 6>&1
+            "$report" | Should -Match "servedJob=True "
+            $splatRemoval.Vm.created = ([DateTimeOffset]$served.started_at).AddMinutes(1).ToString("o")
+            $report = Write-FleetVmRemoval @splatRemoval 6>&1
+            "$report" | Should -Match "servedJob=Unknown "
+            $splatRemoval.Vm.created = ([DateTimeOffset]$served.started_at).AddMinutes(-1).ToString("o")
             $waiting.Desired[$pool] | Should -Be 1
             $allocation = Get-UnallocatedVmPlan -State $splatReplay.State -Plan $waiting
             $inventory = @{
@@ -867,6 +1262,23 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
                 })
             $released = Get-FleetPoolPlan @splatReplay
             $released.UncertainPools | Should -BeNullOrEmpty
+            $released.Desired[$pool] | Should -Be ([math]::Min($cap, $matrix.Count))
+
+            # Replay those released jobs alongside a second pool. Throttling
+            # growth must leave the released target intact for later passes.
+            $quotaSnapshot = @{
+                State             = $script:emptyState
+                Nominal           = 0
+                ProvisioningState = "Succeeded"
+                Location          = "eastus"
+                Sku               = "Standard_D4ds_v5"
+            }
+            $script:Fleet.ResourceGroup = "dbatools-ci"
+            $script:Fleet.Vmss = "dbatools-runners"
+            $script:Fleet.SubscriptionId = "test-subscription"
+            $script:QuotaReadDeniedUntil["https://management.azure.com/subscriptions/test-subscription/providers/Microsoft.Compute/locations/eastus/usages"] = [DateTimeOffset]::UtcNow.AddHours(1)
+            $target = $released.Desired[$pool] + 10
+            Get-FleetFinalCapacityStep -Snapshot $quotaSnapshot -Target $target | Should -Be ([math]::Min(16, $target))
             $released.Desired[$pool] | Should -Be ([math]::Min($cap, $matrix.Count))
 
             # A different pool's last idle VM can drain. Leave the final

@@ -23,6 +23,12 @@ Describe $CommandName {
         foreach ($folder in @("tests", "public", "private")) {
             Copy-Item -Path "$root/$folder" -Destination $repo -Recurse
         }
+        $null = New-Item -Path "$repo/.claude/hooks" -ItemType Directory -Force
+        $fleet = Join-Path $repo ".github/runners"
+        $null = New-Item -Path $fleet -ItemType Directory -Force
+        foreach ($item in @("controller", "tests", "image-scripts", "runner-policy.ps1", "janitor-runbook.ps1", "azure-test-matrix.ps1", "bootstrap-runner.ps1")) {
+            Copy-Item -Path "$root/.github/runners/$item" -Destination $fleet -Recurse
+        }
         git -C $repo add --all
         git -C $repo commit -q -m "Baseline"
         if ($LASTEXITCODE) {
@@ -55,13 +61,116 @@ Describe $CommandName {
         $env:DBATOOLS_TEST_FILES = $originalFiles
     }
 
-    It "retains all ten parallel workers and the SSPI job for development and dispatch" {
-        $matrix = New-AzureTestMatrix -ModuleBase $repo
+    It "leaves explicitly scoped dispatches to the legacy worker filter" {
+        $matrix = New-AzureTestMatrix -ModuleBase $repo -UseCommitMessage
         $matrix.include.Count | Should -Be 10
-        $matrix.include.part | Where-Object { $PSItem } | Should -Be @("1/5", "2/5", "3/5", "4/5", "5/5")
         @($matrix.include | Where-Object sspi).Count | Should -Be 1
         $matrix.include[0].sspi | Should -BeTrue
         $matrix.include[0].files | Should -BeNullOrEmpty
+    }
+
+    It "plans every development file exactly once on the same workers as a full PR" {
+        $matrix = New-AzureTestMatrix -ModuleBase $repo
+        $full = Get-PlanForChange -Paths "tests/pester.groups.ps1"
+        $matrix.include.Count | Should -Be 10
+        $matrix.include.part | Where-Object { $PSItem } | Should -Be @("1/5", "2/5", "3/5", "4/5", "5/5")
+        . "$repo/tests/pester.groups.ps1"
+        $enabled = Get-ChildItem -File -Path "$repo/tests/*.Tests.ps1" | Where-Object {
+            $PSItem.Name.Split(".")[0] -notin ($TestsRunGroups.disabled + $TestsRunGroups.appveyor_disabled)
+        }
+        $matrix.include.files -split "\|" | Sort-Object | Should -Be @($enabled.Name | Sort-Object)
+        $matrix.include.files | Should -Be $full.include.files
+        $matrix.include.label | Should -Be $full.include.label
+        $sspi = @($matrix.include | Where-Object sspi)
+        $sspi.Count | Should -Be 1
+        $sspi[0].InstanceSingle | Should -Be "sql2022"
+        $sspi[0].files -split "\|" | Should -Contain "Connect-DbaInstance.WindowsSspi.Tests.ps1"
+        $single = $matrix.include | Where-Object scenario -EQ SINGLE
+        $single.files -split "\|" | Should -Contain "Import-DbaParquet.Tests.ps1"
+        $multi = $matrix.include | Where-Object scenario -EQ MULTI
+        $multi.InstanceMulti1 | Should -Be "sql2022"
+        $multi.InstanceMulti2 | Should -Be "sql2017"
+        $copy = $matrix.include | Where-Object scenario -EQ COPY
+        $copy.InstanceCopy1 | Should -Be "sql2017"
+        $copy.InstanceCopy2 | Should -Be "sql2022"
+        $copy.files -split "\|" | Should -Contain "Backup-DbaDatabase.Tests.ps1"
+        ($matrix.include | Where-Object scenario -EQ HADR).InstanceHadr | Should -Be "sql2019"
+        ($matrix.include | Where-Object scenario -EQ RESTART).InstanceRestart | Should -Be "sql2019"
+    }
+
+    It "keeps the selected SQL tests separate from the general check" {
+        $paths = @(
+            "tests/Get-DbaAgentJob.Tests.ps1"
+            "tests/New-DbaAgentJob.Tests.ps1"
+            "tests/Remove-DbaAgentJob.Tests.ps1"
+            "tests/Get-DbaComputerCertificate.Tests.ps1"
+            "tests/New-DbaComputerCertificate.Tests.ps1"
+            "tests/Add-DbaComputerCertificate.Tests.ps1"
+        )
+        $matrix = Get-PlanForChange -Paths $paths
+        $single = @($matrix.include | Where-Object scenario -EQ SINGLE)
+        $single.Count | Should -BeIn @(1, 2)
+        $single.files -split "\|" | Sort-Object | Should -Be @($paths -replace "^tests/" | Sort-Object)
+        $matrix.include.Count | Should -Be ($single.Count + 1)
+        ($matrix.include | Where-Object scenario -EQ default).files | Should -Be "dbatools.Tests.ps1"
+    }
+
+    It "requests only one worker for an indivisible family exactly at the setup threshold" {
+        $names = "Get", "New", "Set", "Remove", "Test", "Find" | ForEach-Object { "$PSItem-DbaExample.Tests.ps1" }
+        $weights = @{}
+        foreach ($name in $names) {
+            $weights[$name] = 20
+        }
+        $workers = @(Split-AzureSingleTest -Files $names -Seconds $weights)
+        $workers.Count | Should -Be 1
+        $workers[0].Files | Should -Be @($names | Sort-Object)
+    }
+
+    It "splits heavy families by file, keeps small families together and tolerates missing history" {
+        $weights = @{
+            "New-DbaLarge.Tests.ps1"    = 100
+            "Get-DbaLarge.Tests.ps1"    = 90
+            "Get-DbaSmall.Tests.ps1"    = 10
+            "Remove-DbaSmall.Tests.ps1" = 10
+        }
+        $names = @($weights.Keys) + @("New-DbaUnknown.Tests.ps1", "Get-DbaUnknown.Tests.ps1")
+        $workers = @(Split-AzureSingleTest -Files $names -Seconds $weights)
+        $workers.Count | Should -Be 2
+        $workers[0].Files | Should -Contain "New-DbaLarge.Tests.ps1"
+        $workers[1].Files | Should -Contain "Get-DbaLarge.Tests.ps1"
+        $workers[1].Files | Should -Contain "Get-DbaSmall.Tests.ps1"
+        $workers[1].Files | Should -Contain "Remove-DbaSmall.Tests.ps1"
+        $workers.Seconds | Should -Be @(232, 230)
+        $workers.Files | Sort-Object | Should -Be @($names | Sort-Object)
+        [array]::Reverse($names)
+        $again = @(Split-AzureSingleTest -Files $names -Seconds $weights)
+        $again | ConvertTo-Json | Should -Be ($workers | ConvertTo-Json)
+        $cold = @(Split-AzureSingleTest -Files $names -Seconds @{})
+        $cold.Count | Should -Be 1
+        $cold.Files | Sort-Object | Should -Be @($names | Sort-Object)
+    }
+
+    It "stops adding workers when the longest file dominates the estimate" {
+        $weights = @{}
+        $names = 1..16 | ForEach-Object { "Test-DbaSample$PSItem.Tests.ps1" }
+        foreach ($name in $names) {
+            $weights[$name] = 20
+        }
+        $weights[$names[0]] = 280
+        $workers = @(Split-AzureSingleTest -Files $names -Seconds $weights)
+        $workers.Count | Should -Be 2
+        $workers.Seconds | Should -Be @(420, 400)
+        $workers.Files | Sort-Object | Should -Be @($names | Sort-Object)
+    }
+
+    It "keeps direct and transitive restore callers on the PR plan" {
+        $matrix = Get-PlanForChange -Paths "public/Get-DbaBackupInformation.ps1"
+        $single = $matrix.include | Where-Object scenario -EQ SINGLE
+        $names = $single.files -split "\|"
+        $names | Should -Contain "Get-DbaBackupInformation.Tests.ps1"
+        $names | Should -Contain "Restore-DbaDatabase.Tests.ps1"
+        $names | Should -Contain "Export-DbaInstance.Tests.ps1"
+        $matrix.include.Count | Should -BeLessThan 10
     }
 
     It "runs full and scoped MULTI with a blank PR number and stale base in <shell>" -ForEach @(
@@ -167,6 +276,71 @@ Describe $CommandName {
         }
     }
 
+    It "keeps the general module check alongside the dedicated fleet suite for controller changes" {
+        $paths = @(
+            ".github/runners/controller/Modules/FleetCore/FleetCore.psm1"
+            ".github/runners/tests/released-runner.Tests.ps1"
+        )
+        $matrix = Get-PlanForChange -Paths $paths
+        $matrix.include.Count | Should -Be 1
+        $matrix.include[0].files | Should -Be "dbatools.Tests.ps1"
+    }
+
+    It "runs only the general module check for a Claude hook and its documentation" {
+        $paths = @(
+            ".claude/hooks/stop-codex-review.sh"
+            ".claude/hooks/README.md"
+        )
+        $matrix = Get-PlanForChange -Paths $paths
+        $matrix.include.Count | Should -Be 1
+        $matrix.include[0].scenario | Should -Be "default"
+        $matrix.include[0].files | Should -Be "dbatools.Tests.ps1"
+    }
+
+    It "keeps the affected test alongside the general check when Claude settings also change" {
+        $matrix = Get-PlanForChange -Paths @(".claude/settings.json", "tests/Get-DbaComputerCertificate.Tests.ps1")
+        $matrix.include.scenario | Should -Be @("SINGLE", "default")
+        $matrix.include[0].files | Should -Be "Get-DbaComputerCertificate.Tests.ps1"
+        $matrix.include[1].files | Should -Be "dbatools.Tests.ps1"
+    }
+
+    It "keeps only the general module check for the policy and janitor" {
+        $paths = @(".github/runners/runner-policy.ps1", ".github/runners/janitor-runbook.ps1")
+        $matrix = Get-PlanForChange -Paths $paths
+        $matrix.include.Count | Should -Be 1
+        $matrix.include[0].files | Should -Be "dbatools.Tests.ps1"
+    }
+
+    BeforeDiscovery {
+        $sharedChanges = @(
+            @{ SharedPath = "tests/appveyor.common.ps1" }
+            @{ SharedPath = ".github/runners/azure-test-matrix.ps1" }
+            @{ SharedPath = ".github/runners/bootstrap-runner.ps1" }
+            @{ SharedPath = ".github/runners/image-scripts/step1-tools.ps1" }
+            @{ SharedPath = ".github/runners/tests/helper.ps1" }
+        )
+    }
+
+    It "keeps full coverage when a controller change also touches <SharedPath>" -ForEach $sharedChanges {
+        $matrix = Get-PlanForChange -Paths @(".github/runners/controller/profile.ps1", $SharedPath)
+        $matrix.include.Count | Should -Be 10
+    }
+
+    It "keeps full coverage for a deleted fleet file" {
+        $base = git -C $repo rev-parse HEAD
+        git -C $repo rm -q .github/runners/controller/host.json
+        $LASTEXITCODE | Should -Be 0
+        git -C $repo commit -qm "Remove a controller file"
+        $LASTEXITCODE | Should -Be 0
+        $splatPlan = @{
+            ModuleBase = $repo
+            BaseSha    = $base
+            HeadSha    = git -C $repo rev-parse HEAD
+        }
+        $matrix = New-AzureTestMatrix @splatPlan
+        $matrix.include.Count | Should -Be 10
+    }
+
     It "plans one default worker for a change to the general test alone" {
         $matrix = Get-PlanForChange -Paths "tests/dbatools.Tests.ps1"
         $matrix.include.Count | Should -Be 1
@@ -262,5 +436,37 @@ Describe $CommandName {
             $env:DBATOOLS_TEST_FILES = $value
             { Get-TestsForBuildScenario -ModuleBase $repo -Silent } | Should -Throw
         }
+    }
+
+    It "finds callers added on development without treating its harness changes as PR changes" {
+        $base = git -C $repo rev-parse HEAD
+        git -C $repo checkout -q -b feature
+        Add-Content -LiteralPath "$repo/private/functions/ConvertTo-JsDate.ps1" -Value " "
+        Add-Content -LiteralPath "$repo/.github/runners/controller/profile.ps1" -Value " "
+        git -C $repo commit -qam "Change a helper and the fleet controller"
+        $LASTEXITCODE | Should -Be 0
+        git -C $repo checkout -q -b updated-base $base
+        Add-Content -LiteralPath "$repo/tests/appveyor.common.ps1" -Value " "
+        Add-Content -LiteralPath "$repo/public/Backup-DbaComputerCertificate.ps1" -Value "ConvertTo-JsDate"
+        git -C $repo commit -qam "Change the harness and introduce a caller"
+        $LASTEXITCODE | Should -Be 0
+        git -C $repo checkout -q feature
+        git -C $repo merge -q --no-edit updated-base
+        $LASTEXITCODE | Should -Be 0
+        git -C $repo checkout -q updated-base
+        git -C $repo merge -q --no-edit --no-ff feature
+        $LASTEXITCODE | Should -Be 0
+        $splatPlan = @{
+            ModuleBase = $repo
+            BaseSha    = git -C $repo rev-parse "HEAD^1"
+            HeadSha    = git -C $repo rev-parse HEAD
+        }
+        $matrix = New-AzureTestMatrix @splatPlan
+        $files = $matrix.include.files -split "\|"
+        $files | Should -Not -Contain "appveyor.common.Tests.ps1"
+        $files | Should -Contain "Backup-DbaComputerCertificate.Tests.ps1"
+        $files | Should -Contain "ConvertTo-DbaTimeline.Tests.ps1"
+        $files | Should -Contain "dbatools.Tests.ps1"
+        $matrix.include.Count | Should -BeLessThan 10
     }
 }

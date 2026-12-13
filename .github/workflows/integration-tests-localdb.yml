@@ -7,15 +7,19 @@ on:
     tags-ignore:
       - "**"
     paths:
-      - "public/Get-DbaLocalDbInstance.ps1"
-      - "private/functions/Initialize-LocalDbApi.ps1"
-      - "tests/Get-DbaLocalDbInstance.Tests.ps1"
+      - "public/*LocalDb*.ps1"
+      - "private/functions/*LocalDb*.ps1"
+      - "private/functions/Get-MsiProductInfo.ps1"
+      - "private/functions/Assert-MicrosoftSignature.ps1"
+      - "tests/*LocalDb*.Tests.ps1"
       - ".github/workflows/integration-tests-localdb.yml"
   pull_request:
     paths:
-      - "public/Get-DbaLocalDbInstance.ps1"
-      - "private/functions/Initialize-LocalDbApi.ps1"
-      - "tests/Get-DbaLocalDbInstance.Tests.ps1"
+      - "public/*LocalDb*.ps1"
+      - "private/functions/*LocalDb*.ps1"
+      - "private/functions/Get-MsiProductInfo.ps1"
+      - "private/functions/Assert-MicrosoftSignature.ps1"
+      - "tests/*LocalDb*.Tests.ps1"
       - ".github/workflows/integration-tests-localdb.yml"
   workflow_dispatch:
 
@@ -28,9 +32,10 @@ concurrency:
 
 jobs:
   localdb-tests:
-    # The hosted Windows image includes LocalDB with Visual Studio.
+    # The hosted Windows image includes LocalDB with Visual Studio. The install tests download
+    # and install a second LocalDB version on it.
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -47,14 +52,35 @@ jobs:
           ./.github/scripts/install-dbatools-library.ps1
           Install-Module -Name Pester -RequiredVersion 6.0.0 -Force -Scope CurrentUser -SkipPublisherCheck
 
-      - name: Test LocalDB discovery
+      - name: Test LocalDB commands
         run: |
           Import-Module Pester -RequiredVersion 6.0.0
           Import-Module ./dbatools.psd1 -ErrorAction Stop
           $module = Get-Module dbatools | Where-Object ModuleType -eq "Script"
           $TestConfig = & $module { Get-TestConfig }
           $config = New-PesterConfiguration
-          $config.Run.Path = "tests/Get-DbaLocalDbInstance.Tests.ps1"
+          $config.Run.Path = @(
+            "tests/Get-DbaLocalDbInstance.Tests.ps1",
+            "tests/New-DbaLocalDbInstance.Tests.ps1",
+            "tests/Start-DbaLocalDbInstance.Tests.ps1",
+            "tests/Stop-DbaLocalDbInstance.Tests.ps1",
+            "tests/Remove-DbaLocalDbInstance.Tests.ps1"
+          )
+          $config.Run.Exit = $true
+          $config.Output.Verbosity = "Detailed"
+          Invoke-Pester -Configuration $config
+
+      # A process of its own: the install tests uninstall the newest LocalDB of the runner, and
+      # the instance tests above keep its API DLL loaded in their process.
+      - name: Test Install-DbaLocalDb
+        if: ${{ !cancelled() }}
+        run: |
+          Import-Module Pester -RequiredVersion 6.0.0
+          Import-Module ./dbatools.psd1 -ErrorAction Stop
+          $module = Get-Module dbatools | Where-Object ModuleType -eq "Script"
+          $TestConfig = & $module { Get-TestConfig }
+          $config = New-PesterConfiguration
+          $config.Run.Path = "tests/Install-DbaLocalDb.Tests.ps1"
           $config.Run.Exit = $true
           $config.Output.Verbosity = "Detailed"
           Invoke-Pester -Configuration $config
