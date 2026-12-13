@@ -15,7 +15,9 @@ function Get-AzureRelatedTest {
         # The Windows runner-tests workflow covers fleet logic separately.
         # Keep the module smoke check and continue checking every other path.
         # Changes to the matrix planner, image or bootstrap still need all lanes.
-        if ($path -cmatch "^\.github/runners/(?:controller/|tests/[^/]+\.Tests\.ps1$|(?:runner-policy|janitor-runbook)\.ps1$)") {
+        # Only the general module check scans PowerShell files under .claude/.
+        if ($path -clike ".claude/*" -or
+            $path -cmatch "^\.github/runners/(?:controller/|tests/[^/]+\.Tests\.ps1$|(?:runner-policy|janitor-runbook)\.ps1$)") {
             $selected["dbatools.Tests.ps1"] = $true
             continue
         }
