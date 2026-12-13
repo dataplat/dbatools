@@ -48,11 +48,12 @@ limited to the PR while using the merged checkout to discover new callers.
 The PR title does not narrow coverage.
 
 The Windows runner fleet workflow covers controller, runner policy, janitor
-and fleet test edits. For those files the Azure matrix keeps one general
+and fleet test additions and edits. For those files the Azure matrix keeps one general
 module check. A mixed PR also runs the tests selected by its other files.
-Changes to the matrix planner, image or bootstrap still run all scenarios.
-A shared file whose impact cannot be mapped,
-deletion, unknown source or unavailable diff falls back to the full suite.
+Other runner files, including the matrix planner, image and bootstrap, still
+run all scenarios. Deletions and renames also keep the full suite, even for
+fleet files. Unmapped shared changes, unknown sources and unavailable diffs
+retain full coverage.
 Dynamic invocation can escape static caller discovery.
 
 Only nonempty scenarios request VMs. SINGLE uses one worker per five selected

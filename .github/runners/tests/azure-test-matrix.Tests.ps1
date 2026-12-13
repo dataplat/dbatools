@@ -25,8 +25,8 @@ Describe $CommandName {
         }
         $fleet = Join-Path $repo ".github/runners"
         $null = New-Item -Path $fleet -ItemType Directory -Force
-        foreach ($folder in @("controller", "tests")) {
-            Copy-Item -Path "$root/.github/runners/$folder" -Destination $fleet -Recurse
+        foreach ($item in @("controller", "tests", "image-scripts", "runner-policy.ps1", "janitor-runbook.ps1", "azure-test-matrix.ps1", "bootstrap-runner.ps1")) {
+            Copy-Item -Path "$root/.github/runners/$item" -Destination $fleet -Recurse
         }
         git -C $repo add --all
         git -C $repo commit -q -m "Baseline"
@@ -182,9 +182,40 @@ Describe $CommandName {
         $matrix.include[0].files | Should -Be "dbatools.Tests.ps1"
     }
 
-    It "keeps full coverage when a controller change also touches the shared test harness" {
-        $paths = @(".github/runners/controller/profile.ps1", "tests/appveyor.common.ps1")
+    It "keeps only the general module check for the policy and janitor" {
+        $paths = @(".github/runners/runner-policy.ps1", ".github/runners/janitor-runbook.ps1")
         $matrix = Get-PlanForChange -Paths $paths
+        $matrix.include.Count | Should -Be 1
+        $matrix.include[0].files | Should -Be "dbatools.Tests.ps1"
+    }
+
+    BeforeDiscovery {
+        $sharedChanges = @(
+            @{ SharedPath = "tests/appveyor.common.ps1" }
+            @{ SharedPath = ".github/runners/azure-test-matrix.ps1" }
+            @{ SharedPath = ".github/runners/bootstrap-runner.ps1" }
+            @{ SharedPath = ".github/runners/image-scripts/step1-tools.ps1" }
+            @{ SharedPath = ".github/runners/tests/helper.ps1" }
+        )
+    }
+
+    It "keeps full coverage when a controller change also touches <SharedPath>" -ForEach $sharedChanges {
+        $matrix = Get-PlanForChange -Paths @(".github/runners/controller/profile.ps1", $SharedPath)
+        $matrix.include.Count | Should -Be 10
+    }
+
+    It "keeps full coverage for a deleted fleet file" {
+        $base = git -C $repo rev-parse HEAD
+        git -C $repo rm -q .github/runners/controller/host.json
+        $LASTEXITCODE | Should -Be 0
+        git -C $repo commit -qm "Remove a controller file"
+        $LASTEXITCODE | Should -Be 0
+        $splatPlan = @{
+            ModuleBase = $repo
+            BaseSha    = $base
+            HeadSha    = git -C $repo rev-parse HEAD
+        }
+        $matrix = New-AzureTestMatrix @splatPlan
         $matrix.include.Count | Should -Be 10
     }
 
@@ -291,10 +322,12 @@ Describe $CommandName {
         Add-Content -LiteralPath "$repo/private/functions/ConvertTo-JsDate.ps1" -Value " "
         Add-Content -LiteralPath "$repo/.github/runners/controller/profile.ps1" -Value " "
         git -C $repo commit -qam "Change a helper and the fleet controller"
+        $LASTEXITCODE | Should -Be 0
         git -C $repo checkout -q -b updated-base $base
         Add-Content -LiteralPath "$repo/tests/appveyor.common.ps1" -Value " "
         Add-Content -LiteralPath "$repo/public/Backup-DbaComputerCertificate.ps1" -Value "ConvertTo-JsDate"
         git -C $repo commit -qam "Change the harness and introduce a caller"
+        $LASTEXITCODE | Should -Be 0
         git -C $repo checkout -q feature
         git -C $repo merge -q --no-edit updated-base
         $LASTEXITCODE | Should -Be 0
@@ -308,6 +341,7 @@ Describe $CommandName {
         }
         $matrix = New-AzureTestMatrix @splatPlan
         $files = $matrix.include.files -split "\|"
+        $files | Should -Not -Contain "appveyor.common.Tests.ps1"
         $files | Should -Contain "Backup-DbaComputerCertificate.Tests.ps1"
         $files | Should -Contain "ConvertTo-DbaTimeline.Tests.ps1"
         $files | Should -Contain "dbatools.Tests.ps1"
