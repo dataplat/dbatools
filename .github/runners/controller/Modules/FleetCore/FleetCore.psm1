@@ -26,6 +26,7 @@ class TransientFleetException : System.Exception {
 }
 
 $script:Fleet = $null
+$script:QuotaReadDeniedUntil = @{}
 
 function Resolve-FleetFile {
     [CmdletBinding()]
@@ -163,6 +164,7 @@ function Initialize-FleetContext {
         DryRun                  = $dryRunSetting -eq "true"
         DeletedVms              = New-Object -TypeName "System.Collections.Generic.HashSet[string]" -ArgumentList ([System.StringComparer]::OrdinalIgnoreCase)
         PendingDeletes          = New-Object -TypeName System.Collections.Queue
+        ServedVms               = @{}
         ArmToken                = $null
         ArmTokenExpiry          = [DateTimeOffset]::MinValue
         GitHubToken             = $null
@@ -190,13 +192,20 @@ function Invoke-WithRetry {
         [Parameter(Mandatory)]
         [string]$Operation,
         [Parameter(Mandatory)]
-        [scriptblock]$Action
+        [scriptblock]$Action,
+        [switch]$ScaleOut
     )
 
     foreach ($attempt in 1..3) {
         try {
             return & $Action
         } catch {
+            # Repeating the same scale request cannot free cores. Keep the pass
+            # alive for registration and cleanup, then price the next pass afresh.
+            if ($ScaleOut -and $PSItem.Exception.Message -match "OperationNotAllowed" -and $PSItem.Exception.Message -match "quota") {
+                Write-Warning "$Operation rejected by Azure quota. Deferring growth until the next pass."
+                return
+            }
             if ($attempt -eq 3) {
                 throw (New-TransientFleetException -Message "$Operation failed after 3 attempts. $($PSItem.Exception.Message)")
             }
@@ -326,7 +335,8 @@ function Invoke-ArmWeb {
         [string]$Method = "Get",
         $Body,
         [Parameter(Mandatory)]
-        [string]$Operation
+        [string]$Operation,
+        [switch]$ScaleOut
     )
 
     $uri = $Path
@@ -343,13 +353,18 @@ function Invoke-ArmWeb {
         $splatRequest["Body"] = ($Body | ConvertTo-Json -Depth 10)
         $splatRequest["ContentType"] = "application/json"
     }
-    Invoke-WithRetry -Operation $Operation -Action {
-        try {
-            Invoke-WebRequest @splatRequest -UseBasicParsing
-        } catch {
-            throw (Get-HttpErrorText -ErrorRecord $PSItem)
+    $splatRetry = @{
+        Operation = $Operation
+        ScaleOut  = $ScaleOut
+        Action    = {
+            try {
+                Invoke-WebRequest @splatRequest -UseBasicParsing
+            } catch {
+                throw (Get-HttpErrorText -ErrorRecord $PSItem)
+            }
         }
     }
+    Invoke-WithRetry @splatRetry
 }
 
 function Invoke-ArmJson {
@@ -382,7 +397,8 @@ function Invoke-ArmList {
         [Parameter(Mandatory)]
         [string]$Path,
         [Parameter(Mandatory)]
-        [string]$Operation
+        [string]$Operation,
+        [scriptblock]$ReadPage
     )
 
     # ARM list operations paginate at the service's discretion, and reading only the
@@ -395,7 +411,11 @@ function Invoke-ArmList {
             Path      = $next
             Operation = $Operation
         }
-        $page = Invoke-ArmJson @splatPage
+        $page = if ($ReadPage) {
+            & $ReadPage $next
+        } else {
+            Invoke-ArmJson @splatPage
+        }
         if ($null -eq $page -or $page.value -isnot [array]) {
             # A list page without a value array is a garbled read, not an empty
             # result -- ARM always ships value as an array, empty or not, so a
@@ -829,7 +849,19 @@ function Write-FleetVmRemoval {
             $onlineObservedMin = [int]($onlineObserved - $registered).TotalMinutes
         }
     }
-    $servedJob = ($null -ne $Vm.tags) -and ($null -ne $Vm.tags.registeredAt) -and (-not $runner)
+    # The registration tag can be absent even after a successful job.
+    # Keep missing evidence distinct from a runner still registered at removal.
+    # A completed assignment from this lifetime survives later inventory reads.
+    # A dry run never confirms deregistration, and offline records can be stale.
+    $servedJob = if ($Vm.created -and $script:Fleet.ServedVms -and $script:Fleet.ServedVms[$Vm.name] -eq $Vm.created) {
+        $true
+    } elseif ($Vm.tags.registeredAt -and -not $Runner) {
+        $true
+    } elseif ($Vm.tags.registeredAt -and $Runner.status -eq "online" -and $Runner.busy -eq $false -and $script:Fleet.DryRun -eq $false) {
+        $false
+    } else {
+        "Unknown"
+    }
     Write-Host "FLEETSTAT vm=$($Vm.name) pool=$(Get-VmPool -Vm $Vm) createdAt=$($Vm.created) ageMin=$(Get-VmAgeMinutes -Vm $Vm) bootMin=$bootMin onlineObservedMin=$onlineObservedMin servedJob=$servedJob reason=$Reason"
 }
 
@@ -940,6 +972,22 @@ function Get-FleetGitHubItem {
     # A missing page must never look like an empty queue. Refuse moving or
     # truncated listings, including GitHub's 1,000-result filtered search limit.
     $separator = if ($Path.Contains("?")) { "&" } else { "?" }
+    # The page reader uses this invocation's path and query separator.
+    $splatListing = @{
+        Collection = $Collection
+        PageSize   = $PageSize
+        ReadPage   = {
+            param($Page)
+            $pagePath = "$Path${separator}per_page=$PageSize&page=$Page"
+            Invoke-GhJson -Path $pagePath -Operation "read $Collection page $Page"
+        }
+    }
+    Read-FleetGitHubListing @splatListing
+}
+
+function Read-FleetGitHubListing {
+    param($Collection, $PageSize, [scriptblock]$ReadPage)
+
     $listing = @{
         Collection = $Collection
         PageSize   = $PageSize
@@ -948,29 +996,60 @@ function Get-FleetGitHubItem {
     }
     $page = 1
     do {
-        $pagePath = "$Path${separator}per_page=$PageSize&page=$page"
-        $response = Invoke-GhJson -Path $pagePath -Operation "read $Collection page $page"
-        Add-FleetGitHubPage -Listing $listing -Response $response
+        # Transport failures already have their own retry budget.
+        $response = & $ReadPage $page
+        try {
+            Add-FleetGitHubPage -Listing $listing -Response $response
+        } catch [TransientFleetException] {
+            if ($Collection -eq "workflow_runs") {
+                $PSItem.Exception.Data["WorkflowPage"] = "page=$page listed=$($listing.Items.Count) reported=$($response.total_count)"
+            }
+            throw
+        }
         $page++
     } while ($listing.Items.Count -lt $listing.Total)
     $listing.Items.Values
 }
 
-function Get-ReleasedCiJob {
+function Get-ReleasedCiRun {
+    param([scriptblock]$ReadStatus)
+
     # Query by status so that retries of old runs outside the most recent 100
     # builds are visible. A run can change status between reads.
-    $runs = @{}
-    $base = "repos/$($script:Fleet.Repo)/actions"
-    foreach ($status in @("pending", "waiting", "queued", "in_progress")) {
-        $path = "$base/workflows/$($script:Fleet.CiWorkflow)/runs?status=$status"
-        foreach ($run in Get-FleetGitHubItem -Path $path -Collection "workflow_runs") {
-            if (-not $run.run_attempt) {
-                throw (New-TransientFleetException -Message "Missing attempt for run $($run.id)")
+    foreach ($attempt in 1..2) {
+        $runs = @{}
+        try {
+            foreach ($status in @("pending", "waiting", "queued", "in_progress")) {
+                foreach ($run in & $ReadStatus $status) {
+                    if (-not $run.run_attempt) {
+                        throw (New-TransientFleetException -Message "Missing attempt for run $($run.id)")
+                    }
+                    $runs[[string]$run.id] = $run
+                }
             }
-            $runs[[string]$run.id] = $run
+            return $runs.Values
+        } catch [TransientFleetException] {
+            $pageDetail = $PSItem.Exception.Data["WorkflowPage"]
+            if (-not $pageDetail -or $attempt -eq 2) {
+                throw
+            }
+            # Status counts can change while GitHub builds the response.
+            # Discard every page, including any items added before the error.
+            # A run could now be queued under a status we read earlier.
+            Write-Warning "$($PSItem.Exception.Message) status=$status $pageDetail. Retrying all workflow statuses."
+            Start-Sleep -Seconds 1
         }
     }
-    foreach ($run in $runs.Values) {
+}
+
+function Get-ReleasedCiJob {
+    $base = "repos/$($script:Fleet.Repo)/actions"
+    $runs = Get-ReleasedCiRun -ReadStatus {
+        param($Status)
+        $path = "$base/workflows/$($script:Fleet.CiWorkflow)/runs?status=$Status"
+        Get-FleetGitHubItem -Path $path -Collection "workflow_runs"
+    }
+    foreach ($run in $runs) {
         $jobPath = "$base/runs/$($run.id)/attempts/$($run.run_attempt)/jobs"
         foreach ($job in Get-FleetGitHubItem -Path $jobPath -Collection "jobs") {
             if ($job.run_id -ne $run.id -or $job.run_attempt -ne $run.run_attempt) {
@@ -982,7 +1061,7 @@ function Get-ReleasedCiJob {
 }
 
 function Get-FleetPoolPlan {
-    param($Desired, $State, [object[]]$Jobs)
+    param($Desired, $State, [object[]]$Jobs, [hashtable]$ServedVms)
 
     $targets = [ordered]@{}
     foreach ($pool in $Desired.Keys) {
@@ -1020,9 +1099,15 @@ function Get-FleetPoolPlan {
             foreach ($member in $members) {
                 $served = $completed[$member.name]
                 if ($served -and $member.created -and $served.labels -contains "$($script:Fleet.PoolLabelPrefix)$lane" -and
-                    [DateTimeOffset]$served.started_at -ge [DateTimeOffset]$member.created -and
-                    -not (Get-RunnerForVm -State $State -VmName $member.name)) {
-                    $spent[$member.name] = $true
+                    [DateTimeOffset]$served.started_at -ge [DateTimeOffset]$member.created) {
+                    # Usage evidence is for telemetry only. A matching runner
+                    # still prevents the planner from replacing this machine.
+                    if ($null -ne $ServedVms) {
+                        $ServedVms[$member.name] = $member.created
+                    }
+                    if (-not (Get-RunnerForVm -State $State -VmName $member.name)) {
+                        $spent[$member.name] = $true
+                    }
                 }
             }
         }
@@ -1047,9 +1132,10 @@ function Read-FleetPoolPlan {
         }
     }
     $splatPlan = @{
-        Desired = $Desired
-        State   = $State
-        Jobs    = @(Get-ReleasedCiJob)
+        Desired   = $Desired
+        State     = $State
+        Jobs      = @(Get-ReleasedCiJob)
+        ServedVms = $script:Fleet.ServedVms
     }
     Get-FleetPoolPlan @splatPlan
 }
@@ -1474,6 +1560,102 @@ function Get-UnallocatedVmPlan {
     }
 }
 
+function Get-FleetComputeUsage {
+    # This read is optional. The controller's resource-group role does not
+    # grant subscription usage access. Avoid delaying the serialized queue
+    # with transport retries or probing a known denial on every nudge.
+    $endpoint = "https://management.azure.com/subscriptions/$($script:Fleet.SubscriptionId)/providers/Microsoft.Compute/locations/eastus/usages"
+    if ($script:QuotaReadDeniedUntil[$endpoint] -gt [DateTimeOffset]::UtcNow) {
+        return
+    }
+    $splatUsage = @{
+        Path      = "${endpoint}?api-version=2024-07-01"
+        Operation = "read East US compute usage"
+        ReadPage  = {
+            param($Uri)
+            if (-not $Uri.StartsWith("${endpoint}?", [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Unexpected compute usage page"
+            }
+            $splatRequest = @{
+                Uri         = $Uri
+                Headers     = @{ Authorization = "Bearer $(Get-ArmToken)" }
+                TimeoutSec  = 5
+                ErrorAction = "Stop"
+            }
+            Invoke-RestMethod @splatRequest
+        }
+    }
+    try {
+        # Only publish the rows if every page was readable.
+        $rows = @(Invoke-ArmList @splatUsage)
+        if (-not $rows) {
+            throw "Empty compute usage response"
+        }
+        $rows
+    } catch {
+        if ($PSItem.Exception.Response.StatusCode -eq 403) {
+            $script:QuotaReadDeniedUntil[$endpoint] = [DateTimeOffset]::UtcNow.AddHours(1)
+        }
+        Write-Warning "East US compute usage unavailable. Using the fleet-only quota estimate."
+    }
+}
+
+function Get-FleetQuotaSlots {
+    param([int]$Actual, [object[]]$Usage)
+
+    # Standard_D4ds_v5 costs four cores in both buckets. A stale usage
+    # sample cannot erase machines already present in the ARM inventory.
+    $coresPerVm = 4
+    $fallbackLimit = 65
+    $slots = 35
+    $estimated = $false
+    foreach ($bucket in @("cores", "standardDDSv5Family")) {
+        $rows = @($Usage | Where-Object { $PSItem.name.value -eq $bucket })
+        $limit = 0
+        $used = 0
+        if ($rows.Count -ne 1 -or $rows[0].unit -ne "Count" -or
+            -not [int]::TryParse([string]$rows[0].limit, [ref]$limit) -or $limit -lt 0 -or
+            -not [int]::TryParse([string]$rows[0].currentValue, [ref]$used) -or $used -lt 0) {
+            if ($Usage) {
+                Write-Warning "Incomplete East US quota data for $bucket. Using the fleet-only estimate for this limit."
+            }
+            $estimated = $true
+            $limit = $fallbackLimit
+            $used = 0
+        }
+        $used = [math]::Max($used, $Actual * $coresPerVm)
+        $free = [int][math]::Floor(([math]::Max(0, $limit - $used)) / $coresPerVm)
+        $slots = [math]::Min($slots, $free)
+    }
+    if ($estimated) {
+        Write-Host "quota source=fleet-estimate fallbackCores=$fallbackLimit actual=$Actual freeSlots=$slots"
+    } else {
+        Write-Host "quota source=subscription actual=$Actual freeSlots=$slots"
+    }
+    $slots
+}
+
+function Limit-FleetGrowth {
+    param($Snapshot, $Capacity)
+
+    # The policy already decided whether growth is safe. Clip only the
+    # positive increment. Never use quota to lower the target or reclaim.
+    if ($null -eq $Capacity -or $Capacity -le $Snapshot.Nominal -or
+        $Snapshot.Location -ne "eastus" -or $Snapshot.Sku -ne "Standard_D4ds_v5" -or
+        $script:Fleet.ResourceGroup -ne "dbatools-ci" -or $script:Fleet.Vmss -ne "dbatools-runners") {
+        return $Capacity
+    }
+    $actual = @($Snapshot.State.Vms).Count
+    $slots = Get-FleetQuotaSlots -Actual $actual -Usage @(Get-FleetComputeUsage)
+    $requested = $Capacity - $Snapshot.Nominal
+    if ($slots -lt $requested) {
+        Write-Host "quota constrained growth: nominal=$($Snapshot.Nominal) actual=$actual requested=$requested available=$slots"
+    }
+    if ($slots -gt 0) {
+        $Snapshot.Nominal + [math]::Min($slots, $requested)
+    }
+}
+
 function Get-FleetGrowthStep {
     param($Snapshot, $Allocation)
 
@@ -1506,7 +1688,8 @@ function Get-FleetGrowthStep {
         ActualCapacity    = $actual
         TargetCapacity    = $actual + [math]::Min($room, $Allocation.Missing)
     }
-    Get-FleetCapacityStep @splatGrowth
+    $step = Get-FleetCapacityStep @splatGrowth
+    Limit-FleetGrowth -Snapshot $Snapshot -Capacity $step
 }
 
 function Get-FleetTrimCandidate {
@@ -1763,7 +1946,12 @@ function Register-PoolVms {
         }
         if ($result.Output -match "SPENT-VM") {
             $vm = @($State.Vms | Where-Object name -EQ $result.VmName | Select-Object -First 1)[0]
-            Remove-FleetVm -State $State -Vm $vm -Reason "ephemeral runner already served a job"
+            $splatSpent = @{
+                State  = $State
+                Vm     = $vm
+                Reason = "ephemeral runner already served a job or failed bootstrap"
+            }
+            Remove-FleetVm @splatSpent
         }
     }
     Wait-FleetVmRemoval
@@ -1813,6 +2001,8 @@ function Get-FleetVmssCapacity {
     }
     [pscustomobject]@{
         Path              = $vmssPath
+        Location          = [string]$capacityResponse.location
+        Sku               = [string]$capacityResponse.sku.name
         Nominal           = $capacity
         ProvisioningState = [string]$capacityResponse.properties.provisioningState
     }
@@ -1844,6 +2034,8 @@ function Get-FleetCapacitySnapshot {
     }
     [pscustomobject]@{
         Path              = $vmss.Path
+        Location          = $vmss.Location
+        Sku               = $vmss.Sku
         Nominal           = $vmss.Nominal
         ProvisioningState = $vmss.ProvisioningState
         State             = $state
@@ -1886,7 +2078,8 @@ function Get-FleetFinalCapacityStep {
         ActualCapacity    = @($Snapshot.State.Vms).Count
         TargetCapacity    = $Target
     }
-    Get-FleetCapacityStep @splatCapacityStep
+    $step = Get-FleetCapacityStep @splatCapacityStep
+    Limit-FleetGrowth -Snapshot $Snapshot -Capacity $step
 }
 
 function Set-FleetCapacity {
@@ -1908,6 +2101,7 @@ function Set-FleetCapacity {
         Method    = "Patch"
         Body      = @{ sku = @{ capacity = $newCapacity } }
         Operation = "scale VMSS to $newCapacity"
+        ScaleOut  = $newCapacity -gt $capacity
     }
     $null = Invoke-ArmWeb @splatScale
 }

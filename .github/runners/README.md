@@ -86,8 +86,11 @@ existing policies. This setting does not change the legacy CLI or the janitor.
   grace. It may pay a cold-start delay on the next release.
 * Match assignments against busy runners. Hold a pool at its observed size
   when those records disagree. Preserve unallocated machines until a reliable
-  inventory and job snapshot identify them as surplus. Incomplete pages stop
-  the pass. A subsequent event or the safety timer retries with fresh state.
+  inventory and job snapshot identify them as surplus. A run can change status
+  during the scan. If a workflow page fails validation, discard all four status
+  listings and retry once after one second, starting with pending runs. A second
+  failure or an incomplete job or runner page stops the pass. The next event or
+  safety timer retries with fresh state.
 * Check `MAX_RUNNERS` against the combined targets for selected and legacy pools.
   Before cleanup, count each pool’s busy, idle and starting machines. Credit
   an unassigned VM to at most one deficit. A surplus in a different pool
@@ -116,6 +119,31 @@ existing policies. This setting does not change the legacy CLI or the janitor.
   removals in groups of up to ten. Wait for completion before recording each
   removal and reading inventory for the next stage. Reclaim nominal capacity
   downward only on a verified empty fleet.
+
+### East US core quota
+
+For the `dbatools-ci/dbatools-runners` scale set in East US, each
+`Standard_D4ds_v5` VM consumes four cores against both the regional
+`cores` limit and `standardDDSv5Family`. Before growing, FleetCore takes
+the smaller whole-VM allowance across those two limits. It uses at least
+four cores per actual instance even if the usage response lags. This clips
+only the increase in nominal capacity. Pool demand, cleanup, registration
+and the verified empty-fleet reclaim stay independent of quota.
+
+The resource-group role alone cannot read subscription compute usage.
+The controller backs off for an hour per worker after a 403. For an
+unavailable limit it estimates from the 65 cores verified on December 13,
+2026 and actual runner count. With 16 VMs and 33 nominal slots it requests
+nothing. After one removal it can request 34 nominal, restoring 16 VMs.
+The log distinguishes `source=fleet-estimate` from `source=subscription`.
+
+The fallback cannot see other consumers such as the image builder. Azure
+can also reject a request after a successful read. A synchronous quota
+rejection ends that purchase attempt. Subsequent passes recompute room.
+When quotas change, verify both rows with `az vm list-usage --location eastus`
+and update `$fallbackLimit` in `Get-FleetQuotaSlots` to the smaller confirmed
+limit if the controller still lacks access. Update the quota tests with it.
+Other SKUs and regions keep the existing policy until explicitly mapped.
 
 ### Rollout and rollback
 
@@ -180,6 +208,13 @@ pwsh .github/runners/infra.ps1 -ImageId <gallery image id>
 - Reconcile removes stale offline and never-registered instances. Inspect
   `FLEETSTAT` for VM age, boot and first observed online time. Observations
   are sampled by the controller and can lag actual startup.
+- FleetCore reports `servedJob=True` for a completed assignment matched to the
+  VM's lifetime during the pass. It also infers usage when a tagged runner has
+  disappeared. It reports `False` for a tagged, online, idle runner it successfully
+  deregistered. Other cases are `Unknown`. A spent bootstrap probe alone can
+  mean setup failed. The legacy CLI still reports `False` when the registration
+  timestamp is missing. Treat legacy `False` with `bootMin=unknown` as unknown.
+  Cross-check GitHub assignments against the VM lifetime before counting waste.
 - Reconcile reaps orphaned NICs and instance public IPs every pass (snapshot at the start,
   delete only what was orphaned then and still is), so IP-hours track VM-hours instead of
   outliving them.
