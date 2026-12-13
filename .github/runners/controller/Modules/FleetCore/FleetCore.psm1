@@ -203,7 +203,7 @@ function Invoke-WithRetry {
 
     foreach ($attempt in 1..3) {
         if ($script:Fleet.Lease -and [Environment]::TickCount64 -ge $script:Fleet.Lease.Deadline) {
-            throw "Fleet lease lost. Aborting reconciliation before $Operation."
+            throw (New-TransientFleetException -Message "Fleet lease lost. Aborting reconciliation before $Operation.")
         }
         try {
             return & $Action
