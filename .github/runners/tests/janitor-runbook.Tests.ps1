@@ -26,6 +26,7 @@ Describe "janitor runner protection" {
         $script:Nics = @()
         $script:Pips = @()
         $script:ResourceCreatedAt = @{ }
+        $script:ResourceTags = @{ }
         $script:CommitMessages = @{ }
         $script:CommitLookups = @()
         $script:RunsUnavailable = $false
@@ -118,7 +119,10 @@ Describe "janitor runner protection" {
                 [switch]$ExpandProperties,
                 [string]$ErrorAction
             )
-            [pscustomobject]@{ CreatedTime = $script:ResourceCreatedAt[$ResourceId] }
+            [pscustomobject]@{
+                CreatedTime = $script:ResourceCreatedAt[$ResourceId]
+                Tags        = $script:ResourceTags[$ResourceId]
+            }
         }
     }
 
@@ -266,9 +270,10 @@ Describe "janitor runner protection" {
     }
 
     It "drops the lanes it marked when the check fails after classifying them" {
-        # The live runs mark andreasjordan and community active. The created_at of a
-        # stranger's event is first read when the activity times are collected, after
-        # every lane is classified, and it cannot even be turned into a string.
+        # The live runs mark andreasjordan and community active. The updated_at of a
+        # stranger's completed run is first read by the community classification, after
+        # the maintainer lanes and the live community lane are marked, and it cannot even
+        # be turned into a string.
         $unconvertible = [pscustomobject]@{ }
         $splatThrowingToString = @{
             MemberType = "ScriptMethod"
@@ -277,14 +282,6 @@ Describe "janitor runner protection" {
             Force      = $true
         }
         $unconvertible | Add-Member @splatThrowingToString
-        $script:Events = @(
-            [pscustomobject]@{
-                actor      = [pscustomobject]@{ login = "a-stranger" }
-                type       = "WatchEvent"
-                created_at = $unconvertible
-                payload    = [pscustomobject]@{ }
-            }
-        )
         $script:Runs = @(
             [pscustomobject]@{
                 actor         = [pscustomobject]@{ login = "andreasjordan" }
@@ -299,6 +296,13 @@ Describe "janitor runner protection" {
                 event         = "pull_request"
                 status        = "in_progress"
                 updated_at    = $script:Now.ToString("o")
+            }
+            [pscustomobject]@{
+                actor         = [pscustomobject]@{ login = "a-stranger" }
+                display_title = "ci-azure"
+                event         = "pull_request"
+                status        = "completed"
+                updated_at    = $unconvertible
             }
         )
         $andreasVms = @(1..10 | ForEach-Object {
@@ -323,6 +327,32 @@ Describe "janitor runner protection" {
         $mode | Should -Be "github-unreachable"
         @($script:RemovedVms | Where-Object { $PSItem -like "*andreas*" }).Count | Should -Be 10
         @($script:RemovedVms | Where-Object { $PSItem -like "*community*" }).Count | Should -Be 5
+    }
+
+    It "keeps the stale mode when the last activity cannot be dated for the log" {
+        # The created_at of a stranger's event is read only for the stale log line.
+        $unconvertible = [pscustomobject]@{ }
+        $splatThrowingToString = @{
+            MemberType = "ScriptMethod"
+            Name       = "ToString"
+            Value      = { throw "unexpected failure" }
+            Force      = $true
+        }
+        $unconvertible | Add-Member @splatThrowingToString
+        $script:Events = @(
+            [pscustomobject]@{
+                actor      = [pscustomobject]@{ login = "a-stranger" }
+                type       = "WatchEvent"
+                created_at = $unconvertible
+                payload    = [pscustomobject]@{ }
+            }
+        )
+
+        $warnings = . $script:JanitorPath 3>&1 | Where-Object { $PSItem -is [System.Management.Automation.WarningRecord] }
+
+        @($warnings | Where-Object { $PSItem.Message -like "GitHub activity check failed*" }) | Should -BeNullOrEmpty
+        @($warnings | Where-Object { $PSItem.Message -like "could not date the last activity*" }).Count | Should -Be 1
+        $mode | Should -Be "stale"
     }
 
     It "applies the conservative caps when an unreadable completed run is the only possible activity" {
@@ -647,6 +677,67 @@ Describe "janitor runner protection" {
         $mode | Should -Be "active"
         $activeMaintainers | Should -Be @("niphlod")
         $script:RemovedVms | Should -BeNullOrEmpty
+    }
+
+    It "uses expired smoke tags only for matching unattached resources without creation times" {
+        $expired = $script:Now.AddHours(-1).ToString("yyyy-MM-ddTHH:mm:ssZ")
+        $future = $script:Now.AddHours(1).ToString("yyyy-MM-ddTHH:mm:ssZ")
+        $script:Nics = @()
+        $script:Pips = @()
+        foreach ($number in 156..162) {
+            $name = "ps3smoke-$number"
+            $tags = @{
+                smokeRunId     = "123456789"
+                smokeRunNumber = "$number"
+                smokeExpiresAt = $expired
+            }
+            switch ($number) {
+                157 { $tags.smokeExpiresAt = $future }
+                158 { $tags.smokeRunNumber = "156" }
+                159 { $tags.smokeExpiresAt = "yesterday" }
+                160 { $tags.Remove("smokeRunId") }
+                161 { $tags = @{} }
+            }
+            $nic = "${name}VMNic"
+            $pip = "${name}PublicIP"
+            $script:ResourceTags[$nic] = $tags
+            $script:ResourceTags[$pip] = $tags
+            $script:Nics += [pscustomobject]@{ Name = $nic; Id = $nic; VirtualMachine = ($number -eq 162) }
+            $script:Pips += [pscustomobject]@{ Name = $pip; Id = $pip; IpConfiguration = ($number -eq 162) }
+        }
+        $script:Vms = @(
+            [pscustomobject]@{ Name = "ps3smoke-157"; Tags = $script:ResourceTags["ps3smoke-157VMNic"] }
+        )
+
+        . $script:JanitorPath | Out-Null
+
+        $script:RemovedNics | Should -Be @("ps3smoke-156VMNic")
+        $script:RemovedPips | Should -Be @("ps3smoke-156PublicIP")
+        $script:RemovedVms | Should -BeNullOrEmpty
+    }
+
+    It "keeps the two-hour smoke VM cap even with malformed or far-future tags" {
+        $script:Vms = @(
+            foreach ($number in 163..166) {
+                $expiry = $script:Now.AddHours(24).ToString("yyyy-MM-ddTHH:mm:ssZ")
+                if ($number % 2 -eq 0) {
+                    $expiry = "invalid"
+                }
+                [pscustomobject]@{
+                    Name        = "ps3smoke-$number"
+                    TimeCreated = if ($number -le 164) { $script:Now.AddHours(-3) }
+                    Tags        = @{
+                        smokeRunId     = "123456789"
+                        smokeRunNumber = "$number"
+                        smokeExpiresAt = $expiry
+                    }
+                }
+            }
+        )
+
+        . $script:JanitorPath | Out-Null
+
+        $script:RemovedVms | Should -Be @("ps3smoke-163", "ps3smoke-164", "ps3smoke-165", "ps3smoke-166")
     }
 
     It "deletes only orphaned networking older than the provisioning grace period" {

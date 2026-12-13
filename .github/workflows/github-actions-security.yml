@@ -9,6 +9,7 @@ on:
       - ".github/scripts/Test-GitHubActionsPins.ps1"
       - ".github/scripts/Build-MinioCiImage.sh"
       - ".github/scripts/Test-MinioCiSupplyChain.ps1"
+      - ".github/scripts/Test-Ps3SmokeCleanup.sh"
       - ".github/docker/minio/**"
       - ".github/workflows/**"
   push:
@@ -23,6 +24,7 @@ on:
       - ".github/scripts/Test-GitHubActionsPins.ps1"
       - ".github/scripts/Build-MinioCiImage.sh"
       - ".github/scripts/Test-MinioCiSupplyChain.ps1"
+      - ".github/scripts/Test-Ps3SmokeCleanup.sh"
       - ".github/docker/minio/**"
       - ".github/workflows/**"
   workflow_dispatch:
@@ -70,3 +72,20 @@ jobs:
       - name: Verify MinIO CI supply chain
         shell: pwsh
         run: ./.github/scripts/Test-MinioCiSupplyChain.ps1
+
+  ps3-smoke-cleanup:
+    name: Test PS3 smoke cleanup
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run the cleanup step against a fake Azure CLI
+        run: |
+          # the test reads the workflow with PyYAML: install it if the image lacks it
+          if ! python3 -c "import yaml" 2> /dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y python3-yaml
+          fi
+          ./.github/scripts/Test-Ps3SmokeCleanup.sh

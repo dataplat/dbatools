@@ -483,4 +483,315 @@ Describe $CommandName -Tag IntegrationTests {
             ($null -eq $fileresult) | Should -Be $true
         }
     }
+
+    Context "A striped backup with a missing file" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The restore needs every file of a striped backup, so a backup to two files of which one is gone has to stop
+            # before the restore.
+            $stripedDbName = "dbatoolsci_stripedbackup$random"
+            $server = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            $server.Query("CREATE DATABASE [$stripedDbName]")
+            $splatStripedBackup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $stripedDbName
+                Path        = $backupPath
+                FileCount   = 2
+            }
+            $stripedBackup = Backup-DbaDatabase @splatStripedBackup
+            $missingFile = $stripedBackup.BackupPath[1]
+            Remove-Item -Path $missingFile
+
+            # An instance that reads the backup folder through a share asks its SMB client, which remembers for about ten
+            # seconds that the file was there. The test waits until the instance itself no longer finds the file.
+            $missingFileDeadline = (Get-Date).AddSeconds(60)
+            while ((Test-DbaPath -SqlInstance $TestConfig.InstanceSingle -Path $missingFile) -and (Get-Date) -lt $missingFileDeadline) {
+                Start-Sleep -Seconds 1
+            }
+
+            # With -CopyFile the file that is there is copied before the restore is skipped, so the copy has to go again.
+            $stripedCopyPath = "$backupPath\stripedcopy$random"
+            $null = New-Item -Path $stripedCopyPath -ItemType Directory
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $stripedResults = Test-DbaLastBackup -SqlInstance $TestConfig.InstanceSingle -Database $stripedDbName
+            $stripedWarn = $WarnVar
+            $splatStripedCopy = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $stripedDbName
+                CopyFile    = $true
+                CopyPath    = $stripedCopyPath
+            }
+            $stripedCopyResults = Test-DbaLastBackup @splatStripedCopy
+            $stripedCopyWarn = $WarnVar
+            $stripedCopyLeft = @(Get-ChildItem -Path $stripedCopyPath -File)
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $stripedDbName, "dbatools-testrestore-$stripedDbName" | Remove-DbaDatabase
+            Remove-Item -Path $stripedCopyPath -Recurse -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Should skip the restore and report the backup files as missing" {
+            @($stripedBackup.BackupPath).Count | Should -Be 2
+            Test-DbaPath -SqlInstance $TestConfig.InstanceSingle -Path $missingFile | Should -BeFalse
+            @($stripedResults).Count | Should -Be 1
+            $stripedResults.FileExists | Should -BeFalse
+            $stripedResults.RestoreResult | Should -Be "Skipped"
+            $stripedResults.DbccResult | Should -Be "Skipped"
+            $stripedWarn | Should -BeNullOrEmpty
+        }
+
+        It "Should remove the file it copied with -CopyFile when it skips the restore" {
+            @($stripedCopyResults).Count | Should -Be 1
+            $stripedCopyResults.RestoreResult | Should -Be "Skipped"
+            $stripedCopyWarn | Should -BeNullOrEmpty
+            $stripedCopyLeft | Should -BeNullOrEmpty
+        }
+    }
+
+    Context "Removing the copies of a striped backup with -CopyFile" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Each run gives its copies names of their own, so a copy that a run cannot remove is never replaced, and every run
+            # would leave another one. The first file of this striped backup is read-only: Copy-Item gives its copy that
+            # attribute too, and Remove-Item removes a read-only file only with -Force.
+            $copyRemovalDbName = "dbatoolsci_copyremoval$random"
+            $server = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            $server.Query("CREATE DATABASE [$copyRemovalDbName]")
+            $splatCopyRemovalBackup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $copyRemovalDbName
+                Path        = $backupPath
+                FileCount   = 2
+            }
+            $copyRemovalBackup = Backup-DbaDatabase @splatCopyRemovalBackup
+            $readOnlyBackupFile = Get-Item -Path $copyRemovalBackup.BackupPath[0]
+            $readOnlyBackupFile.IsReadOnly = $true
+
+            $splatCopyRemovalTest = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $copyRemovalDbName
+                CopyFile    = $true
+            }
+            $readOnlyCopyPath = "$backupPath\readonlycopy$random"
+            $lockedCopyPath = "$backupPath\lockedcopy$random"
+            $null = New-Item -Path $readOnlyCopyPath, $lockedCopyPath -ItemType Directory
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The files first, so they go also when the removal of a database fails. The backup folder of the whole file is
+            # removed without -Force.
+            if ($readOnlyBackupFile) {
+                $readOnlyBackupFile.IsReadOnly = $false
+            }
+            Remove-Item -Path $readOnlyCopyPath, $lockedCopyPath -Recurse -Force -ErrorAction SilentlyContinue
+            Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $copyRemovalDbName, "dbatools-testrestore-$copyRemovalDbName" | Remove-DbaDatabase
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Should remove the copy of a read-only backup file" {
+            $readOnlyResults = Test-DbaLastBackup @splatCopyRemovalTest -CopyPath $readOnlyCopyPath
+            $WarnVar | Should -BeNullOrEmpty
+            $readOnlyResults.RestoreResult | Should -Be "Success"
+            # A file that cannot be copied is restored from where it is, so both files have to come from the copies.
+            @($readOnlyResults.BackupFiles) | Should -HaveCount 2
+            @($readOnlyResults.BackupFiles | Where-Object { $PSItem -notlike "*\readonlycopy$random\*" }) | Should -BeNullOrEmpty
+            @(Get-ChildItem -Path $readOnlyCopyPath -File) | Should -BeNullOrEmpty
+        }
+
+        It "Should remove the other copies when one of them cannot be removed" {
+            # A second runspace opens the first copy as soon as it is there and keeps it open, without letting anybody delete
+            # it, until the command is done. The restore can still read it.
+            $lockState = [hashtable]::Synchronized(@{
+                    LockedFile = $null
+                    Release    = $false
+                })
+            $locker = [powershell]::Create()
+            $null = $locker.AddScript( {
+                    param($Folder, $State)
+                    $stream = $null
+                    $waitUntil = (Get-Date).AddMinutes(10)
+                    while (-not $stream -and -not $State.Release -and (Get-Date) -lt $waitUntil) {
+                        $firstCopy = Get-ChildItem -Path $Folder -File | Sort-Object -Property Name | Select-Object -First 1
+                        if ($firstCopy) {
+                            try {
+                                $stream = [System.IO.File]::Open($firstCopy.FullName, "Open", "Read", "ReadWrite")
+                                $State.LockedFile = $firstCopy.Name
+                            } catch {
+                                # The copy is still being written.
+                            }
+                        }
+                        if (-not $stream) {
+                            Start-Sleep -Milliseconds 50
+                        }
+                    }
+                    while (-not $State.Release -and (Get-Date) -lt $waitUntil) {
+                        Start-Sleep -Milliseconds 100
+                    }
+                    if ($stream) {
+                        $stream.Dispose()
+                    }
+                }).AddArgument($lockedCopyPath).AddArgument($lockState)
+            $lockerHandle = $locker.BeginInvoke()
+            try {
+                $lockedResults = Test-DbaLastBackup @splatCopyRemovalTest -CopyPath $lockedCopyPath -WarningAction SilentlyContinue
+                $lockedWarn = $WarnVar
+                $lockedCopiesLeft = @(Get-ChildItem -Path $lockedCopyPath -File)
+            } finally {
+                $lockState.Release = $true
+                $null = $locker.EndInvoke($lockerHandle)
+                $locker.Dispose()
+            }
+            $lockState.LockedFile | Should -Not -BeNullOrEmpty
+            $lockedResults.RestoreResult | Should -Be "Success"
+            @($lockedResults.BackupFiles) | Should -HaveCount 2
+            @($lockedResults.BackupFiles | Where-Object { $PSItem -notlike "*\lockedcopy$random\*" }) | Should -BeNullOrEmpty
+            $lockedCopiesLeft.Name | Should -Be $lockState.LockedFile
+            @($lockedWarn) | Should -HaveCount 1
+            "$lockedWarn" | Should -BeLike "*Failed to remove the copied backup file*$($lockState.LockedFile)*"
+        }
+    }
+
+    Context "Backup files of the same name of two databases with -CopyFile" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The last full backups of two databases are files of the same name in two folders. -CopyFile copies both into
+            # one folder before the first restore.
+            $sameNameDbs = "dbatoolsci_samenamea$random", "dbatoolsci_samenameb$random"
+            $server = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            foreach ($sameNameDb in $sameNameDbs) {
+                $server.Query("CREATE DATABASE [$sameNameDb]")
+                $sameNameFolder = "$backupPath\$sameNameDb"
+                $null = New-Item -Path $sameNameFolder -ItemType Directory
+                $splatSameNameBackup = @{
+                    SqlInstance = $TestConfig.InstanceSingle
+                    Database    = $sameNameDb
+                    Path        = $sameNameFolder
+                    FilePath    = "full.bak"
+                }
+                $null = Backup-DbaDatabase @splatSameNameBackup
+            }
+            $sameNameCopyPath = "$backupPath\samenamecopy$random"
+            $null = New-Item -Path $sameNameCopyPath -ItemType Directory
+            $splatSameNameTest = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $sameNameDbs
+                CopyFile    = $true
+                CopyPath    = $sameNameCopyPath
+            }
+            $sameNameExistingTestDb = "dbatools-testrestore-$($sameNameDbs[0])"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $sameNameTestDbs = $sameNameDbs | ForEach-Object { "dbatools-testrestore-$PSItem" }
+            Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database ($sameNameDbs + $sameNameTestDbs) | Remove-DbaDatabase
+            Remove-Item -Path $sameNameCopyPath -Recurse -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Should restore each database from its own backup" {
+            $sameNameResults = Test-DbaLastBackup @splatSameNameTest
+            $WarnVar | Should -BeNullOrEmpty
+            @($sameNameResults).Count | Should -Be 2
+            ($sameNameResults | Sort-Object Database).RestoreResult | Should -Be @("Success", "Success")
+            ($sameNameResults | Sort-Object Database).DbccResult | Should -Be @("Success", "Success")
+            @(Get-ChildItem -Path $sameNameCopyPath -File) | Should -BeNullOrEmpty
+        }
+
+        It "Should restore the second database when the test database of the first is there already" {
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $sameNameExistingTestDb -EnableException
+            $sameNameSkipResults = Test-DbaLastBackup @splatSameNameTest -WarningAction SilentlyContinue
+            @($WarnVar) | Should -HaveCount 1
+            "$WarnVar" | Should -BeLike "*$sameNameExistingTestDb already exists*"
+            @($sameNameSkipResults).Count | Should -Be 1
+            $sameNameSkipResults.Database | Should -Be $sameNameDbs[1]
+            $sameNameSkipResults.RestoreResult | Should -Be "Success"
+            @(Get-ChildItem -Path $sameNameCopyPath -File) | Should -BeNullOrEmpty
+        }
+
+        It "Should remove every copy when it stops with -EnableException, also on the next run" {
+            # With -EnableException the stop at the existing test database of the first database throws, and the restore
+            # loop never reaches the second one. Its copy has to go anyway, or every run leaves one more.
+            if (-not (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $sameNameExistingTestDb)) {
+                $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $sameNameExistingTestDb -EnableException
+            }
+            $sameNameCopiesLeft = foreach ($sameNameRun in 1, 2) {
+                { Test-DbaLastBackup @splatSameNameTest -EnableException } | Should -Throw "*$sameNameExistingTestDb already exists*"
+                @(Get-ChildItem -Path $sameNameCopyPath -File).Count
+            }
+            $sameNameCopiesLeft | Should -Be @(0, 0)
+        }
+    }
+
+    Context "Backups appended to one file with -CopyFile" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A full backup and two log backups appended to one file. -CopyFile copies that file once, not once per backup.
+            $appendedDb = "dbatoolsci_appended$random"
+            $server = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            $server.Query("CREATE DATABASE [$appendedDb]")
+            $server.Query("ALTER DATABASE [$appendedDb] SET RECOVERY FULL WITH NO_WAIT")
+            $appendedFolder = "$backupPath\$appendedDb"
+            $null = New-Item -Path $appendedFolder -ItemType Directory
+            foreach ($appendedType in "Full", "Log", "Log") {
+                $splatAppendedBackup = @{
+                    SqlInstance = $TestConfig.InstanceSingle
+                    Database    = $appendedDb
+                    Type        = $appendedType
+                    Path        = $appendedFolder
+                    FilePath    = "appended.bak"
+                }
+                $null = Backup-DbaDatabase @splatAppendedBackup
+            }
+            $appendedCopyPath = "$backupPath\appendedcopy$random"
+            $null = New-Item -Path $appendedCopyPath -ItemType Directory
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $appendedDb, "dbatools-testrestore-$appendedDb" | Remove-DbaDatabase
+            Remove-Item -Path $appendedCopyPath -Recurse -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Should copy the file once and restore every backup from the copy" {
+            $splatAppendedTest = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $appendedDb
+                CopyFile    = $true
+                CopyPath    = $appendedCopyPath
+            }
+            $appendedResults = Test-DbaLastBackup @splatAppendedTest
+            $WarnVar | Should -BeNullOrEmpty
+            $appendedResults.RestoreResult | Should -Be "Success"
+            $appendedResults.DbccResult | Should -Be "Success"
+            @($appendedResults.BackupFiles) | Should -HaveCount 3
+            @($appendedResults.BackupFiles | Select-Object -Unique) | Should -HaveCount 1
+            @(Get-ChildItem -Path $appendedCopyPath -File) | Should -BeNullOrEmpty
+        }
+    }
 }

@@ -283,7 +283,15 @@ function Get-DbaBackupInformation {
                         } else {
                             Write-Message -Level Verbose -Message "OLA - Getting folder contents"
                             try {
-                                $Files += Get-XpDirTreeRestoreFile -Path $f -SqlInstance $server -NoRecurse:$NoXpDirRecurse
+                                # The -EnableException of the caller, as for any other folder below: a subfolder that
+                                # cannot be listed throws with it and warns without it, while the others are read.
+                                $splatMaintenanceXpDirTree = @{
+                                    Path            = $f
+                                    SqlInstance     = $server
+                                    NoRecurse       = $NoXpDirRecurse
+                                    EnableException = $EnableException
+                                }
+                                $Files += Get-XpDirTreeRestoreFile @splatMaintenanceXpDirTree
                             } catch {
                                 Stop-Function -Message "Failure on $($server.Name)" -ErrorRecord $PSItem -Target $server.Name -Continue
                             }
@@ -291,7 +299,17 @@ function Get-DbaBackupInformation {
                     } else {
                         Write-Message -Message "Testing a folder $f" -Level Verbose
                         try {
-                            $Files += $Check = Get-XpDirTreeRestoreFile -Path $f -SqlInstance $server -NoRecurse:$NoXpDirRecurse -EnableException
+                            # The -EnableException of the caller and not always: Get-XpDirTreeRestoreFile passes it on to the
+                            # subfolders, and a subfolder that it cannot list would throw away every backup of the folder,
+                            # also those of the folder itself and of the other subfolders. Without it, that subfolder warns
+                            # and the others are read.
+                            $splatXpDirTree = @{
+                                Path            = $f
+                                SqlInstance     = $server
+                                NoRecurse       = $NoXpDirRecurse
+                                EnableException = $EnableException
+                            }
+                            $Files += $Check = Get-XpDirTreeRestoreFile @splatXpDirTree
                         } catch {
                             Stop-Function -Message "Failure on $($server.Name)" -ErrorRecord $PSItem -Target $server.Name -Continue
                         }

@@ -347,4 +347,80 @@ Describe $CommandName -Tag IntegrationTests {
             ($WarnVar -join " ") | Should -BeLike "*S3 paths cannot be enumerated using T-SQL*"
         }
     }
+
+    Context "When a subfolder cannot be listed" {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A backup in the folder and one in the second of two subfolders. The first subfolder is gone when its turn
+            # comes, as when it is removed between the listing of the folder and its own.
+            $subfolderRoot = "$($TestConfig.Temp)\GetBackupsSubfolders$random"
+            $null = New-Item -Path $subfolderRoot, "$subfolderRoot\a_gone", "$subfolderRoot\b_ok" -ItemType Directory
+            $splatRootBackup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbname
+                Path        = $subfolderRoot
+                FilePath    = "root.bak"
+                CopyOnly    = $true
+            }
+            $null = Backup-DbaDatabase @splatRootBackup
+            $splatSubfolderBackup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbname
+                Path        = "$subfolderRoot\b_ok"
+                FilePath    = "subfolder.bak"
+                CopyOnly    = $true
+            }
+            $null = Backup-DbaDatabase @splatSubfolderBackup
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            # Pester 6 calls no command for a call that no -ParameterFilter matches, so every other path goes to the real
+            # Test-DbaPath through a mock without a filter.
+            $realTestDbaPath = Get-Command -Name Test-DbaPath -CommandType Function
+            Mock Test-DbaPath -ModuleName dbatools -MockWith { & $realTestDbaPath @PesterBoundParameters }
+            Mock Test-DbaPath -ModuleName dbatools -ParameterFilter { "$Path" -like "*a_gone*" } -MockWith { $false }
+        }
+
+        AfterAll {
+            Remove-Item -Path $subfolderRoot -Recurse -ErrorAction SilentlyContinue
+        }
+
+        It "Reads the backups of the folder and of the other subfolder, and warns about the one it cannot list" {
+            $results = Get-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -Path $subfolderRoot -WarningAction SilentlyContinue
+            ($results.FullName -join " ") | Should -BeLike "*root.bak*"
+            ($results.FullName -join " ") | Should -BeLike "*subfolder.bak*"
+            @($WarnVar) | Should -HaveCount 1
+            "$WarnVar" | Should -BeLike "*cannot access*a_gone*"
+        }
+
+        It "Throws for that subfolder with -EnableException" {
+            { Get-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -Path $subfolderRoot -EnableException } | Should -Throw
+        }
+
+        It "Reads the backups of the folder and of the other subfolder with -MaintenanceSolution as well" {
+            $splatMaintenance = @{
+                SqlInstance         = $TestConfig.InstanceSingle
+                Path                = $subfolderRoot
+                MaintenanceSolution = $true
+                WarningAction       = "SilentlyContinue"
+            }
+            $results = Get-DbaBackupInformation @splatMaintenance
+            ($results.FullName -join " ") | Should -BeLike "*root.bak*"
+            ($results.FullName -join " ") | Should -BeLike "*subfolder.bak*"
+            @($WarnVar) | Should -HaveCount 1
+            "$WarnVar" | Should -BeLike "*cannot access*a_gone*"
+        }
+
+        It "Throws for that subfolder with -MaintenanceSolution and -EnableException" {
+            $splatMaintenanceStrict = @{
+                SqlInstance         = $TestConfig.InstanceSingle
+                Path                = $subfolderRoot
+                MaintenanceSolution = $true
+                EnableException     = $true
+            }
+            { Get-DbaBackupInformation @splatMaintenanceStrict } | Should -Throw
+        }
+    }
 }
