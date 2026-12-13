@@ -591,10 +591,13 @@ Describe $CommandName -Tag IntegrationTests {
         AfterAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
-            Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $copyRemovalDbName, "dbatools-testrestore-$copyRemovalDbName" | Remove-DbaDatabase
-            # The backup folder of the whole file is removed without -Force.
-            $readOnlyBackupFile.IsReadOnly = $false
+            # The files first, so they go also when the removal of a database fails. The backup folder of the whole file is
+            # removed without -Force.
+            if ($readOnlyBackupFile) {
+                $readOnlyBackupFile.IsReadOnly = $false
+            }
             Remove-Item -Path $readOnlyCopyPath, $lockedCopyPath -Recurse -Force -ErrorAction SilentlyContinue
+            Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $copyRemovalDbName, "dbatools-testrestore-$copyRemovalDbName" | Remove-DbaDatabase
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
