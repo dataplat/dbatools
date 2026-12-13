@@ -128,7 +128,6 @@ function Split-AzureSingleTest {
     $families = @{}
     $weights = @{}
     $total = 0
-    $largest = 0
     foreach ($name in $Files | Sort-Object -Culture en-US) {
         $weight = $Seconds[$name]
         if (-not $weight) {
@@ -139,7 +138,6 @@ function Split-AzureSingleTest {
             $weight += 18
         }
         $total += $weight
-        $largest = [math]::Max($largest, $weight)
         $noun = $name -replace "^[^-]+-", ""
         if (-not $families[$noun]) {
             $families[$noun] = @{
@@ -170,7 +168,8 @@ function Split-AzureSingleTest {
     }
 
     $cap = [math]::Min(5, [int][math]::Ceiling($Files.Count / 5))
-    # Compare ideal finish times. A worker cannot shorten the longest file.
+    # Compare ideal finish times. A worker cannot shorten an indivisible group.
+    $largest = ($units | Measure-Object -Property Seconds -Maximum).Maximum
     # Require at least half the repeated setup time in potential wall-clock savings.
     $parts = 1
     while ($parts -lt $cap) {
@@ -289,8 +288,8 @@ function New-AzureTestMatrix {
                 if (Test-Path -LiteralPath $path) {
                     foreach ($sample in Import-Csv -LiteralPath $path) {
                         $value = 0
-                        if ($sample.File -and [int]::TryParse($sample.Seconds, [ref]$value) -and $value -gt 0 -and $value -le 3600) {
-                            $seconds[$sample.File] = $value
+                        if ($sample.File -and [int]::TryParse($sample.Seconds, [ref]$value) -and $value -gt 0) {
+                            $seconds[$sample.File] = [math]::Min(3600, $value)
                         }
                     }
                 }

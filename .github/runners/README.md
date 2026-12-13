@@ -83,7 +83,7 @@ breaking ties by name and worker number.
 
 A SINGLE worker repeats about 120 seconds of setup and harness overhead.
 Start with one worker. For n workers, the ideal parallel time is at least the
-larger of total file seconds divided by n and the longest file. Stop adding
+larger of total file seconds divided by n and the longest indivisible group. Stop adding
 workers when the next one would improve this bound by less than 60 seconds.
 That threshold trades a minute of potential build time for two worker-minutes.
 Keep the previous ceiling of one per five files rounded up, at most five.
@@ -93,7 +93,8 @@ The full suite currently uses five SINGLE workers and ten jobs overall.
 
 Use existing successful full runs with all ten jobs and no job reruns.
 In PowerShell 7.4 or newer with authenticated `gh`, list recent candidates,
-then supply their database IDs. The initial sample used the following runs.
+then supply their database IDs. Replace expired runs with recent full runs.
+The initial sample used the following runs.
 
 ```powershell
 gh run list -R dataplat/dbatools -w ci-azure.yml --status success -L 50 --json number,databaseId,event,attempt
@@ -114,7 +115,9 @@ Invoke-Pester -Path .github/runners/tests/azure-test-matrix.Tests.ps1
 
 The script downloads one log archive per run, reads only combined job logs
 and deletes the temporary archive. Each file contributes one observation
-per run from first Running to final Completed, including recurring retries.
+per run from first Running to final Completed. The retry loop in
+`appveyor.pester.ps1` completes before the next file starts, so this includes
+recurring retries and their wait time.
 The median reduces the influence of occasional slow downloads and retries.
 Review file counts and large changes before committing. Keep newer runs out
 of the sample to check the plan. CI reads the committed CSV offline. Missing

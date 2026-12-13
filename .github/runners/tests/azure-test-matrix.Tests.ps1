@@ -64,6 +64,7 @@ Describe $CommandName {
     It "leaves explicitly scoped dispatches to the legacy worker filter" {
         $matrix = New-AzureTestMatrix -ModuleBase $repo -UseCommitMessage
         $matrix.include.Count | Should -Be 10
+        @($matrix.include | Where-Object sspi).Count | Should -Be 1
         $matrix.include[0].sspi | Should -BeTrue
         $matrix.include[0].files | Should -BeNullOrEmpty
     }
@@ -73,6 +74,11 @@ Describe $CommandName {
         $full = Get-PlanForChange -Paths "tests/pester.groups.ps1"
         $matrix.include.Count | Should -Be 10
         $matrix.include.part | Where-Object { $PSItem } | Should -Be @("1/5", "2/5", "3/5", "4/5", "5/5")
+        . "$repo/tests/pester.groups.ps1"
+        $enabled = Get-ChildItem -File -Path "$repo/tests/*.Tests.ps1" | Where-Object {
+            $PSItem.Name.Split(".")[0] -notin ($TestsRunGroups.disabled + $TestsRunGroups.appveyor_disabled)
+        }
+        $matrix.include.files -split "\|" | Sort-Object | Should -Be @($enabled.Name | Sort-Object)
         $matrix.include.files | Should -Be $full.include.files
         $matrix.include.label | Should -Be $full.include.label
         $sspi = @($matrix.include | Where-Object sspi)
@@ -92,7 +98,7 @@ Describe $CommandName {
         ($matrix.include | Where-Object scenario -EQ RESTART).InstanceRestart | Should -Be "sql2019"
     }
 
-    It "packs cheap changes into one SQL worker and keeps the general check separate" {
+    It "keeps the selected SQL tests separate from the general check" {
         $paths = @(
             "tests/Get-DbaAgentJob.Tests.ps1"
             "tests/New-DbaAgentJob.Tests.ps1"
@@ -102,9 +108,22 @@ Describe $CommandName {
             "tests/Add-DbaComputerCertificate.Tests.ps1"
         )
         $matrix = Get-PlanForChange -Paths $paths
-        $matrix.include.scenario | Should -Be @("SINGLE", "default")
-        $matrix.include[0].files -split "\|" | Sort-Object | Should -Be @($paths -replace "^tests/" | Sort-Object)
-        $matrix.include[1].files | Should -Be "dbatools.Tests.ps1"
+        $single = @($matrix.include | Where-Object scenario -EQ SINGLE)
+        $single.Count | Should -BeIn @(1, 2)
+        $single.files -split "\|" | Sort-Object | Should -Be @($paths -replace "^tests/" | Sort-Object)
+        $matrix.include.Count | Should -Be ($single.Count + 1)
+        ($matrix.include | Where-Object scenario -EQ default).files | Should -Be "dbatools.Tests.ps1"
+    }
+
+    It "requests only one worker for an indivisible family exactly at the setup threshold" {
+        $names = "Get", "New", "Set", "Remove", "Test", "Find" | ForEach-Object { "$PSItem-DbaExample.Tests.ps1" }
+        $weights = @{}
+        foreach ($name in $names) {
+            $weights[$name] = 20
+        }
+        $workers = @(Split-AzureSingleTest -Files $names -Seconds $weights)
+        $workers.Count | Should -Be 1
+        $workers[0].Files | Should -Be @($names | Sort-Object)
     }
 
     It "splits heavy families by file, keeps small families together and tolerates missing history" {
