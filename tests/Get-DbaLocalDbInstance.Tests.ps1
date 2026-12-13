@@ -148,7 +148,8 @@ Describe $CommandName -Tag IntegrationTests {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
             try {
                 if ($shared) {
-                    $null = & $localDb unshare $shareName
+                    # Unshare takes the private name of the instance.
+                    $null = & $localDb unshare $testName
                     if ($LASTEXITCODE -ne 0) {
                         throw "Could not unshare LocalDB instance $shareName."
                     }

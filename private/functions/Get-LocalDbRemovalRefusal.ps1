@@ -14,7 +14,7 @@ function Get-LocalDbRemovalRefusal {
     } elseif (-not $State.IsOwned) {
         "LocalDB instance $instanceName belongs to $($State.Owner). Only its owner can remove it."
     } elseif ($State.SharedName) {
-        "LocalDB instance $instanceName is shared as .\$($State.SharedName) and other users may connect to it. Remove the shared name first with SqlLocalDB.exe unshare `"$($State.SharedName)`" in an elevated session."
+        "LocalDB instance $instanceName is shared as .\$($State.SharedName) and other users may connect to it. Remove the shared name first with SqlLocalDB.exe unshare `"$instanceName`"."
     } elseif ($State.IsAutomatic -and -not $Force) {
         "$instanceName is the automatic LocalDB instance. Removing it detaches all of its databases. Use -Force to remove it."
     } elseif ($State.IsRunning -and -not $Force) {

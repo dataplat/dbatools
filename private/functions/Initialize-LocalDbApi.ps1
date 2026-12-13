@@ -27,6 +27,7 @@ function Initialize-LocalDbApi {
         private const string Library = @"$apiPath";
         private const int InsufficientBuffer = unchecked((int)0x89C50114);
         private const int UnknownInstance = unchecked((int)0x89C50107);
+        private const int WaitTimeout = unchecked((int)0x89C50115);
         private const int TruncateMessage = 1;
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
@@ -132,8 +133,13 @@ function Initialize-LocalDbApi {
 
         // Flags: 1 kills the process (LOCALDB_SHUTDOWN_KILL_PROCESS), 2 shuts down WITH NOWAIT
         // (LOCALDB_SHUTDOWN_WITH_NOWAIT). A timeout of 0 returns without waiting.
-        public static void Stop(string name, int flags, uint timeout) {
-            Check(LocalDBStopInstance(name, flags, timeout));
+        // Returns false when the instance did not stop within the timeout: LocalDB answers
+        // LOCALDB_ERROR_WAIT_TIMEOUT then, also right away for a timeout of 0.
+        public static bool Stop(string name, int flags, uint timeout) {
+            int result = LocalDBStopInstance(name, flags, timeout);
+            if (result == WaitTimeout) return false;
+            Check(result);
+            return true;
         }
 "@
     }

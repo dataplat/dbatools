@@ -19,7 +19,7 @@ function Remove-DbaLocalDbInstance {
         To guard against accidental removal, the command asks for confirmation and refuses to:
         - remove an instance through a shared name (.\Name), even one of the current user
         - remove an instance that is shared with other users, until its shared name is removed
-          with SqlLocalDB.exe unshare in an elevated session
+          with SqlLocalDB.exe unshare "<Name>", which takes the private name of the instance
         - remove an instance that belongs to another Windows user
         - remove a running instance or the automatic instance (MSSQLLocalDB) without -Force
 
@@ -181,7 +181,9 @@ function Remove-DbaLocalDbInstance {
 
             try {
                 if ($state.IsRunning) {
-                    $localDbApi::Stop($instanceName, 0, [uint32]60)
+                    if (-not $localDbApi::Stop($instanceName, 0, [uint32]60)) {
+                        throw "It did not stop within 60 seconds and was not removed. Stop it with Stop-DbaLocalDbInstance -NoWait or -Kill first."
+                    }
                     # The shutdown can take up to a minute. Check sharing and ownership again before deleting.
                     $stoppedState = Get-LocalDbInstanceState -Api $localDbApi -Name $instanceName
                     $stoppedRefusal = Get-LocalDbRemovalRefusal -State $stoppedState -Force:$Force

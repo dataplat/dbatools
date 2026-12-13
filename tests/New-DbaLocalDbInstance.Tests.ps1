@@ -54,8 +54,8 @@ Describe $CommandName -Tag IntegrationTests {
         $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
         try {
             foreach ($instanceName in $instancesToRemove) {
-                $null = & $localDb stop $instanceName -k 2>&1
-                $null = & $localDb delete $instanceName 2>&1
+                $null = & $localDb stop $instanceName -k
+                $null = & $localDb delete $instanceName
             }
         } finally {
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")

@@ -158,7 +158,17 @@ function Stop-DbaLocalDbInstance {
                     continue
                 }
                 try {
-                    $localDbApi::Stop($instanceName, $shutdownFlags, [uint32]$Timeout)
+                    $stopped = $localDbApi::Stop($instanceName, $shutdownFlags, [uint32]$Timeout)
+                    if (-not $stopped -and $Timeout -eq 0) {
+                        Write-Message -Level Verbose -Message "LocalDB started to stop instance $instanceName. The command did not wait for it."
+                    } elseif (-not $stopped) {
+                        $splatStopTimeout = @{
+                            Message  = "LocalDB instance $instanceName did not stop within $Timeout seconds. It can still be stopping; use a longer -Timeout, -NoWait or -Kill."
+                            Target   = $instanceName
+                            Continue = $true
+                        }
+                        Stop-Function @splatStopTimeout
+                    }
                 } catch {
                     $splatStopFailure = @{
                         Message     = "Could not stop LocalDB instance $instanceName. $($PSItem.Exception.Message)"

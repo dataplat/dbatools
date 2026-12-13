@@ -108,8 +108,8 @@ Describe $CommandName -Tag IntegrationTests {
     Context "Automatic instance" -Skip:($env:RUNNER_ENVIRONMENT -ne "github-hosted") {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
-            $null = & $localDb stop MSSQLLocalDB -k 2>&1
-            $null = & $localDb delete MSSQLLocalDB 2>&1
+            $null = & $localDb stop MSSQLLocalDB -k
+            $null = & $localDb delete MSSQLLocalDB
             # The test has to start from an automatic instance that does not exist yet. LocalDB can
             # leave log files in the instance folder, so the system database tells whether it exists.
             $automaticFolder = Join-Path $env:LOCALAPPDATA "Microsoft\Microsoft SQL Server Local DB\Instances\MSSQLLocalDB"
@@ -122,7 +122,7 @@ Describe $CommandName -Tag IntegrationTests {
         AfterAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
             try {
-                $null = & $localDb stop MSSQLLocalDB 2>&1
+                $null = & $localDb stop MSSQLLocalDB
             } finally {
                 $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
             }

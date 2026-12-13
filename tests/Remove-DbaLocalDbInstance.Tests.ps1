@@ -76,8 +76,8 @@ Describe $CommandName -Tag IntegrationTests {
         $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
         try {
             foreach ($instanceName in $keepName, $removeName) {
-                $null = & $localDb stop $instanceName -k 2>&1
-                $null = & $localDb delete $instanceName 2>&1
+                $null = & $localDb stop $instanceName -k
+                $null = & $localDb delete $instanceName
             }
             Remove-Item -LiteralPath $databaseFiles -ErrorAction SilentlyContinue
         } finally {
@@ -211,13 +211,23 @@ Describe $CommandName -Tag IntegrationTests {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
             try {
                 if ($ownCreated) {
-                    $null = & $localDb stop $sameName -k 2>&1
-                    $null = & $localDb delete $sameName 2>&1
-                }
-                if ($shared) {
-                    $null = & $localDb unshare $sameName 2>&1
+                    $null = & $localDb stop $sameName -k
+                    $null = & $localDb delete $sameName
                 }
                 if ($otherCreated) {
+                    # Unshare takes the private name in the namespace of the caller, so the owner
+                    # removes the shared name of its instance before deleting it.
+                    if ($shared) {
+                        $splatOtherUnshare = @{
+                            FilePath        = $localDb
+                            ArgumentList    = "unshare", $sameName
+                            Credential      = $otherCredential
+                            LoadUserProfile = $true
+                            WindowStyle     = "Hidden"
+                            Wait            = $true
+                        }
+                        Start-Process @splatOtherUnshare
+                    }
                     $splatOtherDelete = @{
                         FilePath        = $localDb
                         ArgumentList    = "delete", $sameName
@@ -290,10 +300,10 @@ Describe $CommandName -Tag IntegrationTests {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
             try {
                 if ($aliasShared) {
-                    $null = & $localDb unshare $aliasName 2>&1
+                    $null = & $localDb unshare $sharedOwnName
                 }
                 if ($sharedOwnCreated) {
-                    $null = & $localDb delete $sharedOwnName 2>&1
+                    $null = & $localDb delete $sharedOwnName
                 }
             } finally {
                 $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
@@ -310,8 +320,10 @@ Describe $CommandName -Tag IntegrationTests {
             $WarnVar | Should -Match "is shared as"
             @(Get-DbaLocalDbInstance -Name $sharedOwnName).Count | Should -Be 1
 
-            $null = & $localDb unshare $aliasName
+            # The command the warning names: unshare takes the private name, not the shared one.
+            $null = & $localDb unshare $sharedOwnName
             $LASTEXITCODE | Should -Be 0
+            (Get-DbaLocalDbInstance -Name $sharedOwnName).SharedName | Should -BeNullOrEmpty
             $result = @(Remove-DbaLocalDbInstance -Name $sharedOwnName)
             $WarnVar | Should -BeNullOrEmpty
             $result[0].Status | Should -Be "Removed"
