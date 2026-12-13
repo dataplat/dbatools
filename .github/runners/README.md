@@ -34,8 +34,10 @@ Keep the legacy manual scaler off while the Function owns the fleet.
 ## Selecting tests before allocating runners
 
 After GitHub grants any required approval, the hosted `authorize` job in
-`ci-azure.yml` checks for superseded builds before planning the matrix. Development pushes and manual
-dispatches keep their ten parallel jobs and existing commit-message controls.
+`ci-azure.yml` checks for superseded builds before planning the matrix. Development pushes
+and full dispatches get the full file plan. A dispatch with an explicit
+`(do ...)` filter keeps the ten legacy jobs and worker-side command selection.
+A marker in a merge commit cannot narrow development coverage.
 GitHub still marks a superseded development build successful without releasing
 any self-hosted jobs.
 
@@ -58,13 +60,87 @@ fleet files. Unmapped shared changes, unknown sources and unavailable diffs
 retain full coverage.
 Dynamic invocation can escape static caller discovery.
 
-Only nonempty scenarios request VMs. SINGLE uses one worker per five selected
-files, rounded up and capped at five workers. The other scenarios use one VM
-each. The PowerShell 7 SSPI check runs once when its file is selected.
-Every PR job receives its own stable list of filenames. Both prep and Pester
-consume that list, including on a failed-job retry. Invalid or missing files
-fail the job. The planner never picks a pool. Routing still uses the actor
-or dispatch input and existing pool labels.
+Only nonempty scenarios request VMs on a planned run. The planner uses
+`Get-TestsForScenario` from `tests/appveyor.common.ps1` and the instance markers
+in `tests/pester.groups.ps1`. Only SINGLE (SQL 2022) can split. MULTI (2022 and
+2017), COPY (2017 to 2022), HADR and RESTART (separate 2019 machines) and
+default (no SQL setup) each keep their own job. RESTART changes service and
+machine state, including certificates, accounts, ports and FILESTREAM.
+Never fill spare time there with unrelated files.
+
+Prep and Pester consume the same explicit filenames on each job and retry.
+Pester still sorts by name and invokes one file at a time with its own fixtures,
+cleanup and retry budget. The PowerShell 7 SSPI check follows its file onto one
+SINGLE worker. No pool routing or capacity policy is part of this plan.
+
+### Balancing SINGLE
+
+Use the median file seconds in `azure-test-seconds.csv`, six seconds for an
+unknown file (about the SINGLE mean) and another 18 seconds for the separate
+SSPI steps. Group by noun within the selection. Split families over 120 seconds
+at file boundaries. Place the longest groups first on the least loaded job,
+breaking ties by name and worker number.
+
+A SINGLE worker repeats about 120 seconds of setup and harness overhead.
+Start with one worker. For n workers, the ideal parallel time is at least the
+larger of total file seconds divided by n and the longest indivisible group. Stop adding
+workers when the next one would improve this bound by less than 60 seconds.
+That threshold trades a minute of potential build time for two worker-minutes.
+Keep the previous ceiling of one per five files rounded up, at most five.
+The full suite currently uses five SINGLE workers and ten jobs overall.
+
+### Refreshing timings
+
+Use existing successful full runs with all ten jobs and no job reruns.
+In PowerShell 7.4 or newer with authenticated `gh`, list recent candidates,
+then supply their database IDs. Replace expired runs with recent full runs.
+The initial sample used the following runs.
+
+```powershell
+gh run list -R dataplat/dbatools -w ci-azure.yml --status success -L 50 --json number,databaseId,event,attempt
+$ids = @(
+    49022388039
+    49024548250
+    49028691965
+    49037612307
+    49052900343
+    49053640730
+    49095260413
+    49097844624
+)
+./.github/runners/Update-AzureTestTiming.ps1 -RunId $ids
+git diff -- .github/runners/azure-test-seconds.csv
+Invoke-Pester -Path .github/runners/tests/azure-test-matrix.Tests.ps1
+```
+
+When a file has changed substantially, an older median can be misleading.
+For this snapshot only, replace the Remove-DbaDatabase row with the median
+after #10917. Use the same approach with recent IDs for future changes.
+
+```powershell
+$recent = New-TemporaryFile
+try {
+    $changedRuns = @(
+        49126178517
+        49129560542
+        49131679715
+    )
+    ./.github/runners/Update-AzureTestTiming.ps1 -RunId $changedRuns -Path $recent.FullName
+    Import-Csv $recent.FullName | Where-Object File -eq "Remove-DbaDatabase.Tests.ps1"
+} finally {
+    Remove-Item -LiteralPath $recent.FullName
+}
+```
+
+The script downloads one log archive per run, reads only combined job logs
+and deletes the temporary archive. Each file contributes one observation
+per run from first Running to final Completed. The retry loop in
+`appveyor.pester.ps1` completes before the next file starts, so this includes
+recurring retries and their wait time.
+The median reduces the influence of occasional slow downloads and retries.
+Review file counts and large changes before committing. Keep newer runs out
+of the sample to check the plan. CI reads the committed CSV offline. Missing
+data affects weights only. No workflow dispatch or Azure access is needed.
 
 ## Allocation policies
 
