@@ -367,6 +367,47 @@ Describe $CommandName -Tag IntegrationTests {
             }
         }
 
+        It "removes nothing when the instance is replaced by another version while waiting for confirmation" {
+            # This test sets up its own precondition: both versions are installed. The mock only marks
+            # the moment between the first read and the confirmation; LocalDB really replaces the instance.
+            if (-not (Test-Path -LiteralPath "$versionsKey\$targetMajor.0")) {
+                $null = Install-DbaLocalDb -Path $packagePath -EnableException
+            }
+            if (-not (Test-Path -LiteralPath "$versionsKey\$newestMajor.0")) {
+                $null = Install-DbaLocalDb -Version $newestRelease -EnableException
+            }
+            $newestLocalDb = Get-ChildItem "$env:ProgramFiles\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe" |
+                Sort-Object -Property FullName -Descending |
+                Select-Object -First 1 -ExpandProperty FullName
+            $replacedRemoveName = "dbatoolsci_replacedremove_$(Get-Random)"
+            $splatReplacedRemoveInstance = @{
+                Name            = $replacedRemoveName
+                Version         = "$targetMajor.0"
+                EnableException = $true
+            }
+            $null = New-DbaLocalDbInstance @splatReplacedRemoveInstance
+            try {
+                $splatReplaceDuringRemoval = @{
+                    CommandName = "Get-LocalDbTargetMismatch"
+                    ModuleName  = "dbatools"
+                    MockWith    = {
+                        $null = & $newestLocalDb delete $replacedRemoveName
+                        $null = & $newestLocalDb create $replacedRemoveName "$newestMajor.0"
+                    }
+                }
+                Mock @splatReplaceDuringRemoval
+                @(Remove-DbaLocalDbInstance -Name $replacedRemoveName -Force).Count | Should -Be 0
+                $WarnVar | Should -Match "changed from version $targetMajor\.\S+ to $newestMajor\."
+                $WarnVar | Should -Match "It was not removed"
+                $replaced = @(Get-DbaLocalDbInstance -Name $replacedRemoveName)
+                $replaced.Count | Should -Be 1
+                $replaced[0].Version.Major | Should -Be $newestMajor
+            } finally {
+                $null = & $newestLocalDb stop $replacedRemoveName -k
+                $null = & $newestLocalDb delete $replacedRemoveName
+            }
+        }
+
         It "runs the installer again with Force" {
             # This test sets up its own precondition, so it does not depend on the tests above.
             if (-not (Test-Path -LiteralPath "$versionsKey\$targetMajor.0")) {

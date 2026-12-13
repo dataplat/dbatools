@@ -530,6 +530,20 @@ Describe $CommandName -Tag IntegrationTests {
             }
         }
 
+        It "starts and stops the owned instance through its shared name" {
+            $started = @(Start-DbaLocalDbInstance -Name ".\$aliasName")
+            $WarnVar | Should -BeNullOrEmpty
+            $started.Count | Should -Be 1
+            $started[0].State | Should -Be "Running"
+            (Get-DbaLocalDbInstance -Name $sharedOwnName).State | Should -Be "Running"
+
+            $stopped = @(Stop-DbaLocalDbInstance -Name ".\$aliasName")
+            $WarnVar | Should -BeNullOrEmpty
+            $stopped.Count | Should -Be 1
+            $stopped[0].State | Should -Be "Stopped"
+            (Get-DbaLocalDbInstance -Name $sharedOwnName).State | Should -Be "Stopped"
+        }
+
         It "refuses to remove an instance through its shared name" {
             @(Remove-DbaLocalDbInstance -Name ".\$aliasName" -Force).Count | Should -Be 0
             $WarnVar | Should -Match "is a shared name"

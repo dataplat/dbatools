@@ -83,6 +83,29 @@ Describe $CommandName -Tag IntegrationTests {
         @(Get-DbaLocalDbInstance -Name "$testName-missing").Count | Should -Be 0
     }
 
+    It "tells apart names that differ only in a composed and a decomposed character" {
+        # LocalDB keeps both as separate instances. A culture comparison would equate them and
+        # hand New, Start and Stop the report of the other instance as well.
+        $unicodeSuffix = Get-Random
+        $composedName = "dbatoolsci_caf$([char]0xE9)_$unicodeSuffix"
+        $decomposedName = "dbatoolsci_cafe$([char]0x301)_$unicodeSuffix"
+        try {
+            $composed = @(New-DbaLocalDbInstance -Name $composedName)
+            $composed.Count | Should -Be 1
+            $decomposed = @(New-DbaLocalDbInstance -Name $decomposedName)
+            $decomposed.Count | Should -Be 1
+            [string]::Equals($decomposed[0].Name, $decomposedName, [System.StringComparison]::Ordinal) | Should -BeTrue
+
+            $listed = @(Get-DbaLocalDbInstance -Name $composedName)
+            $listed.Count | Should -Be 1
+            [string]::Equals($listed[0].Name, $composedName, [System.StringComparison]::Ordinal) | Should -BeTrue
+        } finally {
+            foreach ($unicodeName in $composedName, $decomposedName) {
+                $null = & $localDb delete $unicodeName
+            }
+        }
+    }
+
     Context "Instance deleted while listing" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true

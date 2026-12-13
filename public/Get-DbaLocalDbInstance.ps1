@@ -89,8 +89,19 @@ function Get-DbaLocalDbInstance {
         }
 
         foreach ($instanceName in $instanceNames) {
-            if ($Name -and $instanceName -notin $Name) {
-                continue
+            # LocalDB tells names apart by their characters, ignoring case. The PowerShell operators
+            # compare by culture rules, which equate a composed and a decomposed character.
+            if ($Name) {
+                $isRequested = $false
+                foreach ($requestedName in $Name) {
+                    if ([string]::Equals($instanceName, $requestedName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $isRequested = $true
+                        break
+                    }
+                }
+                if (-not $isRequested) {
+                    continue
+                }
             }
 
             try {
