@@ -69,7 +69,28 @@ Watch it live (Stop-hook output is otherwise invisible):
 tail -f ~/.codex-review.live.log
 ```
 
-No codex installed? The gate silently skips. Install: `npm install -g @openai/codex`, then `codex login`.
+No codex installed? The gate silently skips. Install: `npm install -g @openai/codex` (on Windows without Node.js: `winget install OpenAI.Codex`, plus `winget install jqlang.jq` when no JSON tool is present), then `codex login`. Restart VS Code or the terminal afterwards, so the hooks find `codex` on the PATH.
+
+### The codex sandbox on Windows
+
+Unless a Windows sandbox mode is usable, `codex exec` rejects every command
+the reviewer runs, even a read of `CLAUDE.md`. The review then sees nothing but
+the diff and still ends with a verdict. The gate runs codex with
+`--ignore-user-config`, so a mode in your own codex config does not count:
+choose it with the user environment variable `CLAUDE_CODEX_REVIEW_WINDOWS_SANDBOX`
+(restart VS Code afterwards). The `/codex` skill uses the same variable.
+
+| Value | Needs | Network isolation |
+|---|---|---|
+| `mxc` | a recent Windows 11 build with MXC; no setup (test: `codex -c windows.sandbox=mxc sandbox --include-managed-config --permission-profile :workspace -- cmd.exe /d /c echo MXC_OK`) | OpenAI's recommended mode; services on loopback stay reachable |
+| `elevated` | a one-time setup from an elevated prompt: `codex sandbox setup --elevated --current-user`. It creates two local accounts (CodexSandboxOffline, CodexSandboxOnline), a local group and firewall rules; `codex sandbox uninstall` removes them | dedicated offline user with firewall rules |
+
+Without the variable the gate keeps codex's default, which on most machines
+is the blind review described above. Any other value skips the review with a
+message. That includes codex's third mode, `unelevated`: it needs no setup,
+but it isolates the network less well, and the reviewer reads untrusted
+diffs. Details:
+[Windows sandbox](https://learn.chatgpt.com/docs/windows/windows-sandbox).
 
 ## Per-developer opt-outs
 
