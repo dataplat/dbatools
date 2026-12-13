@@ -1037,6 +1037,31 @@ function Get-FleetPoolPlan {
     }
 }
 
+function Repair-BusyRunnerPool {
+    param($State)
+
+    # A tag can disappear between the initial migration and a later inventory.
+    # Only repair a missing tag from one busy runner with one configured pool.
+    # Keep the assignment hold until Azure itself reports the repaired tag.
+    foreach ($vm in $State.Vms) {
+        if ($vm.tags.runnerPool -or ($script:Fleet.DeletedVms -and $script:Fleet.DeletedVms.Contains($vm.name))) {
+            continue
+        }
+        $runners = @($State.Runners | Where-Object name -EQ $vm.name)
+        if ($runners.Count -ne 1 -or -not $runners[0].busy) {
+            continue
+        }
+        $labels = @($runners[0].labels.name | Where-Object { $PSItem -like "$($script:Fleet.PoolLabelPrefix)*" })
+        if ($labels.Count -ne 1) {
+            continue
+        }
+        $pool = Get-RunnerPool -Runner $runners[0]
+        if ($pool -in $script:Fleet.DemandPools) {
+            Set-VmPool -Vm $vm -Pool $pool
+        }
+    }
+}
+
 function Read-FleetPoolPlan {
     param($Desired, $State)
 
@@ -1051,6 +1076,7 @@ function Read-FleetPoolPlan {
         State   = $State
         Jobs    = @(Get-ReleasedCiJob)
     }
+    Repair-BusyRunnerPool -State $State
     Get-FleetPoolPlan @splatPlan
 }
 
@@ -1654,6 +1680,10 @@ function Get-PoolRegistration {
     param($State, $Desired)
 
     foreach ($vm in $State.Vms) {
+        # ARM can still list a VM after this pass has submitted its deletion.
+        if ($script:Fleet.DeletedVms -and $script:Fleet.DeletedVms.Contains($vm.name)) {
+            continue
+        }
         $pool = Get-VmPool -Vm $vm
         $runner = Get-RunnerForVm -State $State -VmName $vm.name
         if (-not $pool -or $Desired[$pool] -le 0 -or ($runner -and $runner.status -ne "offline")) {

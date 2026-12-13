@@ -187,9 +187,12 @@ pwsh .github/runners/infra.ps1 -ImageId <gallery image id>
   creation, and 45m to register plus 20m completion grace plus a 90m job timeout is ~2.6h
   of legitimate life, so a tighter cap would kill busy VMs.
   If GitHub is unreachable, conservative age caps apply to all capacity.
-  ps3smoke VMs past 2h and orphaned CI NICs/public IPs older than a 15-minute
-  provisioning grace period
-  die in every mode. Its managed identity holds
+  Smoke VMs have a two-hour limit. The smoke workflow tags the VM, NIC and
+  public IP with `smokeRunId`, `smokeRunNumber` and `smokeExpiresAt` (UTC).
+  The janitor preserves an unexpired or inconsistent lease. Only matching,
+  expired smoke tags can substitute for missing creation times on unattached
+  smoke networking. Known creation times retain the 15-minute provisioning
+  grace period. The managed identity holds
   only the `dbatools-ci-operator` role on RG `dbatools-ci` -- no storage, no
   other resource groups. There is no all-day baseline; the switch caps runaway cost.
 

@@ -366,6 +366,26 @@ switch ($mode) {
     }
 }
 
+# Only a complete, matching lease can supply missing creation evidence.
+# A malformed lease keeps the resource for inspection. Untagged resources
+# continue to follow the original age and attachment checks.
+function Get-SmokeExpiry {
+    param($Tags, [string]$Number)
+
+    if (-not $Tags -or -not ($Tags.smokeRunId -or $Tags.smokeRunNumber -or $Tags.smokeExpiresAt)) {
+        return
+    }
+    if ($Tags.smokeRunId -match "^[1-9][0-9]*$" -and $Tags.smokeRunNumber -eq $Number -and
+        $Tags.smokeExpiresAt -match "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$") {
+        $expires = ConvertTo-JanitorUtc -Value $Tags.smokeExpiresAt
+        if ($expires) {
+            return $expires
+        }
+    }
+    Write-Warning "Preserving ps3smoke-$Number resource with inconsistent smoke tags"
+    [datetime]::MaxValue
+}
+
 $deleted = 0
 $vms = Get-AzVM -ResourceGroupName $rg
 $protectedRunners = @()
@@ -392,6 +412,12 @@ foreach ($vm in $vms) {
         $cap = $runnerMaxHours
     } elseif ($vm.Name -like "ps3smoke*") {
         $cap = 2
+        if ($vm.Name -match "^ps3smoke-([1-9][0-9]*)$") {
+            $expires = Get-SmokeExpiry -Tags $vm.Tags -Number $Matches[1]
+            if ($expires -gt $utcNow) {
+                continue
+            }
+        }
     }
     if (-not $cap) {
         Write-Output "skipping unmanaged VM $($vm.Name)"
@@ -433,6 +459,16 @@ function Test-JanitorOrphanOldEnough {
     } catch {
         Write-Warning "preserving orphan candidate $($Resource.Name); creation time lookup failed: $($PSItem.Exception.Message)"
         return $false
+    }
+    if ($Resource.Name -match "^ps3smoke-([1-9][0-9]*)(VMNic|PublicIP)$") {
+        $expires = Get-SmokeExpiry -Tags $resourceDetails.Tags -Number $Matches[1]
+        if ($expires -gt $utcNow) {
+            return $false
+        }
+        if ($expires -and -not $resourceDetails.CreatedTime) {
+            Write-Verbose "Expired smoke run $($resourceDetails.Tags.smokeRunId) owns $($Resource.Name)"
+            return $true
+        }
     }
     if (-not $resourceDetails.CreatedTime) {
         Write-Warning "preserving orphan candidate $($Resource.Name); creation time is unavailable"

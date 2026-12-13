@@ -172,6 +172,47 @@ Describe "Pool selection and reconciliation" -Tag UnitTests {
         }
     }
 
+    It "repairs only a missing tag from an unambiguous busy runner and waits for Azure confirmation" {
+        InModuleScope FleetCore {
+            $state = $script:splatPlan.State
+            $state.Vms = @(
+                @{ name = "busy"; tags = @{} }
+                @{ name = "other"; tags = @{ runnerPool = "community" } }
+                @{ name = "ambiguous"; tags = @{} }
+                @{ name = "idle"; tags = @{} }
+            )
+            $poolLabel = @{ name = "dbatools-pool-potatoqualitee" }
+            $state.Runners = @(
+                @{ name = "busy"; busy = $true; labels = @($poolLabel) }
+                @{ name = "other"; busy = $true; labels = @($poolLabel) }
+                @{ name = "ambiguous"; busy = $true; labels = @($poolLabel, @{ name = "dbatools-pool-community" }) }
+                @{ name = "idle"; busy = $false; labels = @($poolLabel) }
+            )
+            $script:Fleet.DryRun | Should -BeTrue
+            $decisions = @(Repair-BusyRunnerPool -State $state 6>&1)
+            $decisions.Count | Should -Be 1
+            $decisions[0].ToString() | Should -Be "DECISION tag vm=busy pool=potatoqualitee"
+            $plan = Get-FleetPoolPlan @script:splatPlan
+            $plan.UncertainPools | Should -Contain "potatoqualitee"
+            $state.Vms[0].tags.runnerPool | Should -BeNullOrEmpty
+        }
+    }
+
+    It "does not register a deleted VM returned by a stale Azure listing" {
+        InModuleScope FleetCore {
+            $state = $script:splatPlan.State
+            $state.Vms = @(
+                @{ name = "removed"; tags = @{ runnerPool = "community" }; provisioning = "Succeeded" }
+                @{ name = "fresh"; tags = @{ runnerPool = "community" }; provisioning = "Succeeded" }
+            )
+            $script:Fleet.DeletedVms = New-Object -TypeName "System.Collections.Generic.HashSet[string]"
+            $null = $script:Fleet.DeletedVms.Add("removed")
+            $tasks = @(Get-PoolRegistration -State $state -Desired @{ community = 2 })
+            $tasks.Count | Should -Be 1
+            $tasks[0].Vm.name | Should -Be "fresh"
+        }
+    }
+
     It "leaves every legacy target intact by default" {
         $defaults = Import-PowerShellDataFile -Path "$PSScriptRoot/../controller/fleet-config.psd1"
         $defaults["DEMAND_POOLS"] | Should -BeNullOrEmpty
