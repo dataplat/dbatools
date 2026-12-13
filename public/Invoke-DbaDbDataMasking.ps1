@@ -68,6 +68,7 @@ function Invoke-DbaDbDataMasking {
     .PARAMETER ModulusFactor
         Controls how frequently nullable columns are set to NULL during masking. Default value of 10 means approximately every 10th row will be NULL.
         Adjust this to match your production data's NULL distribution patterns, ensuring masked data maintains realistic null value frequency.
+        Only a nullable column that has KeepNull set to false and no static value gets these NULLs. They are counted over those columns row by row: the first value becomes NULL and then every Nth one. A column in the key of a unique index gets none, because such an index takes a NULL only once.
 
     .PARAMETER ExactLength
         Forces masked string values to match the exact length of the original data. For example, 'Smith' becomes exactly 5 random characters.
@@ -90,7 +91,10 @@ function Invoke-DbaDbDataMasking {
     .PARAMETER DictionaryFilePath
         Path to CSV files containing deterministic value mappings for consistent masking across multiple runs or environments.
         Use this when you need the same original values to always map to the same masked values, maintaining referential integrity across related systems.
+        Keys can contain up to 900 UTF-16 code units and replacements up to 4000. If a dictionary file cannot be imported, masking stops before any table is updated.
         A mapping also applies to a deterministic column in the key of a unique index. When the mapped value is one that the index does not accept, the command stops without updating the table.
+        If a new mapping cannot be saved while preparing a unique index, the command also stops before updating that table.
+        For other columns, a failure to save a new mapping warns and marks the table as failed, but masking continues unless you use EnableException.
 
     .PARAMETER DictionaryExportPath
         Directory path where deterministic value mapping files will be exported after masking. Files are named [computername]_[instancename]_[database]_Dictionary.csv.
@@ -185,6 +189,216 @@ function Invoke-DbaDbDataMasking {
         [switch]$EnableException
     )
     begin {
+        function Get-MaskingGeneratorArgument {
+            param ($MaskColumn, $SourceValue, [switch]$UniqueIndex, $CompositeItem)
+
+            # String and String2 shuffle the value of a number, and of a text as well when no unique index
+            # checks the column. A text in the key of a unique index gets a new text from its CharacterString
+            # instead, as it always did: a shuffle of AAA is AAA, and of AB only BA, which another row can have.
+            $shuffleTypes = $shuffleDataTypes
+            if ($UniqueIndex) {
+                $shuffleTypes = $shuffleNumericDataTypes
+            }
+
+            # A row without a value has nothing to shuffle and keeps what it has, NULL or an
+            # empty text: nothing is written for this column. It used to be given no value,
+            # which is written as NULL, with two warnings for a column that takes no NULL.
+            $shuffleString = $MaskColumn.SubType -in "String", "String2" -and $MaskColumn.ColumnType -in $shuffleTypes
+            # A generated part of a composite has no source row. String and String2 use the
+            # composite column's own alphabet and bounds, even for an ordinary text column.
+            if (-not $CompositeItem -and ($shuffleString -or $MaskColumn.SubType -in "KeepFormat", "Shuffle")) {
+                if ("$SourceValue".Length -eq 0) {
+                    return
+                }
+                $subtype = "Shuffle"
+                if ($MaskColumn.SubType -eq "KeepFormat") {
+                    # Replaces the digits and the letters of the value of this row
+                    $subtype = "KeepFormat"
+                }
+                return @{
+                    RandomizerType    = "Random"
+                    RandomizerSubtype = $subtype
+                    Value             = $SourceValue
+                    Locale            = $Locale
+                }
+            }
+
+            # make sure min is good
+            if ($MaskColumn.MinValue) {
+                $min = $MaskColumn.MinValue
+            } elseif ($MaskColumn.CharacterString) {
+                $min = 1
+            } else {
+                $min = 0
+            }
+
+            # make sure max is good
+            $max = $MaskColumn.MaxValue
+            if ($MaxValue -and $max -gt $MaxValue) {
+                $max = $MaxValue
+            }
+
+            if (-not $MaskColumn.MaxValue -and -not $maxValueSpecified) {
+                $max = 10
+            }
+
+            if ((-not $MaskColumn.MinValue -or -not $MaskColumn.MaxValue) -and ($MaskColumn.ColumnType -match "date")) {
+                if (-not $MaskColumn.MinValue) {
+                    $min = (Get-Date).AddDays(-365)
+                }
+                if (-not $MaskColumn.MaxValue) {
+                    $max = (Get-Date).AddDays(365)
+                }
+            }
+
+            if ($MaskColumn.CharacterString) {
+                $charstring = $MaskColumn.CharacterString
+            } else {
+                $charstring = $CharacterString
+            }
+
+            # Setup the new value parameters
+            $parameters = @{
+                Min             = $min
+                Max             = $max
+                CharacterString = $charstring
+                Format          = $MaskColumn.Format
+                Locale          = $Locale
+            }
+            if ($CompositeItem -and $MaskColumn.SubType -in $supportedDataTypes) {
+                $parameters.DataType = $MaskColumn.SubType
+            } elseif ($null -eq $MaskColumn.SubType) {
+                $parameters.DataType = $MaskColumn.ColumnType
+            } else {
+                $parameters.RandomizerType = $MaskColumn.MaskingType
+                $parameters.RandomizerSubtype = $MaskColumn.SubType
+                $parameters.Separator = $MaskColumn.Separator
+            }
+            if ($CompositeItem) {
+                if ($null -ne $CompositeItem.Min) {
+                    $parameters.Min = $CompositeItem.Min
+                }
+                if ($null -ne $CompositeItem.Max) {
+                    $parameters.Max = $CompositeItem.Max
+                }
+            }
+            $parameters
+        }
+
+        function ConvertTo-MaskingSqlLiteral {
+            param ($MaskColumn, $Value)
+
+            # Keep the round-trip text in both dictionary columns. An unquoted exponent is a SQL float,
+            # which SQL Server rounds to six significant digits when converting it back to text.
+            if ($MaskColumn.ColumnType -in "float", "real") {
+                if ($Value -is [double]) {
+                    return "N'$($Value.ToString("G17", [cultureinfo]::InvariantCulture))'"
+                }
+                if ($Value -is [single]) {
+                    return "N'$($Value.ToString("G9", [cultureinfo]::InvariantCulture))'"
+                }
+            }
+
+            # Convert-DbaMaskingValue takes nothing and an empty text for no value, which a column that takes no
+            # NULL cannot be given. It warns about that itself, which it would do for every try of a row of a
+            # unique index, so the caller is told here and decides what to warn about. A 0 and a false are
+            # values and are written as they are.
+            $hasNoValue = $null -eq $Value -or $Value -is [System.DBNull] -or ($Value -is [string] -and $Value.Length -eq 0)
+            if (-not $MaskColumn.Nullable -and $hasNoValue) {
+                throw "No value for [$($MaskColumn.Name)], which takes no NULL."
+            }
+
+            $splatValue = @{
+                Value           = $Value
+                DataType        = $MaskColumn.ColumnType
+                Nullable        = [bool]$MaskColumn.Nullable
+                EnableException = $true
+            }
+            $converted = Convert-DbaMaskingValue @splatValue
+            if ($converted.ErrorMessage -or [string]::IsNullOrEmpty($converted.NewValue)) {
+                throw "Could not convert the masking value for [$($MaskColumn.Name)]."
+            }
+            if ($converted.NewValue.StartsWith("'")) {
+                return "N$($converted.NewValue)"
+            }
+            $converted.NewValue
+        }
+
+        function Get-MaskingDictionaryEntry {
+            param ($MaskColumn, $SourceValue, [switch]$UniqueIndex)
+
+            # Preserve the key format of exported dictionaries (for example ISO dates).
+            # Compare as varchar so SQL Server never casts the rest of the dictionary
+            # to the type of a numeric source column.
+            # Use its Unicode counterpart throughout so tempdb's code page cannot change the key.
+            if ($null -eq $SourceValue -or $SourceValue -is [DBNull] -or $SourceValue -eq "") {
+                return
+            }
+            if ($SourceValue -is [string]) {
+                $literal = "N'$($SourceValue.Replace("'", "''"))'"
+            } elseif ($SourceValue -is [timespan]) {
+                # The value of a time column, which the conversion below takes for a date and refuses.
+                # Its text is the key, such as 08:00:00, as it was before.
+                $literal = "N'$SourceValue'"
+            } else {
+                $literal = ConvertTo-MaskingSqlLiteral -MaskColumn $MaskColumn -Value $SourceValue
+            }
+            $key = "CONVERT(nvarchar(max), $literal)"
+            $predicate = "KeyChecksum = CHECKSUM($key) AND ValueKey = $key"
+            $lookupSql = "SELECT NewValue FROM dbo.DeterministicValues WHERE $predicate"
+            if ($UniqueIndex) {
+                $lookupSql = @"
+$lookupSql
+UNION ALL
+SELECT NewValue FROM [$pendingTableName] WHERE $predicate;
+"@
+                $mapping = $pendingDictionaryDb.Query($lookupSql)
+            } else {
+                $mapping = $server.Databases["tempdb"].Query($lookupSql)
+            }
+            $replacement = $mapping.NewValue
+            if ($null -eq $mapping -and $MaskColumn.ColumnType -eq "float" -and $SourceValue -is [double]) {
+                $replacement = $legacyFloatValues[$SourceValue]
+            }
+            @{
+                Key      = $key
+                NewValue = $replacement
+            }
+        }
+
+        function Test-MaskingPeriodicNull {
+            param ($ColumnName, [long]$RowIndex)
+
+            # The position is counted row by row over the columns that get these NULLs. Starting
+            # another update batch must not advance the schedule.
+            $offset = $nullColumnOffsets[$ColumnName]
+            $null -ne $offset -and ($tableNullStart + $RowIndex * $nullColumnOffsets.Count + $offset) % $ModulusFactor -eq 0
+        }
+
+        $maxValueSpecified = Test-Bound -ParameterName MaxValue
+        $shuffleNumericDataTypes = @(
+            "bigint",
+            "int",
+            "smallint",
+            "tinyint",
+            "decimal",
+            "numeric",
+            "float",
+            "money",
+            "smallmoney",
+            "real"
+        )
+        # With text and ntext: the configuration for a text column asks for Random/String with a length of up to
+        # 2147483647 characters. Such a column got no generator at all, which wrote NULL to every row of a column
+        # that takes NULL and left the others as they were.
+        $shuffleDataTypes = $shuffleNumericDataTypes + @(
+            "char",
+            "nchar",
+            "ntext",
+            "nvarchar",
+            "text",
+            "varchar"
+        )
         if ($Force) { $ConfirmPreference = 'none' }
 
         $supportedDataTypes = @(
@@ -293,49 +507,80 @@ function Invoke-DbaDbDataMasking {
                 }
 
                 # Create the deterministic value table
-                # Unicode, so that a key and a new value come back as they went in. VARCHAR turned the characters that
-                # the code page of tempdb does not have into question marks without an error: two Cyrillic names of the
-                # same length were one key, and a row got the question marks back as its new value. A key fills at most
-                # the key of the unique index below: 1700 bytes from SQL Server 2016 on, 900 bytes before.
-                if ($server.VersionMajor -ge 13) {
-                    $dictionaryKeyLength = 850
-                } else {
-                    $dictionaryKeyLength = 450
-                }
-                $query = "
-                    CREATE TABLE dbo.DeterministicValues
-                    (
-                        [ValueKey] NVARCHAR($dictionaryKeyLength),
-                        [NewValue] NVARCHAR(4000)
-                    )
-
-                    CREATE UNIQUE NONCLUSTERED INDEX UNX__DeterministicValues_ValueKey
-                    ON dbo.DeterministicValues ( ValueKey )
-                "
+                # All 900 characters of an existing dictionary key must still fit. Index a checksum
+                # because the Unicode key can exceed the index byte limit. Always compare the full
+                # key too, using tempdb's collation, since distinct keys can have the same checksum.
+                $query = @"
+CREATE TABLE dbo.DeterministicValues
+(
+    ValueKey NVARCHAR(900),
+    NewValue NVARCHAR(4000),
+    KeyChecksum AS CHECKSUM(ValueKey)
+);
+CREATE INDEX IX_ValueKey ON dbo.DeterministicValues (KeyChecksum);
+"@
 
                 $null = $server.Databases['tempdb'].Query($query)
 
                 # Import the dictionary files
+                $legacyFloatValues = @{}
                 if ($DictionaryFilePath.Count -ge 1) {
                     foreach ($file in $DictionaryFilePath) {
                         Write-Message -Level Verbose -Message "Importing dictionary file '$file'"
-                        if (Test-Path -Path $file) {
-                            try {
-                                # Import the keys and values
-                                # Not to the output: the result of the import came out of this command as one more object
-                                $splatImportDictionary = @{
-                                    Path        = $file
-                                    SqlInstance = $server
-                                    Database    = "tempdb"
-                                    Schema      = "dbo"
-                                    Table       = "DeterministicValues"
-                                }
-                                $null = Import-DbaCsv @splatImportDictionary
-                            } catch {
-                                Stop-Function -Message "Could not import csv data from file '$file'" -ErrorRecord $_ -Target $file
-                            }
-                        } else {
+                        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
                             Stop-Function -Message "Could not import dictionary file '$file'" -Target $file
+                            return
+                        }
+
+                        try {
+                            # Import the keys and values
+                            # Not to the output: the result of the import came out of this command as one more object
+                            $splatImportDictionary = @{
+                                Path            = $file
+                                SqlInstance     = $server
+                                Database        = "tempdb"
+                                Schema          = "dbo"
+                                Table           = "DeterministicValues"
+                                EnableException = $true
+                            }
+                            # Even a redirected warning from Import-DbaCsv reaches a caller's WarningVariable.
+                            # Run the import in its own pipeline so a truncated source value stays out of that variable.
+                            $null = { Import-DbaCsv @splatImportDictionary }.Invoke()
+                        } catch {
+                            # A failed bulk copy can roll back the entire file. Its error can include the source value.
+                            Stop-Function -Message "Could not import dictionary file '$file'" -Target $file
+                            return
+                        }
+                    }
+
+                    # Generated keys are looked up before insertion. Check bulk imports for duplicates
+                    # explicitly now that the full key cannot be covered by a unique index.
+                    $query = "SELECT TOP (1) 1 AS DuplicateKey FROM dbo.DeterministicValues GROUP BY ValueKey HAVING COUNT(*) > 1;"
+                    if ($server.Databases["tempdb"].Query($query)) {
+                        Stop-Function -Message "The imported dictionary contains duplicate keys." -Continue
+                    }
+
+                    # Older exports used shorter decimal or exponent spellings. Parse them once at
+                    # import so a rounded key can only match the float it actually represents. Two
+                    # spellings of the same number leave only the exact text lookup available.
+                    if ($tables.Tables.Columns | Where-Object { $PSItem.Deterministic -and $PSItem.ColumnType -eq "float" }) {
+                        $query = "SELECT ValueKey, NewValue FROM dbo.DeterministicValues WHERE ValueKey NOT LIKE N'%[^0-9Ee+.-]%'"
+                        $parsedFloat = 0.0
+                        foreach ($entry in $server.Databases["tempdb"].Query($query)) {
+                            if ([double]::TryParse($entry.ValueKey, [System.Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$parsedFloat)) {
+                                # Reproduce the old unquoted PowerShell literal. SQL Server kept
+                                # decimal text but formatted exponents with six significant digits.
+                                # A text code such as 00123 parses as 123 but was never its float key.
+                                $legacyKey = $parsedFloat.ToString("G15", [cultureinfo]::InvariantCulture)
+                                if ($legacyKey.Contains("E")) {
+                                    $legacyKey = $parsedFloat.ToString("0.#####e+000", [cultureinfo]::InvariantCulture)
+                                }
+                                if ($legacyFloatValues.ContainsKey($parsedFloat) -or $entry.ValueKey -cne $legacyKey) {
+                                    $legacyFloatValues[$parsedFloat] = $null
+                                } else {
+                                    $legacyFloatValues[$parsedFloat] = $entry.NewValue
+                                }
+                            }
                         }
                     }
                 }
@@ -369,12 +614,7 @@ function Invoke-DbaDbDataMasking {
                         $uniqueStagingIsNew = $false
                         $uniqueStagingContext = $null
                         # The new values of deterministic columns that wait for the dictionary, see the unique indexes below
-                        # They no longer wait in PowerShell: the preparation adds them to the dictionary, and these are the
-                        # statements that took them in. The masking of the table confirms them. Without that, the finally
-                        # takes them out again, so a table that is declined or that stops adds nothing to the dictionary.
-                        # A hashtable that tells upper and lower case apart, so that no key of the dictionary is left out.
-                        $uniqueStoredKeys = New-Object System.Collections.Hashtable
-                        $uniqueKeysConfirmed = $false
+                        $pendingTableName = $null
                         $stringBuilder = [System.Text.StringBuilder]''
 
                         if ($tableobject.Name -in $ExcludeTable) {
@@ -484,7 +724,7 @@ function Invoke-DbaDbDataMasking {
                                     [array]$data = $db.Query($query)
                                 } else {
                                     # Get the query from the table objects
-                                    $query = ($tableobject.FilterQuery).ToLower()
+                                    $query = $tableobject.FilterQuery
 
                                     # Check if the query already contains the identifier column
                                     if (-not ($query | Select-String -Pattern $identityColumn)) {
@@ -504,6 +744,57 @@ function Invoke-DbaDbDataMasking {
                                 Stop-Function -Message "Failure retrieving the data from table [$($tableobject.Schema)].[$($tableobject.Name)]" -Target $Database -ErrorRecord $_ -Continue
                             }
 
+                            $tablecolumns = $tableobject.Columns
+
+                            if ($Column) {
+                                $tablecolumns = $tablecolumns | Where-Object { $_.Name -in $Column }
+                            }
+
+                            if ($ExcludeColumn) {
+                                if ([string]$uniqueIndex.Columns -match ($ExcludeColumn -join "|")) {
+                                    Stop-Function -Message "Column present in -ExcludeColumn cannot be excluded because it's part of an unique index" -Target $ExcludeColumn -Continue
+                                }
+
+                                $tablecolumns = $tablecolumns | Where-Object { $_.Name -notin $ExcludeColumn }
+                            }
+
+                            if (-not $tablecolumns) {
+                                Write-Message -Level Verbose "No columns to process in [$($dbName)].[$($tableobject.Schema)].[$($tableobject.Name)], moving on"
+                                continue
+                            }
+
+                            # Figure out if the columns has actions
+                            $columnsWithActions = @()
+                            $columnsWithActions += $tableobject.Columns | Where-Object { $null -ne $_.Action }
+
+                            # Figure out if the columns has composites
+                            $columnsWithComposites = @()
+                            $columnsWithComposites += $tableobject.Columns | Where-Object { $null -ne $_.Composite }
+
+                            # Check for both special actions
+                            if (($columnsWithComposites.Count -ge 1) -and ($columnsWithActions.Count -ge 1)) {
+                                Stop-Function -Message "You cannot use both composites and actions" -Target $tableobject -Continue
+                            }
+
+                            # Filter out columns with actions or composites for separate processing
+                            $standardColumns = @($tablecolumns | Where-Object {
+                                    ($_.Name -notin $columnsWithActions.Name) -and
+                                    ($_.Name -notin $columnsWithComposites.Name)
+                                })
+
+                            # The NULLs of -ModulusFactor go to the nullable columns that have KeepNull set to false and no
+                            # static value. A column in the key of a unique index gets none: such an index takes a NULL only
+                            # once for every combination of its other key columns.
+                            $uniqueKeyColumnNames = @($dbTable.Indexes | Where-Object { $_.IsUnique -and -not $_.IsDisabled } | ForEach-Object { $_.IndexedColumns | Where-Object { -not $_.IsIncluded } } | Select-Object -ExpandProperty Name)
+                            $tableNullStart = $nullmod
+                            $nullColumnOffsets = @{ }
+                            foreach ($maskColumn in $standardColumns) {
+                                if ($null -eq $maskColumn.StaticValue -and $maskColumn.Nullable -and -not $maskColumn.KeepNull -and $maskColumn.Name -notin $uniqueKeyColumnNames) {
+                                    $nullColumnOffsets[$maskColumn.Name] = $nullColumnOffsets.Count
+                                }
+                            }
+
+                            [bool]$maskingErrorFlag = $false
                             #region unique indexes
                             # Check if the table contains unique indexes
                             if ($WhatIfPreference -and $tableobject.HasUniqueIndex) {
@@ -516,11 +807,7 @@ function Invoke-DbaDbDataMasking {
                                 # Only a column that the loop over the rows below writes can run into a unique index there: one
                                 # with a generated or a static value, and not one left out with -Column or -ExcludeColumn. An
                                 # action or a composite is a statement of its own for the whole table, which SQL Server checks.
-                                $uniqueMaskColumns = @($tableobject.Columns | Where-Object {
-                                        ($null -eq $_.Action) -and ($null -eq $_.Composite) -and
-                                        (-not $Column -or $_.Name -in $Column) -and
-                                        (-not $ExcludeColumn -or $_.Name -notin $ExcludeColumn)
-                                    })
+                                $uniqueMaskColumns = $standardColumns
 
                                 $params = @{
                                     SqlInstance   = $server
@@ -660,12 +947,27 @@ function Invoke-DbaDbDataMasking {
                                         # further down with the same value gets the same new value from here. The dictionary gets
                                         # them when the masking of the table is confirmed, see below. It compares its keys with the
                                         # collation of tempdb, so the keys here tell upper and lower case apart when tempdb does.
-                                        # The keys in PowerShell did not compare like the dictionary in everything else: SQL Server
-                                        # takes AB and AB with a trailing space for the same key, and the collation and code page of
-                                        # tempdb decide about accents and characters outside of the code page. Two rows got two new
-                                        # values for one key, and the dictionary refused the second. A new value now goes into the
-                                        # dictionary as soon as the copy accepts its row, and a row further down finds it there with
-                                        # the comparison of SQL Server.
+                                        # They wait in a temporary table with the columns of the dictionary, and so with its
+                                        # collation. What is one key for the dictionary is one key here as well: AB and AB with a
+                                        # space at its end used to wait as two keys with two new values, and the dictionary
+                                        # then took only one of them while both were written to the table.
+                                        if ($uniqueMaskColumns | Where-Object { $_.Deterministic -and $null -eq $_.StaticValue }) {
+                                            $pendingDictionaryDb = $uniqueStagingServer.Databases["tempdb"]
+                                            $pendingTableName = "#dbatools_dictionary_$([guid]::NewGuid().ToString("N"))"
+                                            $query = @"
+SELECT TOP (0) ValueKey, NewValue, CAST(0 AS int) AS SourceRow
+INTO [$pendingTableName] FROM tempdb.dbo.DeterministicValues;
+ALTER TABLE [$pendingTableName] ADD KeyChecksum AS CHECKSUM(ValueKey);
+CREATE INDEX [IX_ValueKey] ON [$pendingTableName] (KeyChecksum);
+CREATE INDEX [IX_SourceRow] ON [$pendingTableName] (SourceRow);
+"@
+                                            try {
+                                                $null = $uniqueStagingContext.ExecuteWithResults($query)
+                                            } catch {
+                                                Stop-Function -Message "Could not prepare the deterministic dictionary for [$($tableobject.Schema)].[$($tableobject.Name)]"
+                                                return
+                                            }
+                                        }
 
                                         # Create a unique row
                                         for ($i = 0; $i -lt $data.Count; $i++) {
@@ -681,54 +983,13 @@ function Invoke-DbaDbDataMasking {
                                                 # Only a generated value is another one in the next try
                                                 $insertCanChange = $false
                                                 # What this try adds to the values that wait for the dictionary
-                                                # The keys that this try added to the dictionary, which it forgets again when the copy
-                                                # does not accept the row
-                                                $uniqueTryKeys = New-Object System.Collections.Hashtable
+                                                $rowAddedMappings = $false
+                                                # The column whose value could not be written as its data type
+                                                $unwritableColumn = $null
 
                                                 foreach ($columnMaskInfo in $uniqueMaskColumns) {
                                                     $indexColumn = $columnMaskInfo.Name
                                                     $uniqueSourceValue = $data[$i].$indexColumn
-
-                                                    # make sure min is good
-                                                    if ($columnMaskInfo.MinValue) {
-                                                        $min = $columnMaskInfo.MinValue
-                                                    } else {
-                                                        if ($columnMaskInfo.CharacterString) {
-                                                            $min = 1
-                                                        } else {
-                                                            $min = 0
-                                                        }
-                                                    }
-
-                                                    # make sure max is good
-                                                    if ($MaxValue) {
-                                                        if ($columnMaskInfo.MaxValue -le $MaxValue) {
-                                                            $max = $columnMaskInfo.MaxValue
-                                                        } else {
-                                                            $max = $MaxValue
-                                                        }
-                                                    } else {
-                                                        $max = $columnMaskInfo.MaxValue
-                                                    }
-
-                                                    if (-not $columnMaskInfo.MaxValue -and -not (Test-Bound -ParameterName MaxValue)) {
-                                                        $max = 10
-                                                    }
-
-                                                    if ((-not $columnMaskInfo.MinValue -or -not $columnMaskInfo.MaxValue) -and ($columnMaskInfo.ColumnType -match 'date')) {
-                                                        if (-not $columnMaskInfo.MinValue) {
-                                                            $min = (Get-Date).AddDays(-365)
-                                                        }
-                                                        if (-not $columnMaskInfo.MaxValue) {
-                                                            $max = (Get-Date).AddDays(365)
-                                                        }
-                                                    }
-
-                                                    if ($columnMaskInfo.CharacterString) {
-                                                        $charstring = $columnMaskInfo.CharacterString
-                                                    } else {
-                                                        $charstring = $CharacterString
-                                                    }
 
                                                     # Generate a new value
                                                     $newValue = $null
@@ -744,48 +1005,19 @@ function Invoke-DbaDbDataMasking {
                                                     # are not looked up.
                                                     $uniqueLookupKey = $null
                                                     $uniqueMappedValue = $null
-                                                    # A key that the dictionary has counts, also when its new value is NULL. A NULL used to
-                                                    # count as no key: the row tried to add the key again, which the dictionary refused.
-                                                    $uniqueHasMapping = $false
-                                                    $uniqueHasLookupValue = $uniqueSourceValue -isnot [System.DBNull] -and $null -ne $uniqueSourceValue -and $uniqueSourceValue -ne ""
-                                                    if ($columnMaskInfo.Deterministic -and $null -eq $columnMaskInfo.StaticValue -and $uniqueHasLookupValue) {
+                                                    if ($columnMaskInfo.Deterministic -and $null -eq $columnMaskInfo.StaticValue) {
                                                         try {
-                                                            # The key is written for the data type of the column, the same way as when it is
-                                                            # added and taken out again. It was written as varchar here and for the data type
-                                                            # when it was added: a true bit was looked up as True and added as 1, so the next
-                                                            # row with the same bit did not find it.
-                                                            $splatLookupValue = @{
-                                                                Value           = $uniqueSourceValue
-                                                                DataType        = $columnMaskInfo.ColumnType
-                                                                Nullable        = [bool]$columnMaskInfo.Nullable
-                                                                EnableException = $true
+                                                            $splatUniqueLookup = @{
+                                                                MaskColumn  = $columnMaskInfo
+                                                                SourceValue = $uniqueSourceValue
+                                                                UniqueIndex = $true
                                                             }
-                                                            $uniqueLookupValue = ConvertTo-DbaMaskingDictionaryValue @splatLookupValue
-                                                            if ($uniqueLookupValue.ErrorMessage) {
-                                                                throw "Could not convert the value. $($uniqueLookupValue.ErrorMessage)"
-                                                            }
-                                                            $uniqueLookupKey = $uniqueLookupValue.NewValue
-                                                            $query = "SELECT [NewValue] FROM dbo.DeterministicValues WHERE [ValueKey] = $uniqueLookupKey"
-                                                            $uniqueLookupResult = $server.Databases["tempdb"].Query($query)
-                                                            # The values of rows above and of other columns of this row are in the
-                                                            # dictionary already
-                                                            if ($null -ne $uniqueLookupResult) {
-                                                                $uniqueHasMapping = $true
-                                                                $uniqueMappedValue = $uniqueLookupResult.NewValue
-                                                                # A NULL comes back as DBNull, which Convert-DbaMaskingValue does not
-                                                                # take for NULL: for a bit it is no valid value
-                                                                if ($uniqueMappedValue -is [System.DBNull]) {
-                                                                    $uniqueMappedValue = $null
-                                                                }
-                                                            }
+                                                            $lookupRow = Get-MaskingDictionaryEntry @splatUniqueLookup
+                                                            $uniqueLookupKey = $lookupRow.Key
+                                                            $uniqueMappedValue = $lookupRow.NewValue
                                                         } catch {
-                                                            $splatStopLookup = @{
-                                                                Message     = "Something went wrong retrieving the deterministic values"
-                                                                ErrorRecord = $_
-                                                                Target      = $columnMaskInfo
-                                                                Continue    = $true
-                                                            }
-                                                            Stop-Function @splatStopLookup
+                                                            Stop-Function -Message "Could not look up a deterministic value for [$indexColumn]. SQL Server error $($_.Exception.GetBaseException().Number)."
+                                                            return
                                                         }
                                                     }
 
@@ -798,42 +1030,22 @@ function Invoke-DbaDbDataMasking {
                                                         # this column, to the copy and to the table.
                                                         $uniqueRowValue[$indexColumn] = $uniqueKeptValue
                                                         continue
-                                                    } elseif ($uniqueHasMapping) {
+                                                    } elseif ($null -ne $uniqueMappedValue) {
                                                         $newValue = $uniqueMappedValue
-                                                    } elseif ("$($columnMaskInfo.SubType)" -in "Shuffle", "KeepFormat") {
+                                                    } else {
                                                         # These rearrange or replace the characters of the value of this row, as in the masking
                                                         # of the rows below. A row without a value has nothing to work on and keeps what it
                                                         # has, NULL or an empty text: nothing is written for it, here and to the table. An
                                                         # empty text used to become NULL, which a unique index takes only once.
-                                                        if ("$uniqueSourceValue".Length -eq 0) {
+                                                        $splatGeneratorArgument = @{
+                                                            MaskColumn  = $columnMaskInfo
+                                                            SourceValue = $uniqueSourceValue
+                                                            UniqueIndex = $true
+                                                        }
+                                                        $newValueParams = Get-MaskingGeneratorArgument @splatGeneratorArgument
+                                                        if (-not $newValueParams) {
                                                             $uniqueRowValue[$indexColumn] = $uniqueKeptValue
                                                             continue
-                                                        }
-                                                        $newValueParams = @{
-                                                            RandomizerType    = "Random"
-                                                            RandomizerSubtype = $columnMaskInfo.SubType
-                                                            Value             = $uniqueSourceValue
-                                                            Locale            = $Locale
-                                                        }
-                                                    } elseif ($null -eq $columnMaskInfo.SubType) {
-                                                        $newValueParams = @{
-                                                            DataType        = $columnMaskInfo.ColumnType
-                                                            Min             = $min
-                                                            Max             = $max
-                                                            CharacterString = $charstring
-                                                            Format          = $columnMaskInfo.Format
-                                                            Locale          = $Locale
-                                                        }
-                                                    } else {
-                                                        $newValueParams = @{
-                                                            RandomizerType    = $columnMaskInfo.MaskingType
-                                                            RandomizerSubtype = $columnMaskInfo.SubType
-                                                            Min               = $min
-                                                            Max               = $max
-                                                            CharacterString   = $charstring
-                                                            Format            = $columnMaskInfo.Format
-                                                            Separator         = $columnMaskInfo.Separator
-                                                            Locale            = $Locale
                                                         }
                                                     }
 
@@ -847,81 +1059,48 @@ function Invoke-DbaDbDataMasking {
                                                     }
 
                                                     try {
-                                                        $splatInsertValue = @{
-                                                            Value           = $newValue
-                                                            DataType        = $columnMaskInfo.ColumnType
-                                                            Nullable        = [bool]$columnMaskInfo.Nullable
-                                                            EnableException = $true
-                                                        }
-                                                        $insertValue = Convert-DbaMaskingValue @splatInsertValue
-
-                                                        if ($insertValue.ErrorMessage) {
-                                                            $splatStopInsertValue = @{
-                                                                Message  = "Could not convert the value. $($insertValue.ErrorMessage)"
-                                                                Target   = $insertValue
-                                                                Continue = $true
-                                                            }
-                                                            Stop-Function @splatStopInsertValue
-                                                        }
+                                                        $insertValue = ConvertTo-MaskingSqlLiteral -MaskColumn $columnMaskInfo -Value $newValue
                                                     } catch {
-                                                        $splatStopInsertError = @{
-                                                            Message     = "Could not convert value"
-                                                            ErrorRecord = $_
-                                                            Target      = $newValue
-                                                            Continue    = $true
+                                                        # A value that cannot be written as the data type of the column, such as a text
+                                                        # without a date for a date column, fails this try like a value that the copy rejects:
+                                                        # a generated value is another one in the next try. The row is not written to the copy.
+                                                        $insertFailed = $true
+                                                        $insertError = $_
+                                                        $unwritableColumn = $columnMaskInfo
+                                                        if (-not $newValueParams -or $null -eq $newValue) {
+                                                            # A static value and a value from the dictionary are the same in the next try,
+                                                            # and a generator that returned nothing has warned about its reason
+                                                            $insertCanChange = $false
                                                         }
-                                                        Stop-Function @splatStopInsertError
+                                                        break
                                                     }
 
-                                                    $insertValues += "[$($indexColumn.Replace("]", "]]"))] = $($insertValue.NewValue)"
-                                                    $uniqueRowValue[$indexColumn] = $newValue
+                                                    $insertValues += "[$($indexColumn.Replace("]", "]]"))] = $insertValue"
+                                                    $uniqueRowValue[$indexColumn] = $insertValue
 
                                                     # A new value of a deterministic column waits for the dictionary once the copy has
                                                     # accepted the row, with the same key and value as in the masking of the rows below
-                                                    # It goes into the dictionary right away, so that another column of this row and the
-                                                    # rows further down find it with the comparison of SQL Server. A try that the copy does
-                                                    # not accept takes it out again, see below.
-                                                    # The key is the one that the look up used. The new value goes in as Unicode text as
-                                                    # well, so that the next row with this key gets the characters that this row got.
-                                                    if ($null -ne $uniqueLookupKey -and -not $uniqueHasMapping) {
+                                                    if ($null -ne $uniqueLookupKey -and $null -eq $uniqueMappedValue) {
                                                         try {
-                                                            $splatStoredValue = @{
-                                                                Value           = $newValue
-                                                                DataType        = $columnMaskInfo.ColumnType
-                                                                Nullable        = [bool]$columnMaskInfo.Nullable
-                                                                EnableException = $true
-                                                            }
-                                                            $uniqueStoredValue = ConvertTo-DbaMaskingDictionaryValue @splatStoredValue
-                                                            if ($uniqueStoredValue.ErrorMessage) {
-                                                                throw "Could not convert the value. $($uniqueStoredValue.ErrorMessage)"
-                                                            }
+                                                            $query = @"
+INSERT INTO [$pendingTableName] (ValueKey, NewValue, SourceRow)
+VALUES ($uniqueLookupKey, $insertValue, $i);
+"@
+                                                            $null = $pendingDictionaryDb.Query($query)
+                                                            $rowAddedMappings = $true
                                                         } catch {
-                                                            $splatStopPrevious = @{
-                                                                Message     = "Could not convert value"
-                                                                ErrorRecord = $_
-                                                                Target      = $columnMaskInfo
-                                                                Continue    = $true
-                                                            }
-                                                            Stop-Function @splatStopPrevious
-                                                        }
-
-                                                        # A value that the dictionary does not take stops the command before it updates the
-                                                        # table. It used to be added when the masking was confirmed, with a warning for one
-                                                        # that the dictionary refused, and the table was updated all the same: the rows got a
-                                                        # value that the dictionary did not have, and a later run gave them another one. Only
-                                                        # the number of the error is passed on: its message can name the value of a row.
-                                                        try {
-                                                            $query = "INSERT INTO dbo.DeterministicValues (ValueKey, NewValue) VALUES ($uniqueLookupKey, $($uniqueStoredValue.NewValue));"
-                                                            $null = $server.Databases["tempdb"].Query($query)
-                                                            $uniqueTryKeys[$uniqueLookupKey] = $true
-                                                        } catch {
-                                                            Stop-Function -Message "Could not save a deterministic value of [$($tableobject.Schema)].[$($tableobject.Name)]. SQL Server error $($_.Exception.GetBaseException().Number). Stopping..." -Target $tableobject
+                                                            # The old rule allowed an update that could not be reproduced.
+                                                            # A mapping can be too long for the dictionary even when the row fits
+                                                            # its index. Report only the accepted attempt and keep its update.
+                                                            # Stop before updating the table and keep the source value out of the warning.
+                                                            $stageError = $PSItem.Exception.GetBaseException().Number
+                                                            Stop-Function -Message "Could not save a deterministic value for [$indexColumn] in [$($tableobject.Schema)].[$($tableobject.Name)]. SQL Server error $stageError." -Target $tableobject
                                                             return
                                                         }
                                                     }
                                                 }
 
-                                                if ($insertValues.Count -ge 1) {
+                                                if (-not $insertFailed -and $insertValues.Count -ge 1) {
                                                     # Join all the values to the insert query
                                                     $insertValueList = $insertValues -join ", "
                                                     $insertQuery = "UPDATE [$($indexToTable.TempTableName)] SET $insertValueList WHERE [$($indexToTable.RowNumberColumn)] = $($data[$i].$identityColumn);"
@@ -937,19 +1116,18 @@ function Invoke-DbaDbDataMasking {
                                                         Write-Message -Level Verbose -Message "Could not insert value"
                                                         $insertFailed = $true
                                                         $insertError = $_
-                                                        $retryCount++
                                                     }
                                                 }
 
-                                                # The copy did not accept the row, so the dictionary forgets the values of this try.
-                                                # The key is the literal that the look up and the insert used.
-                                                if ($insertFailed -and $uniqueTryKeys.Count -ge 1) {
-                                                    try {
-                                                        $query = ($uniqueTryKeys.Keys | ForEach-Object { "DELETE FROM dbo.DeterministicValues WHERE [ValueKey] = $PSItem;" }) -join [System.Environment]::NewLine
-                                                        $null = $server.Databases["tempdb"].Query($query)
-                                                    } catch {
-                                                        Stop-Function -Message "Could not take a deterministic value of [$($tableobject.Schema)].[$($tableobject.Name)] out of the dictionary. SQL Server error $($_.Exception.GetBaseException().Number). Stopping..." -Target $tableobject
-                                                        return
+                                                if ($insertFailed) {
+                                                    $retryCount++
+                                                    if ($rowAddedMappings) {
+                                                        try {
+                                                            $null = $uniqueStagingContext.ExecuteWithResults("DELETE FROM [$pendingTableName] WHERE SourceRow = $i;")
+                                                        } catch {
+                                                            Stop-Function -Message "Could not discard deterministic values for the rejected row. SQL Server error $($_.Exception.GetBaseException().Number)."
+                                                            return
+                                                        }
                                                     }
                                                 }
                                                 # A row that only has static values and values from the dictionary is the same in every
@@ -960,12 +1138,16 @@ function Invoke-DbaDbDataMasking {
                                                 # The message of SQL Server is not passed on: for a duplicate it names the value, which can
                                                 # be one that another row still has. Its number says what went wrong, 2601 is a duplicate.
                                                 $stopMessage = "Could not create a unique row after $retryCount tries. Stopping..."
-                                                $insertErrorNumber = $insertError.Exception.GetBaseException().Number
-                                                if ($insertErrorNumber) {
-                                                    $stopMessage = "$stopMessage The last try failed with SQL Server error $insertErrorNumber."
+                                                if ($unwritableColumn) {
+                                                    $stopMessage = "$stopMessage The last value for [$($unwritableColumn.Name)] could not be written as $($unwritableColumn.ColumnType)."
+                                                } else {
+                                                    $insertErrorNumber = $insertError.Exception.GetBaseException().Number
+                                                    if ($insertErrorNumber) {
+                                                        $stopMessage = "$stopMessage The last try failed with SQL Server error $insertErrorNumber."
+                                                    }
                                                 }
                                                 if (-not $insertCanChange) {
-                                                    $stopMessage = "$stopMessage The row only has static values and values from the dictionary, which another try does not change."
+                                                    $stopMessage = "$stopMessage Another try cannot change the row's static values or values from the dictionary."
                                                 }
                                                 Stop-Function -Message $stopMessage -Target $tableobject
                                                 return
@@ -973,11 +1155,6 @@ function Invoke-DbaDbDataMasking {
 
                                             # The copy has accepted the row, so the new values of its deterministic columns wait for the
                                             # dictionary from here on
-                                            # They are in the dictionary already and stay there when the masking is confirmed
-                                            foreach ($uniqueTryKey in $uniqueTryKeys.Keys) {
-                                                $uniqueStoredKeys[$uniqueTryKey] = $true
-                                            }
-
                                             # A column that is missing here got no value, which was warned about above. Its row keeps
                                             # the value that it has.
                                             $uniqueRowValues[$i] = $uniqueRowValue
@@ -994,53 +1171,22 @@ function Invoke-DbaDbDataMasking {
 
                             #endregion unique indexes
 
-                            $tablecolumns = $tableobject.Columns
-
-                            if ($Column) {
-                                $tablecolumns = $tablecolumns | Where-Object { $_.Name -in $Column }
-                            }
-
-                            if ($ExcludeColumn) {
-                                if ([string]$uniqueIndex.Columns -match ($ExcludeColumn -join "|")) {
-                                    Stop-Function -Message "Column present in -ExcludeColumn cannot be excluded because it's part of an unique index" -Target $ExcludeColumn -Continue
-                                }
-
-                                $tablecolumns = $tablecolumns | Where-Object { $_.Name -notin $ExcludeColumn }
-                            }
-
-                            if (-not $tablecolumns) {
-                                Write-Message -Level Verbose "No columns to process in [$($dbName)].[$($tableobject.Schema)].[$($tableobject.Name)], moving on"
-                                continue
-                            }
-
-                            # Figure out if the columns has actions
-                            $columnsWithActions = @()
-                            $columnsWithActions += $tableobject.Columns | Where-Object { $null -ne $_.Action }
-
-                            # Figure out if the columns has composites
-                            $columnsWithComposites = @()
-                            $columnsWithComposites += $tableobject.Columns | Where-Object { $null -ne $_.Composite }
-
-                            # Check for both special actions
-                            if (($columnsWithComposites.Count -ge 1) -and ($columnsWithActions.Count -ge 1)) {
-                                Stop-Function -Message "You cannot use both composites and actions" -Target $tableobject -Continue
-                            }
-
-                            # Filter out columns with actions or composites for separate processing
-                            $standardColumns = $tablecolumns | Where-Object {
-                                ($_.Name -notin $columnsWithActions.Name) -and
-                                ($_.Name -notin $columnsWithComposites.Name)
-                            }
-
                             if ($Pscmdlet.ShouldProcess($instance, "Masking $($data.Count) row(s) for column [$($tablecolumns.Name -join ', ')] in $($dbName).$($tableobject.Schema).$($tableobject.Name)")) {
+                                $nullmod += [long]$data.Count * $nullColumnOffsets.Count
                                 $totalBatches = [System.Math]::Ceiling($data.Count / $BatchSize)
-                                [bool]$maskingErrorFlag = $false
 
                                 # The masking of the table is confirmed, so the dictionary takes the new values that were prepared
                                 # for the deterministic columns of its unique indexes. The loop over the rows does this for every
                                 # other column. Only the number of an error is passed on: its message can name the value of a row.
-                                # The preparation added them already, so they only have to stay.
-                                $uniqueKeysConfirmed = $true
+                                if ($pendingTableName) {
+                                    try {
+                                        $query = "INSERT INTO tempdb.dbo.DeterministicValues (ValueKey, NewValue) SELECT ValueKey, NewValue FROM [$pendingTableName];"
+                                        $null = $uniqueStagingContext.ExecuteWithResults($query)
+                                    } catch {
+                                        Stop-Function -Message "Could not save deterministic values of [$($tableobject.Schema)].[$($tableobject.Name)]. SQL Server error $($_.Exception.GetBaseException().Number)."
+                                        return
+                                    }
+                                }
 
                                 # OPTIMIZED SECTION: Process rows in batches, updating all columns for each row at once
                                 $batchNr = 0
@@ -1071,25 +1217,13 @@ function Invoke-DbaDbDataMasking {
                                         # Process all standard columns for this row
                                         foreach ($columnobject in $standardColumns) {
                                             $newValue = $null
-                                            $valueIsPrepared = $false
-                                            # Whether the dictionary has a key for the value of this column in this row. The result
-                                            # of the look up used to be kept from one column to the next, and the decision to add a
-                                            # key could read the result of another column.
-                                            $lookupFound = $false
+                                            $lookupKey = $null
+                                            $lookupResult = $null
 
-                                            # Handle static values
-                                            if ($null -ne $columnobject.StaticValue) {
-                                                $newValue = $columnobject.StaticValue
-
-                                                if ($null -eq $newValue -and -not $columnobject.Nullable) {
-                                                    Write-Message -Message "Column '$($columnobject.Name)' static value cannot be null when column is set not to be nullable." -Level Warning
-                                                    continue
-                                                }
-                                            }
                                             # The value of a column of a unique index was prepared above and is used as it is, also
                                             # when it is no value. This comes before the checks below: a row that they took was given
                                             # a newly generated value, which nothing had checked against the unique index.
-                                            elseif ($tableobject.HasUniqueIndex -and $columnobject.Name -in $uniqueValueColumns) {
+                                            if ($columnobject.Name -in $uniqueValueColumns) {
                                                 # Get value from unique data table
                                                 if (-not $uniqueRowValues[$rowIndex].ContainsKey($columnobject.Name)) {
                                                     # No value could be prepared for this row, which was warned about above. The row
@@ -1103,157 +1237,42 @@ function Invoke-DbaDbDataMasking {
                                                     # The row keeps the value that it has
                                                     continue
                                                 }
-                                                $valueIsPrepared = $true
+                                                $updates += "[$($columnobject.Name.Replace("]", "]]"))] = $newValue"
+                                                continue
                                             }
+
                                             # Check for various conditions to determine the new value
-                                            elseif ($columnobject.KeepNull -and $columnobject.Nullable -and
-                                                (($row.($columnobject.Name)).GetType().Name -eq 'DBNull') -or
-                                                ($row.($columnobject.Name) -eq '')) {
-                                                $newValue = $null
-                                            } elseif (-not $columnobject.KeepNull -and $columnobject.Nullable -and
-                                                (($nullmod++) % $ModulusFactor -eq 0)) {
-                                                $newValue = $null
-                                            } elseif ($columnobject.Deterministic) {
-                                                # Check for deterministic value
-                                                if (($null -ne $row.($columnobject.Name)) -and ($row.($columnobject.Name) -ne '')) {
-                                                    try {
-                                                        # The key is written for the data type of the column, as when it is added below
-                                                        # and in the preparation of the unique indexes. It was written as varchar here,
-                                                        # so a true bit was looked up as True and a date in the format of the culture,
-                                                        # while the dictionary had 1 and an invariant date.
-                                                        $lookupValue = ConvertTo-DbaMaskingDictionaryValue -Value $row.($columnobject.Name) -DataType $columnobject.ColumnType -Nullable:$columnobject.Nullable -EnableException
+                                            $writePeriodicNull = Test-MaskingPeriodicNull -ColumnName $columnobject.Name -RowIndex $rowIndex
+                                            if ($null -eq $columnobject.StaticValue -and $columnobject.KeepNull -and $columnobject.Nullable -and $row.($columnobject.Name) -is [DBNull]) {
+                                                continue
+                                            }
 
-                                                        # The value of this look up, not $convertedValue: that one belongs to the column before
-                                                        if ($lookupValue.ErrorMessage) {
-                                                            $maskingErrorFlag = $true
-                                                            Stop-Function "Could not convert the value. $($lookupValue.ErrorMessage)" -Target $lookupValue -continue
-                                                        }
-                                                    } catch {
-                                                        Stop-Function -Message "Could not convert value" -ErrorRecord $_ -Target $row.($columnobject.Name) -continue
+                                            # Check for deterministic value
+                                            if ($columnobject.Deterministic -and -not $writePeriodicNull) {
+                                                try {
+                                                    $lookupResult = Get-MaskingDictionaryEntry -MaskColumn $columnobject -SourceValue $row.($columnobject.Name)
+                                                    $lookupKey = $lookupResult.Key
+                                                    $newValue = $lookupResult.NewValue
+                                                } catch {
+                                                    $maskingErrorFlag = $true
+                                                    $splatStopLookup = @{
+                                                        Message  = "Could not look up a deterministic value for [$($columnobject.Name)]."
+                                                        Target   = $columnobject
+                                                        Continue = $true
                                                     }
-
-                                                    $query = "SELECT [NewValue] FROM dbo.DeterministicValues WHERE [ValueKey] = $($lookupValue.NewValue)"
-
-                                                    try {
-                                                        $lookupResult = $null
-                                                        $lookupResult = $server.Databases["tempdb"].Query($query)
-
-                                                        # A key whose new value is NULL counts as well. It used to count as no key,
-                                                        # and the row tried to add the key again.
-                                                        if ($null -ne $lookupResult) {
-                                                            $lookupFound = $true
-                                                            $newValue = $lookupResult.NewValue
-                                                            # A NULL comes back as DBNull, which Convert-DbaMaskingValue does not take
-                                                            # for NULL
-                                                            if ($newValue -is [System.DBNull]) {
-                                                                $newValue = $null
-                                                            }
-                                                        }
-                                                    } catch {
-                                                        Stop-Function -Message "Something went wrong retrieving the deterministic values" -Target $query -ErrorRecord $_ -continue
-                                                    }
+                                                    Stop-Function @splatStopLookup
                                                 }
+                                            }
+
+                                            # Handle static values
+                                            if ($null -ne $columnobject.StaticValue) {
+                                                $newValue = $columnobject.StaticValue
                                             }
 
                                             # If we haven't determined a value yet, generate one
-                                            # Not for a key that the dictionary has with NULL: that NULL is the new value
-                                            if ($null -eq $newValue -and $null -eq $columnobject.StaticValue -and -not $valueIsPrepared -and -not $lookupFound) {
-                                                # make sure min is good
-                                                if ($columnobject.MinValue) {
-                                                    $min = $columnobject.MinValue
-                                                } else {
-                                                    if ($columnobject.CharacterString) {
-                                                        $min = 1
-                                                    } else {
-                                                        $min = 0
-                                                    }
-                                                }
-
-                                                # make sure max is good
-                                                if ($MaxValue) {
-                                                    if ($columnobject.MaxValue -le $MaxValue) {
-                                                        $max = $columnobject.MaxValue
-                                                    } else {
-                                                        $max = $MaxValue
-                                                    }
-                                                } else {
-                                                    $max = $columnobject.MaxValue
-                                                }
-
-                                                if (-not $columnobject.MaxValue -and -not (Test-Bound -ParameterName MaxValue)) {
-                                                    $max = 10
-                                                }
-
-                                                if ((-not $columnobject.MinValue -or -not $columnobject.MaxValue) -and ($columnobject.ColumnType -match 'date')) {
-                                                    if (-not $columnobject.MinValue) {
-                                                        $min = (Get-Date).AddDays(-365)
-                                                    }
-                                                    if (-not $columnobject.MaxValue) {
-                                                        $max = (Get-Date).AddDays(365)
-                                                    }
-                                                }
-
-                                                if ($columnobject.CharacterString) {
-                                                    $charstring = $columnobject.CharacterString
-                                                } else {
-                                                    $charstring = $CharacterString
-                                                }
-
-                                                # Setup the new value parameters
-                                                $newValueParams = $null
-
-                                                # A row without a value has nothing to shuffle and keeps what it has, NULL or an
-                                                # empty text: nothing is written for this column. It used to be given no value,
-                                                # which is written as NULL, with two warnings for a column that takes no NULL.
-                                                $shuffleWithoutValue = ("$($columnobject.SubType)" -in "KeepFormat", "Shuffle", "String", "String2") -and ("$($row.$($columnobject.Name))".Length -eq 0)
-
-                                                if ($null -eq $columnobject.SubType) {
-                                                    $newValueParams = @{
-                                                        DataType        = $columnobject.ColumnType
-                                                        Min             = $min
-                                                        Max             = $max
-                                                        CharacterString = $charstring
-                                                        Format          = $columnobject.Format
-                                                        Locale          = $Locale
-                                                    }
-                                                } elseif ($columnobject.SubType.ToLowerInvariant() -eq "keepformat") {
-                                                    # Replaces the digits and the letters of the value of this row
-                                                    $newValueParams = @{
-                                                        RandomizerType    = "Random"
-                                                        RandomizerSubtype = "KeepFormat"
-                                                        Value             = ($row.$($columnobject.Name))
-                                                        Locale            = $Locale
-                                                    }
-                                                } elseif ($columnobject.SubType.ToLowerInvariant() -in 'shuffle', 'string2', 'string') {
-                                                    if ($columnobject.ColumnType -in 'bigint', 'char', 'int', 'nchar', 'nvarchar', 'smallint', 'tinyint', 'varchar') {
-                                                        $newValueParams = @{
-                                                            RandomizerType    = "Random"
-                                                            RandomizerSubtype = "Shuffle"
-                                                            Value             = ($row.$($columnobject.Name))
-                                                            Locale            = $Locale
-                                                        }
-                                                    } elseif ($columnobject.ColumnType -in 'decimal', 'numeric', 'float', 'money', 'smallmoney', 'real') {
-                                                        $newValueParams = @{
-                                                            RandomizerType    = "Random"
-                                                            RandomizerSubtype = "Shuffle"
-                                                            Value             = ($row.$($columnobject.Name))
-                                                            Locale            = $Locale
-                                                        }
-                                                    }
-                                                } else {
-                                                    $newValueParams = @{
-                                                        RandomizerType    = $columnobject.MaskingType
-                                                        RandomizerSubtype = $columnobject.SubType
-                                                        Min               = $min
-                                                        Max               = $max
-                                                        CharacterString   = $charstring
-                                                        Format            = $columnobject.Format
-                                                        Separator         = $columnobject.Separator
-                                                        Locale            = $Locale
-                                                    }
-                                                }
-
-                                                if ($shuffleWithoutValue) {
+                                            if ($null -eq $newValue -and -not $writePeriodicNull -and $null -eq $columnobject.StaticValue) {
+                                                $newValueParams = Get-MaskingGeneratorArgument -MaskColumn $columnobject -SourceValue $row.($columnobject.Name)
+                                                if (-not $newValueParams) {
                                                     continue
                                                 }
 
@@ -1271,50 +1290,40 @@ function Invoke-DbaDbDataMasking {
                                                 # Not for a static value and not for a value that was checked against a unique index:
                                                 # both are written as they are. An amount of 0 counts as empty here, and the static
                                                 # value of such a row used to be replaced by 0.00.
-                                                if ($row.($columnobject.Name) -eq "" -and $columnobject.ColumnType -in "decimal" -and -not $valueIsPrepared -and $null -eq $columnobject.StaticValue) {
+                                                if ($row.($columnobject.Name) -eq "" -and $columnobject.ColumnType -in "decimal" -and -not $writePeriodicNull -and $null -eq $columnobject.StaticValue) {
                                                     $newvalue = "0.00"
                                                 }
-                                                $convertedValue = Convert-DbaMaskingValue -Value $newValue -DataType $columnobject.ColumnType -Nullable:$columnobject.Nullable -EnableException
-
-                                                if ($convertedValue.ErrorMessage) {
-                                                    $maskingErrorFlag = $true
-                                                    Stop-Function "Could not convert the value. $($convertedValue.ErrorMessage)" -Target $convertedValue -continue
-                                                }
+                                                $convertedValue = ConvertTo-MaskingSqlLiteral -MaskColumn $columnobject -Value $newValue
                                             } catch {
-                                                Stop-Function -Message "Could not convert value" -ErrorRecord $_ -Target $newValue -continue
+                                                $maskingErrorFlag = $true
+                                                $splatStopConvert = @{
+                                                    Message  = "Could not convert the masking value for [$($columnobject.Name)]."
+                                                    Target   = $columnobject
+                                                    Continue = $true
+                                                }
+                                                Stop-Function @splatStopConvert
                                             }
 
                                             # Add to the updates
-                                            $updates += "[$($columnobject.Name)] = $($convertedValue.NewValue)"
+                                            # Before the dictionary takes the value: a row is also masked when the dictionary
+                                            # refuses its key, such as one of more than 900 bytes
+                                            $updates += "[$($columnobject.Name.Replace("]", "]]"))] = $convertedValue"
 
                                             # Handle deterministic values storage
                                             # Not for a value that was checked against a unique index: the dictionary was read and
                                             # written for it when it was prepared
-                                            if ($columnobject.Deterministic -and -not $valueIsPrepared -and ($null -ne $row.($columnobject.Name)) -and
-                                                ($row.($columnobject.Name) -ne "") -and -not $lookupFound) {
+                                            if ($lookupKey -and $null -eq $lookupResult.NewValue) {
                                                 try {
-                                                    # The key is written as in the look up above and the new value as Unicode text, so that
-                                                    # the next row with this key finds it and gets the characters that this row got. Both
-                                                    # went in as text that is not Unicode, which tempdb read with its own code page.
-                                                    $previous = ConvertTo-DbaMaskingDictionaryValue -Value $row.($columnobject.Name) -DataType $columnobject.ColumnType -Nullable:$columnobject.Nullable -EnableException
-                                                    $storedValue = ConvertTo-DbaMaskingDictionaryValue -Value $newValue -DataType $columnobject.ColumnType -Nullable:$columnobject.Nullable -EnableException
-
-                                                    if ($convertedValue.ErrorMessage) {
-                                                        $maskingErrorFlag = $true
-                                                        Stop-Function "Could not convert the value. $($convertedValue.ErrorMessage)" -Target $convertedValue
-                                                        continue
-                                                    }
-                                                    foreach ($dictionaryValue in $previous, $storedValue) {
-                                                        if ($dictionaryValue.ErrorMessage) {
-                                                            throw "Could not convert the value. $($dictionaryValue.ErrorMessage)"
-                                                        }
-                                                    }
-
-                                                    $query = "INSERT INTO dbo.DeterministicValues (ValueKey, NewValue) VALUES ($($previous.NewValue), $($storedValue.NewValue));"
+                                                    $query = "INSERT INTO dbo.DeterministicValues (ValueKey, NewValue) VALUES ($lookupKey, $convertedValue);"
                                                     $null = $server.Databases["tempdb"].Query($query)
                                                 } catch {
-                                                    Stop-Function -Message "Could not save deterministic value.`n$_" -Target $query -ErrorRecord $_
-                                                    continue
+                                                    $maskingErrorFlag = $true
+                                                    $splatStopSave = @{
+                                                        Message  = "Could not save a deterministic value for [$($columnobject.Name)]. SQL Server error $($_.Exception.GetBaseException().Number)."
+                                                        Target   = $columnobject
+                                                        Continue = $true
+                                                    }
+                                                    Stop-Function @splatStopSave
                                                 }
                                             }
                                         }
@@ -1492,32 +1501,8 @@ function Invoke-DbaDbDataMasking {
                                                 $compositeItems += "'$($columnComposite.Value)'"
                                             } elseif ($columnComposite.Type -in $supportedFakerMaskingTypes) {
                                                 try {
-                                                    $newValue = $null
-
-                                                    if ($columnobject.SubType -in $supportedDataTypes) {
-                                                        $newValueParams = @{
-                                                            DataType        = $columnobject.SubType
-                                                            CharacterString = $charstring
-                                                            Min             = $columnComposite.Min
-                                                            Max             = $columnComposite.Max
-                                                            Locale          = $Locale
-                                                        }
-
-                                                        $newValue = Get-DbaRandomizedValue @newValueParams
-                                                    } else {
-                                                        $newValueParams = @{
-                                                            RandomizerType    = $columnobject.MaskingType
-                                                            RandomizerSubtype = $columnobject.SubType
-                                                            Min               = $min
-                                                            Max               = $max
-                                                            CharacterString   = $charstring
-                                                            Format            = $columnobject.Format
-                                                            Separator         = $columnobject.Separator
-                                                            Locale            = $Locale
-                                                        }
-
-                                                        $newValue = Get-DbaRandomizedValue @newValueParams
-                                                    }
+                                                    $splatCompositeValue = Get-MaskingGeneratorArgument -MaskColumn $columnObject -CompositeItem $columnComposite
+                                                    $newValue = Get-DbaRandomizedValue @splatCompositeValue
                                                 } catch {
                                                     Stop-Function -Message "Failure" -Target $faker -Continue -ErrorRecord $_
                                                 }
@@ -1609,20 +1594,6 @@ function Invoke-DbaDbDataMasking {
                                 }
                             }
 
-                            # A table that was declined or that stopped before its masking takes the new values of its unique
-                            # indexes out of the dictionary again, in batches of $BatchSize statements
-                            if (-not $uniqueKeysConfirmed -and $uniqueStoredKeys.Count -ge 1) {
-                                try {
-                                    $uniqueForgetQueries = @($uniqueStoredKeys.Keys | ForEach-Object { "DELETE FROM dbo.DeterministicValues WHERE [ValueKey] = $PSItem;" })
-                                    for ($forgetStart = 0; $forgetStart -lt $uniqueForgetQueries.Count; $forgetStart += $BatchSize) {
-                                        $forgetEnd = [System.Math]::Min($forgetStart + $BatchSize - 1, $uniqueForgetQueries.Count - 1)
-                                        $null = $server.Databases["tempdb"].Query(($uniqueForgetQueries[$forgetStart .. $forgetEnd] -join [System.Environment]::NewLine))
-                                    }
-                                } catch {
-                                    Write-Message -Level Warning -Message "Could not take the deterministic values of [$($tableobject.Schema)].[$($tableobject.Name)] out of the dictionary" -Target $tableobject
-                                }
-                            }
-
                             # Cleanup
                             if ($uniqueStagingServer) {
                                 Write-Message -Message "Cleaning up unique temporary table '$uniqueDataTableName'" -Level verbose
@@ -1633,6 +1604,9 @@ function Invoke-DbaDbDataMasking {
                                     } elseif ($uniqueDataTableName) {
                                         # The connection is one of the caller and stays open
                                         $query = "IF OBJECT_ID(N'tempdb..[$uniqueDataTableName]') IS NOT NULL DROP TABLE [$uniqueDataTableName];"
+                                        if ($pendingTableName) {
+                                            $query += " IF OBJECT_ID(N'tempdb..[$pendingTableName]') IS NOT NULL DROP TABLE [$pendingTableName];"
+                                        }
                                         $null = $uniqueStagingContext.ExecuteWithResults($query)
                                     }
                                 } catch {
@@ -1658,17 +1632,26 @@ function Invoke-DbaDbDataMasking {
                                     $null = New-Item -Path $DictionaryExportPath -ItemType Directory
                                 }
 
+                                # Setup the file paths
+                                $filenamepart = $server.Name.Replace('\', '$').Replace('TCP:', '').Replace(',', '.')
+                                $dictionaryFileName = "$DictionaryExportPath\$($filenamepart).$($db.Name).Dictionary.csv"
+
                                 # Of course with Linux we need to change the slashes
                                 if (-not $script:isWindows) {
                                     $dictionaryFileName = $dictionaryFileName.Replace("\", "/")
                                 }
 
-                                # Setup the file paths
-                                $filenamepart = $server.Name.Replace('\', '$').Replace('TCP:', '').Replace(',', '.')
-                                $dictionaryFileName = "$DictionaryExportPath\$($filenamepart).$($db.Name).Dictionary.csv"
-
                                 # Export dictionary
-                                $null = $dictResult | Export-Csv -Path $dictionaryFileName -NoTypeInformation
+                                # As UTF-8, which Import-DbaCsv reads by default: Windows PowerShell writes ASCII
+                                # otherwise, and a new value with a letter outside of it came back as a question mark
+                                $splatExport = @{
+                                    Path     = $dictionaryFileName
+                                    Encoding = "UTF8"
+                                }
+                                if ($PSVersionTable.PSVersion.Major -lt 6) {
+                                    $splatExport.NoTypeInformation = $true
+                                }
+                                $null = $dictResult | Export-Csv @splatExport
 
                                 Get-ChildItem -Path $dictionaryFileName
                             } else {

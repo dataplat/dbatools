@@ -11,7 +11,7 @@
     RootModule         = 'dbatools.psm1'
 
     # Version number of this module.
-    ModuleVersion      = '2.9.2'
+    ModuleVersion      = '2.9.3'
 
     # ID used to uniquely identify this module
     GUID               = '9d139310-ce45-41ce-8e8b-d76335aa1789'
@@ -59,6 +59,7 @@
         'Set-DbatoolsInsecureConnection',
         'Get-DbaDbServiceBrokerQueue',
         'New-DbaLinkedServer',
+        "New-DbaLocalDbInstance",
         'Add-DbaAgDatabase',
         'Add-DbaAgListener',
         'Add-DbaAgReplica',
@@ -327,6 +328,7 @@
         'Get-DbaLastGoodCheckDb',
         'Get-DbaLatchStatistic',
         'Get-DbaLinkedServer',
+        'Get-DbaLocalDbInstance',
         'Get-DbaLocaleSetting',
         'Get-DbaLogin',
         'Get-DbaMaintenanceSolutionLog',
@@ -441,6 +443,7 @@
         'Install-DbaDarlingData',
         'Install-DbaFirstResponderKit',
         'Install-DbaInstance',
+        "Install-DbaLocalDb",
         'Install-DbaMaintenanceSolution',
         'Install-DbaMultiTool',
         'Install-DbaParquet',
@@ -587,6 +590,7 @@
         'Remove-DbaEndpoint',
         'Remove-DbaFirewallRule',
         'Remove-DbaLinkedServer',
+        "Remove-DbaLocalDbInstance",
         'Remove-DbaLogin',
         'Remove-DbaNetworkCertificate',
         'Remove-DbaPfDataCollectorCounter',
@@ -666,6 +670,7 @@
         'Start-DbaAgentJob',
         "Start-DbaAzMigration",
         'Start-DbaEndpoint',
+        "Start-DbaLocalDbInstance",
         'Start-DbaMigration',
         'Start-DbaPfDataCollectorSet',
         'Start-DbaService',
@@ -674,6 +679,7 @@
         'Stop-DbaAgentJob',
         'Stop-DbaEndpoint',
         'Stop-DbaExternalProcess',
+        "Stop-DbaLocalDbInstance",
         'Stop-DbaPfDataCollectorSet',
         'Stop-DbaProcess',
         'Stop-DbaService',
