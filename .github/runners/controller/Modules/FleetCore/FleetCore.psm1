@@ -829,7 +829,13 @@ function Write-FleetVmRemoval {
             $onlineObservedMin = [int]($onlineObserved - $registered).TotalMinutes
         }
     }
-    $servedJob = ($null -ne $Vm.tags) -and ($null -ne $Vm.tags.registeredAt) -and (-not $runner)
+    # The registration tag can be absent even after a successful job.
+    # Keep missing evidence distinct from a runner still registered at removal.
+    $servedJob = if ($Vm.tags -and $Vm.tags.registeredAt) {
+        -not $Runner
+    } else {
+        "Unknown"
+    }
     Write-Host "FLEETSTAT vm=$($Vm.name) pool=$(Get-VmPool -Vm $Vm) createdAt=$($Vm.created) ageMin=$(Get-VmAgeMinutes -Vm $Vm) bootMin=$bootMin onlineObservedMin=$onlineObservedMin servedJob=$servedJob reason=$Reason"
 }
 
@@ -940,20 +946,48 @@ function Get-FleetGitHubItem {
     # A missing page must never look like an empty queue. Refuse moving or
     # truncated listings, including GitHub's 1,000-result filtered search limit.
     $separator = if ($Path.Contains("?")) { "&" } else { "?" }
-    $listing = @{
+    $splatListing = @{
         Collection = $Collection
         PageSize   = $PageSize
-        Total      = $null
-        Items      = [ordered]@{}
+        ReadPage   = {
+            param($Page)
+            $pagePath = "$Path${separator}per_page=$PageSize&page=$Page"
+            Invoke-GhJson -Path $pagePath -Operation "read $Collection page $Page"
+        }
     }
-    $page = 1
-    do {
-        $pagePath = "$Path${separator}per_page=$PageSize&page=$page"
-        $response = Invoke-GhJson -Path $pagePath -Operation "read $Collection page $page"
-        Add-FleetGitHubPage -Listing $listing -Response $response
-        $page++
-    } while ($listing.Items.Count -lt $listing.Total)
-    $listing.Items.Values
+    Read-FleetGitHubListing @splatListing
+}
+
+function Read-FleetGitHubListing {
+    param($Collection, $PageSize, [scriptblock]$ReadPage)
+
+    foreach ($attempt in 1..2) {
+        $listing = @{
+            Collection = $Collection
+            PageSize   = $PageSize
+            Total      = $null
+            Items      = [ordered]@{}
+        }
+        for ($page = 1; ; $page++) {
+            # Transport failures already have their own retry budget.
+            $response = & $ReadPage $page
+            try {
+                Add-FleetGitHubPage -Listing $listing -Response $response
+            } catch [TransientFleetException] {
+                if ($Collection -ne "workflow_runs" -or $attempt -eq 2) {
+                    throw
+                }
+                # Status counts can change while GitHub builds the response.
+                # Discard every page, including any items added before the error.
+                Write-Warning "$($PSItem.Exception.Message). Retrying workflow runs from page one."
+                Start-Sleep -Seconds 1
+                break
+            }
+            if ($listing.Items.Count -eq $listing.Total) {
+                return $listing.Items.Values
+            }
+        }
+    }
 }
 
 function Get-ReleasedCiJob {

@@ -734,6 +734,31 @@ Describe "Azure operation completion" -Tag UnitTests {
     }
 }
 
+Describe "Fleet removal telemetry" -Tag UnitTests {
+    It "distinguishes missing registration evidence from a registered runner" {
+        InModuleScope FleetCore {
+            $splatReport = @{
+                Vm     = @{
+                    name    = "vm-1"
+                    created = [DateTimeOffset]::UtcNow.AddMinutes(-13).ToString("o")
+                    tags    = @{ runnerPool = "potatoqualitee" }
+                }
+                Runner = $null
+                Reason = "pool potatoqualitee is 3 above desired capacity"
+            }
+            $report = Write-FleetVmRemoval @splatReport 6>&1
+            "$report" | Should -Match "servedJob=Unknown reason=pool potatoqualitee"
+
+            $splatReport.Vm.tags.registeredAt = [DateTimeOffset]::UtcNow.AddMinutes(-10).ToString("o")
+            $report = Write-FleetVmRemoval @splatReport 6>&1
+            "$report" | Should -Match "servedJob=True "
+            $splatReport.Runner = @{ name = "vm-1" }
+            $report = Write-FleetVmRemoval @splatReport 6>&1
+            "$report" | Should -Match "servedJob=False "
+        }
+    }
+}
+
 Describe "GitHub inventory page validation" -Tag UnitTests {
     BeforeEach {
         InModuleScope FleetCore {
@@ -796,6 +821,39 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
         }
     }
 
+    It "discards a short workflow listing and starts over with the complete GitHub response" {
+        InModuleScope FleetCore {
+            # Ask GitHub itself for a short page. Bound the search to recent
+            # successful pushes so the result fits below the API search limit.
+            $path = "repos/dataplat/dbatools/actions/workflows/ci-azure.yml/runs?event=push&status=success"
+            $recent = Invoke-GhJson -Path "$path&per_page=2" -Operation "read recent CI pushes"
+            @($recent.workflow_runs).Count | Should -Be 2
+            $since = ([DateTimeOffset]$recent.workflow_runs[1].created_at).ToString("yyyy-MM-dd")
+            $query = "$path&created=%3E%3D$since"
+            $sizes = New-Object -TypeName System.Collections.Queue
+            $sizes.Enqueue(1)
+            $sizes.Enqueue(100)
+            $splatRead = @{
+                Collection = "workflow_runs"
+                PageSize   = 100
+                ReadPage   = {
+                    param($Page)
+                    Invoke-GhJson -Path "$query&per_page=$($sizes.Dequeue())&page=$Page" -Operation "read CI pushes"
+                }
+            }
+            $runs = @(Read-FleetGitHubListing @splatRead)
+            @($runs).Count | Should -BeGreaterOrEqual 2
+            $runs.id | Should -Contain $recent.workflow_runs[0].id
+            $runs.id | Should -Contain $recent.workflow_runs[1].id
+            @($runs.id | Sort-Object -Unique).Count | Should -Be $runs.Count
+
+            $sizes.Enqueue(1)
+            $sizes.Enqueue(1)
+            { Read-FleetGitHubListing @splatRead } | Should -Throw "*Incomplete workflow_runs listing*"
+            $sizes.Count | Should -Be 0
+        }
+    }
+
     # Small PRs can now be a single job. Exercise pagination and two
     # distinct assignments with a full development matrix instead.
     It "replays the release and completion of the same real development matrix" {
@@ -846,6 +904,14 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
                 $served
                 @{ id = $matrix[1].id; labels = $matrix[1].labels; status = "queued" }
             )
+            # A real completed assignment can outlive the VM registration tag.
+            $splatRemoval = @{
+                Vm     = $splatReplay.State.Vms[0]
+                Runner = $null
+                Reason = "pool $pool is 1 above desired capacity"
+            }
+            $report = Write-FleetVmRemoval @splatRemoval 6>&1
+            "$report" | Should -Match "servedJob=Unknown "
             $waiting = Get-FleetPoolPlan @splatReplay
             $waiting.Desired[$pool] | Should -Be 1
             $allocation = Get-UnallocatedVmPlan -State $splatReplay.State -Plan $waiting

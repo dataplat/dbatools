@@ -77,8 +77,10 @@ existing policies. This setting does not change the legacy CLI or the janitor.
   grace. It may pay a cold-start delay on the next release.
 * Match assignments against busy runners. Hold a pool at its observed size
   when those records disagree. Preserve unallocated machines until a reliable
-  inventory and job snapshot identify them as surplus. Incomplete pages stop
-  the pass. A subsequent event or the safety timer retries with fresh state.
+  inventory and job snapshot identify them as surplus. If a workflow status
+  listing fails validation during the released-job scan, discard it and retry
+  once from page one after a second. A second failure or an incomplete job or
+  runner page stops the pass. The next event or safety timer retries with fresh state.
 * Check `MAX_RUNNERS` against the combined targets for selected and legacy pools.
   Before cleanup, count each pool’s busy, idle and starting machines. Credit
   an unassigned VM to at most one deficit. A surplus in a different pool
@@ -170,7 +172,10 @@ pwsh .github/runners/infra.ps1 -ImageId <gallery image id>
 - Budget `dbatools-ci-budget` covers the resource group with monthly spend alerts.
 - Reconcile removes stale offline and never-registered instances. Inspect
   `FLEETSTAT` for VM age, boot and first observed online time. Observations
-  are sampled by the controller and can lag actual startup.
+  are sampled by the controller and can lag actual startup. FleetCore reports
+  `servedJob=Unknown` when the VM lacks a registration timestamp. Check GitHub
+  job assignments for the runner name during that VM's lifetime before
+  attributing unused compute.
 - Reconcile reaps orphaned NICs and instance public IPs every pass (snapshot at the start,
   delete only what was orphaned then and still is), so IP-hours track VM-hours instead of
   outliving them.
