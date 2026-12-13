@@ -1244,6 +1244,12 @@ Describe "Runner workflow policy wiring" {
         $script:CiWorkflow | Should -Match "CI_POOL_USER: \S+\{\{ inputs\.pool_user \}\}"
     }
 
+    It "skips a development push run only when a newer active run covers it" {
+        $script:CiWorkflow | Should -Match ([regex]::Escape('"$CI_EVENT" = "push" ] && [ "$GITHUB_RUN_ATTEMPT" = "1"'))
+        $script:CiWorkflow | Should -Match ([regex]::Escape('select(.run_number > (env.GITHUB_RUN_NUMBER | tonumber))'))
+        $script:CiWorkflow | Should -Match ([regex]::Escape('select(.status != "completed")'))
+    }
+
     It "defines all four pool labels" {
         foreach ($pool in @("potatoqualitee", "andreasjordan", "niphlod", "community")) {
             $script:CiWorkflow | Should -Match ([regex]::Escape("'$pool'"))

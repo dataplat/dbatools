@@ -1,7 +1,7 @@
 
 -- SQL Server 2019 Diagnostic Information Queries
 -- Glenn Berry 
--- Last Modified: November 16, 2026
+-- Last Modified: December 9, 2026
 -- https://glennsqlperformance.com/ 
 -- https://sqlserverperformance.wordpress.com/
 -- YouTube: https://bit.ly/2PkoAM1 
@@ -125,6 +125,7 @@ SELECT @@SERVERNAME AS [Server Name], @@VERSION AS [SQL Server and OS Version In
 -- 15.0.4490.9		CU32 + GDR							9/8/2025		https://support.microsoft.com/en-us/servicing/sql/sql-server-2019/general-distribution-release/5122772
 -- 15.0.4500.2		CU32 + GDR						   10/13/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2019/cumulative-update/kb5128494-cu32-gdr-october-2026	
 -- 15.0.4510.2		CU32 + GDR						   11/10/2026	    https://support.microsoft.com/en-us/servicing/sql/sql-server-2019/cumulative-update/kb5132745-cu32-gdr-november-2026
+-- 15.0.4520.7		CU32 + GDR							12/8/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2019/cumulative-update/kb5136060-cu32-gdr-december-2026
 
 
 -- SQL Server 2019 fell out of Mainstream Support on Feb 28, 2025

@@ -252,7 +252,15 @@ function Stop-Function {
         }
 
         # Extra insurance that it'll stop
-        Set-Variable -Name "__dbatools_interrupt_function_78Q9VPrM6999g6zo24Qn83m09XF56InEn4hFrA8Fwhu5xJrs6r" -Scope 1 -Value $true -WhatIf:$false
+        # An explicit -Confirm on the calling command must not turn setting the flag into a prompt.
+        $splatInterrupt = @{
+            Name    = "__dbatools_interrupt_function_78Q9VPrM6999g6zo24Qn83m09XF56InEn4hFrA8Fwhu5xJrs6r"
+            Scope   = 1
+            Value   = $true
+            WhatIf  = $false
+            Confirm = $false
+        }
+        Set-Variable @splatInterrupt
 
         throw $records[0]
     }
@@ -273,7 +281,15 @@ function Stop-Function {
             }
         } else {
             # Make sure the function knows it should be stopping
-            Set-Variable -Name "__dbatools_interrupt_function_78Q9VPrM6999g6zo24Qn83m09XF56InEn4hFrA8Fwhu5xJrs6r" -Scope 1 -Value $true -WhatIf:$false
+            # An explicit -Confirm on the calling command must not turn setting the flag into a prompt.
+            $splatInterrupt = @{
+                Name    = "__dbatools_interrupt_function_78Q9VPrM6999g6zo24Qn83m09XF56InEn4hFrA8Fwhu5xJrs6r"
+                Scope   = 1
+                Value   = $true
+                WhatIf  = $false
+                Confirm = $false
+            }
+            Set-Variable @splatInterrupt
 
             return
         }

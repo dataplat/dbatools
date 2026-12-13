@@ -271,11 +271,12 @@ Describe $CommandName -Tag IntegrationTests {
             if ($TestConfig.SqlCred) {
                 $splatApiParallel.SqlCredential = $TestConfig.SqlCred
             }
-            $openBefore = @(Get-Runspace | Where-Object { $PSItem.RunspaceStateInfo.State -eq "Opened" }).Count
+            # Other runspaces of the process can close while the command runs, so only the runspaces it opened count.
+            $runspaceIdsBefore = @(Get-Runspace | Select-Object -ExpandProperty Id)
             $apiShell = [powershell]::Create()
             $apiShell.Runspace = $apiRunspace
             $apiResult = $apiShell.AddCommand("Start-DbaDbEncryption").AddParameters($splatApiParallel).AddCommand("Select-Object").AddParameter("First", 1).Invoke()
-            $openAfter = @(Get-Runspace | Where-Object { $PSItem.RunspaceStateInfo.State -eq "Opened" }).Count
+            $runspacesLeftOpen = @(Get-Runspace | Where-Object { $PSItem.Id -notin $runspaceIdsBefore -and $PSItem.RunspaceStateInfo.State -eq "Opened" })
             $apiWarnings = @($apiShell.Streams.Warning)
             $apiRecords = @($apiShell.Streams.Progress)
             $apiShell.Dispose()
@@ -303,7 +304,7 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         It "Closes its runspace pool" {
-            $openAfter | Should -Be $openBefore
+            $runspacesLeftOpen | Should -BeNullOrEmpty
         }
     }
 }
