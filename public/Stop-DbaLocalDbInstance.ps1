@@ -185,6 +185,29 @@ function Stop-DbaLocalDbInstance {
                 if (-not $PSCmdlet.ShouldProcess($instanceName, "Stop LocalDB instance by $shutdownMode")) {
                     continue
                 }
+                # The confirmation prompt can wait for a long time, and a shared name can point to
+                # another instance meanwhile. Read the instance again before stopping it.
+                $confirmedState = $state
+                try {
+                    $state = Get-LocalDbInstanceState -Api $localDbApi -Name $instanceName
+                } catch {
+                    $splatRecheckFailure = @{
+                        Message     = "Could not read LocalDB instance $instanceName. $($PSItem.Exception.Message)"
+                        ErrorRecord = $PSItem
+                        Target      = $instanceName
+                        Continue    = $true
+                    }
+                    Stop-Function @splatRecheckFailure
+                }
+                $change = Get-LocalDbConfirmationChange -Confirmed $confirmedState -Current $state
+                if ($change) {
+                    $splatChanged = @{
+                        Message  = "$change It was not stopped."
+                        Target   = $instanceName
+                        Continue = $true
+                    }
+                    Stop-Function @splatChanged
+                }
                 try {
                     $stopped = $localDbApi::Stop($instanceName, $shutdownFlags, [uint32]$Timeout)
                     if (-not $stopped -and $Timeout -eq 0) {

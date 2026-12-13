@@ -191,7 +191,12 @@ Describe $CommandName -Tag IntegrationTests {
     It "throws with EnableException when the instance does not stop within a positive Timeout" {
         $delayConnection = Start-DelayedQuery
         try {
-            { $null = Stop-DbaLocalDbInstance -Name $testName -Timeout 1 -EnableException } | Should -Throw "*did not stop within 1 seconds*"
+            $splatStopTimeout = @{
+                Name            = $testName
+                Timeout         = 1
+                EnableException = $true
+            }
+            { $null = Stop-DbaLocalDbInstance @splatStopTimeout } | Should -Throw "*did not stop within 1 seconds*"
         } finally {
             $delayConnection.Dispose()
             Wait-InstanceStopped

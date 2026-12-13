@@ -161,6 +161,29 @@ function Start-DbaLocalDbInstance {
                 if (-not $PSCmdlet.ShouldProcess($instanceName, "Start LocalDB instance")) {
                     continue
                 }
+                # The confirmation prompt can wait for a long time, and a shared name can point to
+                # another instance meanwhile. Read the instance again before starting it.
+                $confirmedState = $state
+                try {
+                    $state = Get-LocalDbInstanceState -Api $localDbApi -Name $instanceName
+                } catch {
+                    $splatRecheckFailure = @{
+                        Message     = "Could not read LocalDB instance $instanceName. $($PSItem.Exception.Message)"
+                        ErrorRecord = $PSItem
+                        Target      = $instanceName
+                        Continue    = $true
+                    }
+                    Stop-Function @splatRecheckFailure
+                }
+                $change = Get-LocalDbConfirmationChange -Confirmed $confirmedState -Current $state
+                if ($change) {
+                    $splatChanged = @{
+                        Message  = "$change It was not started."
+                        Target   = $instanceName
+                        Continue = $true
+                    }
+                    Stop-Function @splatChanged
+                }
                 try {
                     $null = $localDbApi::Start($instanceName)
                 } catch {

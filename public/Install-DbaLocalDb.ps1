@@ -198,6 +198,9 @@ function Install-DbaLocalDb {
         if (-not $PSCmdlet.ShouldProcess($env:COMPUTERNAME, "Install SQL Server Express LocalDB $targetVersion and accept the Microsoft SQL Server Express license terms")) {
             return
         }
+        # The installation was confirmed as a whole. An explicit -Confirm must not prompt again for
+        # the folder, copy and cleanup steps, where declining one would leave a partial installation.
+        $ConfirmPreference = "None"
 
         $isElevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         if (-not $isElevated) {

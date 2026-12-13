@@ -86,7 +86,13 @@ Describe $CommandName -Tag UnitTests {
                 $ruleSids | Where-Object { $PSItem -notin $allowedSids } | Should -BeNullOrEmpty
                 $ruleSids | Should -Contain ([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
             } finally {
-                Remove-Item -LiteralPath $stagingPath -Recurse -Force -ErrorAction SilentlyContinue
+                $splatRemoveStaging = @{
+                    LiteralPath = $stagingPath
+                    Recurse     = $true
+                    Force       = $true
+                    ErrorAction = "SilentlyContinue"
+                }
+                Remove-Item @splatRemoveStaging
             }
         }
     }
