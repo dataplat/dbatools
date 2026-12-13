@@ -8,15 +8,19 @@ function Import-ComputerCertificate {
         [SecureString]$SecurePassword,
         [string]$Store,
         [string]$Folder,
-        [string[]]$Flag
+        [string[]]$Flag,
+        [string]$SourceIdentity
     )
 
     if ("NonExportable" -in $Flag) {
-        # It needs at least one flag
         $Flag = @($Flag | Where-Object { $PSItem -notin "Exportable", "NonExportable" })
-        if ("EphemeralKeySet" -notin $Flag -and "PersistKeySet" -notin $Flag) {
-            $Flag += "PersistKeySet"
-        }
+    }
+    # It needs at least one flag
+    # Every import that goes into a store needs PersistKeySet, also -Flag Exportable alone. Without it the copy got no key of its
+    # own: Windows PowerShell put the key in a temporary container that Reset below deleted, and on the computer of the source the
+    # copy was linked to the key container of the source, so removing one with its key took the key of the other.
+    if ("EphemeralKeySet" -notin $Flag -and "PersistKeySet" -notin $Flag) {
+        $Flag += "PersistKeySet"
     }
 
     # Ensure the correct store is used
@@ -35,8 +39,35 @@ function Import-ComputerCertificate {
             [SecureString]$SecurePassword,
             $Store,
             $Folder,
-            $flags
+            $flags,
+            $SourceIdentity
         )
+
+        # A computer can be reached by several names, so the names alone cannot tell that this is the computer the key came
+        # from. Importing the PFX into its own source store would replace the key of the original entry.
+        if ($SourceIdentity) {
+            $machineGuid = $null
+            $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey("LocalMachine", "Registry64")
+            try {
+                $cryptographyKey = $baseKey.OpenSubKey("SOFTWARE\Microsoft\Cryptography")
+                if ($cryptographyKey) {
+                    $machineGuid = $cryptographyKey.GetValue("MachineGuid")
+                    $cryptographyKey.Close()
+                }
+            } finally {
+                $baseKey.Close()
+            }
+            $identity = "$env:COMPUTERNAME|$machineGuid"
+            if ($Store -eq "CurrentUser") {
+                $identity += "|$([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
+            }
+            if ($identity -eq $SourceIdentity) {
+                [PSCustomObject]@{
+                    IsSourceStore = $true
+                }
+                return
+            }
+        }
 
         # Use X509Certificate2Collection to import the full certificate chain
         $certCollection = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
@@ -97,8 +128,14 @@ function Import-ComputerCertificate {
         ComputerName = $ComputerName
         Credential   = $Credential
         ScriptBlock  = $scriptBlock
-        ArgumentList = $CertificateData, $SecurePassword, $Store, $Folder, $flags
+        ArgumentList = $CertificateData, $SecurePassword, $Store, $Folder, $flags, $SourceIdentity
         ErrorAction  = "Stop"
     }
-    Invoke-Command2 @splatImport
+    Invoke-Command2 @splatImport | ForEach-Object {
+        if ($PSItem.PSObject.Properties["IsSourceStore"]) {
+            Write-Message -Level Verbose -Message "Skipping $Store\$Folder on $ComputerName. It is the source store of the certificate."
+        } else {
+            $PSItem
+        }
+    }
 }

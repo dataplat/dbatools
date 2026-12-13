@@ -106,7 +106,7 @@ function Backup-DbaComputerCertificate {
                         SecurePassword = $SecurePassword
                         Credential     = $Credential
                     }
-                    $data = Export-ComputerCertificate @splatExport
+                    $data = (Export-ComputerCertificate @splatExport).Data
                 } else {
                     $publicCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList @(, $cert.RawData)
                     try {

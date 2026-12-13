@@ -267,6 +267,7 @@ function Add-DbaComputerCertificate {
         # Handle individual certificates from pipeline
         :nextCertificate foreach ($cert in $Certificate) {
             $certData = $collectionData
+            $sourceIdentity = $null
             if (-not $collectionData -and (-not $cert.RawData -or -not $cert.Thumbprint -or $cert.HasPrivateKey -isnot [bool])) {
                 Stop-Function -Message "Provide an X509Certificate2 or a certificate from Get-DbaComputerCertificate." -Continue
             }
@@ -295,7 +296,12 @@ function Add-DbaComputerCertificate {
                                 SecurePassword = $SecurePassword
                                 Credential     = $SourceCredential
                             }
-                            $certData = Export-ComputerCertificate @splatExport
+                            $exported = Export-ComputerCertificate @splatExport
+                            $certData = $exported.Data
+                            # Only an import into the store the certificate came from can hit its own source.
+                            if ($cert.Store -eq $Store -and $cert.Folder -eq $Folder) {
+                                $sourceIdentity = $exported.MachineIdentity
+                            }
                         }
                     } catch {
                         $splatFailure = @{
@@ -310,6 +316,7 @@ function Add-DbaComputerCertificate {
                 try {
                     $splatImport.ComputerName = $computer
                     $splatImport.CertificateData = $certData
+                    $splatImport.SourceIdentity = $sourceIdentity
                     Import-ComputerCertificate @splatImport |
                         Restore-StoreEntryProperty |
                         Select-DefaultView -Property FriendlyName, DnsNameList, Thumbprint, NotBefore, NotAfter, Subject, Issuer

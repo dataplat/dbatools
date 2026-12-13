@@ -352,6 +352,33 @@ namespace AddDbaComputerCertificateTest {
             # used PersistKeySet, which left the private key in a key store here on every call.
             $leftKeyFiles.FullName | Should -BeNullOrEmpty
         }
+
+        It "Should keep the key of the source when the computer is also given under another name" {
+            # Read by the short name and given back by the full name, the names do not match. Before, the PFX went back into
+            # its own source store, and -Flag NonExportable replaced the key of the original entry with one that cannot be
+            # exported. On CI the computer is local and the local check skips it; with a remote instance the computer itself
+            # recognizes that it is the source.
+            $resolvedComputer = Resolve-DbaNetworkName -ComputerName $keyComputerName -EnableException
+            $sourceEntry = Get-DbaComputerCertificate -ComputerName $resolvedComputer.ComputerName -Thumbprint $keyThumbprint -EnableException
+            $splatSameComputer = @{
+                ComputerName    = $resolvedComputer.FQDN
+                SecurePassword  = $keyPfxPassword
+                Flag            = "NonExportable"
+                EnableException = $true
+            }
+            $sameComputerResult = $sourceEntry | Add-DbaComputerCertificate @splatSameComputer
+            $sameComputerResult | Should -BeNullOrEmpty
+
+            $splatKeyBackup = @{
+                Path            = $keyTempPath
+                Type            = "Pfx"
+                SecurePassword  = $keyPfxPassword
+                EnableException = $true
+            }
+            $keyBackup = $sourceEntry | Backup-DbaComputerCertificate @splatKeyBackup
+            @($keyBackup).Count | Should -Be 1
+            $keyBackup.Length | Should -BeGreaterThan 0
+        }
     }
 }
 Describe "$CommandName from a Windows certificate store" -Tag IntegrationTests {
@@ -363,6 +390,8 @@ Describe "$CommandName from a Windows certificate store" -Tag IntegrationTests {
             KeyExportPolicy   = "Exportable"
         }
         $source = New-SelfSignedCertificate @splatSource
+        $persisted = New-SelfSignedCertificate @splatSource
+        $aliased = New-SelfSignedCertificate @splatSource
         $splatSource.KeyExportPolicy = "NonExportable"
         $locked = New-SelfSignedCertificate @splatSource
         $splatCopy = @{
@@ -376,7 +405,7 @@ Describe "$CommandName from a Windows certificate store" -Tag IntegrationTests {
 
     AfterAll {
         $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
-        foreach ($cert in $source, $locked) {
+        foreach ($cert in $source, $persisted, $aliased, $locked) {
             if ($cert) {
                 foreach ($folder in "AddressBook", "My") {
                     $splatRemove = @{
@@ -405,6 +434,54 @@ Describe "$CommandName from a Windows certificate store" -Tag IntegrationTests {
                 if ($key) { $key.Dispose() }
             }
         }
+    }
+
+    It "persists the key of a copy made with -Flag Exportable alone" {
+        $entry = Get-DbaComputerCertificate -Store CurrentUser -Thumbprint $persisted.Thumbprint
+        $result = $entry | Add-DbaComputerCertificate @splatCopy -Flag Exportable -EnableException
+        $result.HasPrivateKey | Should -BeTrue
+        # Without PersistKeySet the copy got no key of its own. On this computer it was linked to the key container of the
+        # source, on another one Windows PowerShell put the key in a temporary container that the import deleted when it reset
+        # its certificates. So remove the source together with its key and use the key of the copy from a new process.
+        Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($persisted.Thumbprint)" -DeleteKey
+        $signInNewProcess = {
+            param ($Thumbprint)
+            $stored = Get-Item -LiteralPath "Cert:\CurrentUser\AddressBook\$Thumbprint"
+            $key = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($stored)
+            $data = [byte[]](1..32)
+            $key.SignData($data, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1).Length
+        }
+        $powershellPath = (Get-Process -Id $PID).Path
+        $signatureLength = & $powershellPath -NoProfile -NonInteractive -Command $signInNewProcess -args $persisted.Thumbprint
+        $signatureLength | Should -BeGreaterThan 0
+    }
+
+    It "recognizes its own source store by the identity of the computer and keeps the key" {
+        # Every name of this computer counts as local, so Add-DbaComputerCertificate skips it before the export. A remote source
+        # given under another name gets through that check and only the computer itself can tell. This runs that comparison
+        # against the real store: the export records the identity, and the import into the same store must not replace the key.
+        $entry = Get-DbaComputerCertificate -Store CurrentUser -Thumbprint $aliased.Thumbprint
+        $dbatoolsModule = Get-Module -Name dbatools | Where-Object ModuleType -eq "Script"
+        $importIntoSource = {
+            param ($Certificate, $SecurePassword)
+            $exported = Export-ComputerCertificate -Certificate $Certificate -SecurePassword $SecurePassword
+            $splatImportSource = @{
+                ComputerName    = "localhost"
+                CertificateData = $exported.Data
+                SecurePassword  = $SecurePassword
+                Store           = "CurrentUser"
+                Folder          = "My"
+                Flag            = "NonExportable"
+                SourceIdentity  = $exported.MachineIdentity
+            }
+            Import-ComputerCertificate @splatImportSource
+        }
+        $result = & $dbatoolsModule $importIntoSource $entry (Get-RandomPassword)
+        $result | Should -BeNullOrEmpty
+        $stored = Get-Item -LiteralPath "Cert:\CurrentUser\My\$($aliased.Thumbprint)"
+        $stored.HasPrivateKey | Should -BeTrue
+        $pfx = $stored.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, "dbatoolsci")
+        $pfx.Length | Should -BeGreaterThan 0
     }
 
     It "leaves the source alone when it also appears as a destination" {
