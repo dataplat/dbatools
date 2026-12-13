@@ -382,7 +382,7 @@ function Get-SmokeExpiry {
             return $expires
         }
     }
-    Write-Warning "Preserving ps3smoke-$Number resource with inconsistent smoke tags"
+    Write-Warning "Inconsistent smoke tags for ps3smoke-$Number"
     [datetime]::MaxValue
 }
 
@@ -412,9 +412,10 @@ foreach ($vm in $vms) {
         $cap = $runnerMaxHours
     } elseif ($vm.Name -like "ps3smoke*") {
         $cap = 2
-        if ($vm.Name -match "^ps3smoke-([1-9][0-9]*)$") {
+        if (-not $vm.TimeCreated -and $vm.Name -match "^ps3smoke-([1-9][0-9]*)$") {
             $expires = Get-SmokeExpiry -Tags $vm.Tags -Number $Matches[1]
-            if ($expires -gt $utcNow) {
+            if ($expires -gt $utcNow -and $expires -le $utcNow.AddHours(2)) {
+                Write-Output "Preserving $($vm.Name) without a creation time until $expires UTC"
                 continue
             }
         }

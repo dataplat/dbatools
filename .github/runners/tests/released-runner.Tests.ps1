@@ -192,21 +192,36 @@ Describe "Pool selection and reconciliation" -Tag UnitTests {
             $decisions = @(Repair-BusyRunnerPool -State $state 6>&1)
             $decisions.Count | Should -Be 1
             $decisions[0].ToString() | Should -Be "DECISION tag vm=busy pool=potatoqualitee"
+            $state.Runners = @($state.Runners[0])
+            $state.Runners[0].id = 123
+            $script:splatPlan.Jobs[0].status = "in_progress"
+            $script:splatPlan.Jobs[0].runner_id = 123
             $plan = Get-FleetPoolPlan @script:splatPlan
             $plan.UncertainPools | Should -Contain "potatoqualitee"
             $state.Vms[0].tags.runnerPool | Should -BeNullOrEmpty
+            $state.Vms[0].tags.runnerPool = "potatoqualitee"
+            $plan = Get-FleetPoolPlan @script:splatPlan
+            $plan.UncertainPools | Should -Not -Contain "potatoqualitee"
         }
     }
 
-    It "does not register a deleted VM returned by a stale Azure listing" {
+    It "does not allocate, credit or register deleted VMs returned by a stale Azure listing" {
         InModuleScope FleetCore {
             $state = $script:splatPlan.State
             $state.Vms = @(
+                @{ name = "removed-untagged"; tags = @{}; created = 1 }
+                @{ name = "available"; tags = @{}; created = 2 }
                 @{ name = "removed"; tags = @{ runnerPool = "community" }; provisioning = "Succeeded" }
                 @{ name = "fresh"; tags = @{ runnerPool = "community" }; provisioning = "Succeeded" }
             )
             $script:Fleet.DeletedVms = New-Object -TypeName "System.Collections.Generic.HashSet[string]"
             $null = $script:Fleet.DeletedVms.Add("removed")
+            $null = $script:Fleet.DeletedVms.Add("removed-untagged")
+            $allocation = Get-UnallocatedVmPlan -State $state -Plan @{ Desired = @{ community = 3 } }
+            $allocation.Assignments.Count | Should -Be 1
+            $allocation.Assignments[0].Vm.name | Should -Be "available"
+            $allocation.Missing | Should -Be 1
+            $allocation.Surplus | Should -BeNullOrEmpty
             $tasks = @(Get-PoolRegistration -State $state -Desired @{ community = 2 })
             $tasks.Count | Should -Be 1
             $tasks[0].Vm.name | Should -Be "fresh"

@@ -60,14 +60,20 @@ jobs:
             --output none
 
           # Check the generated NIC and IP too. Their creation time can be absent in ARM.
-          for resource in "Microsoft.Compute/virtualMachines/$VM" \
-                          "Microsoft.Network/networkInterfaces/${VM}VMNic" \
-                          "Microsoft.Network/publicIPAddresses/${VM}PublicIP"; do
-            az resource show --ids "/subscriptions/${{ vars.AZURE_SUBSCRIPTION_ID }}/resourceGroups/$RG/providers/$resource" -o json |
+          verify_tags() {
+            local name=$1
+            shift
+            if ! az "$@" show -g "$RG" -n "$name" --query tags -o json |
               jq -e --arg run "$GITHUB_RUN_ID" --arg number "$GITHUB_RUN_NUMBER" --arg expiry "$expiry" '
-                .tags.smokeRunId == $run and .tags.smokeRunNumber == $number and .tags.smokeExpiresAt == $expiry
-              ' >/dev/null || { echo "::error::Missing smoke ownership tags on $resource"; exit 1; }
-          done
+                .smokeRunId == $run and .smokeRunNumber == $number and .smokeExpiresAt == $expiry
+              ' >/dev/null; then
+              echo "::error::Could not verify smoke ownership tags on $name"
+              exit 1
+            fi
+          }
+          verify_tags "$VM" vm
+          verify_tags "${VM}VMNic" network nic
+          verify_tags "${VM}PublicIP" network public-ip
 
           echo "== fetching smoke script"
           curl -fsSL "$RAW_BASE/tests/ps3-smoke.ps1" -o /tmp/ps3-smoke.ps1

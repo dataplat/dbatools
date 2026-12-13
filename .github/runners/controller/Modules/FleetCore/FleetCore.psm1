@@ -1057,7 +1057,11 @@ function Repair-BusyRunnerPool {
         }
         $pool = Get-RunnerPool -Runner $runners[0]
         if ($pool -in $script:Fleet.DemandPools) {
-            Set-VmPool -Vm $vm -Pool $pool
+            try {
+                Set-VmPool -Vm $vm -Pool $pool
+            } catch [TransientFleetException] {
+                Write-Warning "Could not restore the pool tag on $($vm.name). Holding $pool until the next inventory."
+            }
         }
     }
 }
@@ -1446,7 +1450,12 @@ function Get-UnallocatedVmPlan {
     $missing = 0
     $canDrain = -not ($State.Runners | Where-Object busy)
     $available = New-Object -TypeName "System.Collections.Generic.Queue[object]"
-    foreach ($vm in $State.Vms | Sort-Object created) {
+    # Do not assign or credit a VM deleted earlier in this pass. The original
+    # inventory still counts against physical headroom until Azure drops it.
+    $remaining = @($State.Vms | Where-Object {
+            -not ($script:Fleet.DeletedVms -and $script:Fleet.DeletedVms.Contains($PSItem.name))
+        })
+    foreach ($vm in $remaining | Sort-Object created) {
         $runner = Get-RunnerForVm -State $State -VmName $vm.name
         $pool = Get-VmPool -Vm $vm
         if (-not $pool -and -not $runner) {
@@ -1464,7 +1473,7 @@ function Get-UnallocatedVmPlan {
         if ($pool -in $Plan.UncertainPools) {
             continue
         }
-        $current = @($State.Vms | Where-Object {
+        $current = @($remaining | Where-Object {
                 (Get-VmPool -Vm $PSItem) -eq $pool -and -not ($Plan.Spent -and $Plan.Spent[$PSItem.name])
             }).Count
         $deficit = $Plan.Desired[$pool] - $current

@@ -716,6 +716,30 @@ Describe "janitor runner protection" {
         $script:RemovedVms | Should -BeNullOrEmpty
     }
 
+    It "keeps the two-hour smoke VM cap even with malformed or far-future tags" {
+        $script:Vms = @(
+            foreach ($number in 163..166) {
+                $expiry = $script:Now.AddHours(24).ToString("yyyy-MM-ddTHH:mm:ssZ")
+                if ($number % 2 -eq 0) {
+                    $expiry = "invalid"
+                }
+                [pscustomobject]@{
+                    Name        = "ps3smoke-$number"
+                    TimeCreated = if ($number -le 164) { $script:Now.AddHours(-3) }
+                    Tags        = @{
+                        smokeRunId     = "123456789"
+                        smokeRunNumber = "$number"
+                        smokeExpiresAt = $expiry
+                    }
+                }
+            }
+        )
+
+        . $script:JanitorPath | Out-Null
+
+        $script:RemovedVms | Should -Be @("ps3smoke-163", "ps3smoke-164", "ps3smoke-165", "ps3smoke-166")
+    }
+
     It "deletes only orphaned networking older than the provisioning grace period" {
         $oldNicId = "/subscriptions/test/resourceGroups/dbatools-ci/providers/Microsoft.Network/networkInterfaces/old-Nic-1"
         $youngNicId = "/subscriptions/test/resourceGroups/dbatools-ci/providers/Microsoft.Network/networkInterfaces/young-Nic-1"

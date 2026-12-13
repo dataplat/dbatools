@@ -189,7 +189,8 @@ pwsh .github/runners/infra.ps1 -ImageId <gallery image id>
   If GitHub is unreachable, conservative age caps apply to all capacity.
   Smoke VMs have a two-hour limit. The smoke workflow tags the VM, NIC and
   public IP with `smokeRunId`, `smokeRunNumber` and `smokeExpiresAt` (UTC).
-  The janitor preserves an unexpired or inconsistent lease. Only matching,
+  A known VM creation time takes precedence over tags. Without one, the
+  janitor accepts a valid expiry at most two hours ahead. Only matching,
   expired smoke tags can substitute for missing creation times on unattached
   smoke networking. Known creation times retain the 15-minute provisioning
   grace period. The managed identity holds
