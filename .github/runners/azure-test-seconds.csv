@@ -542,7 +542,7 @@ Remove-DbaCmConnection.Tests.ps1,1
 Remove-DbaComputerCertificate.Tests.ps1,6
 Remove-DbaCredential.Tests.ps1,2
 Remove-DbaCustomError.Tests.ps1,18
-Remove-DbaDatabase.Tests.ps1,8
+Remove-DbaDatabase.Tests.ps1,132
 Remove-DbaDatabaseSafely.Tests.ps1,30
 Remove-DbaDbAsymmetricKey.Tests.ps1,3
 Remove-DbaDbBackupRestoreHistory.Tests.ps1,9

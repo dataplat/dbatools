@@ -113,6 +113,25 @@ git diff -- .github/runners/azure-test-seconds.csv
 Invoke-Pester -Path .github/runners/tests/azure-test-matrix.Tests.ps1
 ```
 
+When a file has changed substantially, an older median can be misleading.
+For this snapshot only, replace the Remove-DbaDatabase row with the median
+after #10917. Use the same approach with recent IDs for future changes.
+
+```powershell
+$recent = New-TemporaryFile
+try {
+    $changedRuns = @(
+        49126178517
+        49129560542
+        49131679715
+    )
+    ./.github/runners/Update-AzureTestTiming.ps1 -RunId $changedRuns -Path $recent.FullName
+    Import-Csv $recent.FullName | Where-Object File -eq "Remove-DbaDatabase.Tests.ps1"
+} finally {
+    Remove-Item -LiteralPath $recent.FullName
+}
+```
+
 The script downloads one log archive per run, reads only combined job logs
 and deletes the temporary archive. Each file contributes one observation
 per run from first Running to final Completed. The retry loop in
