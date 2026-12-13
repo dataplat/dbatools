@@ -64,7 +64,12 @@ Describe $CommandName {
         $matrix.include[0].files | Should -BeNullOrEmpty
     }
 
-    It "runs the full and scoped MULTI worker on a push or dispatch with an empty PR number and stale base" {
+    It "runs full and scoped MULTI with a blank PR number and stale base in <shell>" -ForEach @(
+        @{ shell = "pwsh"; prNumber = "" }
+        if ($env:OS -eq "Windows_NT") {
+            @{ shell = "powershell.exe"; prNumber = " " }
+        }
+    ) {
         $matrix = New-AzureTestMatrix -ModuleBase $repo
         $row = $matrix.include | Where-Object scenario -EQ "MULTI"
         git -C $repo update-ref refs/remotes/origin/development HEAD
@@ -74,12 +79,16 @@ Describe $CommandName {
         $null = Get-PlanForChange -Paths "tests/dbatools.Tests.ps1"
         git -C $repo diff --name-only origin/development...HEAD | Should -Be "tests/dbatools.Tests.ps1"
 
-        # Assigning "" inside Windows PowerShell can remove the variable.
-        # Pass it through the process environment just like Actions does.
+        # Windows PowerShell can drop an empty environment variable. Use one
+        # space there so the old null-only guard would still trigger PR mode.
         $worker = {
             $ErrorActionPreference = "Stop"
-            if ($null -eq $env:APPVEYOR_PULL_REQUEST_NUMBER -or $env:APPVEYOR_PULL_REQUEST_NUMBER.Length -ne 0) {
-                throw "The worker must inherit an empty PR number."
+            if ($PSVersionTable.PSVersion -ge [version]"7.5") {
+                $env:APPVEYOR_PULL_REQUEST_NUMBER = ""
+            }
+            $expectedValue = if ($PSVersionTable.PSEdition -eq "Desktop") { " " } else { "" }
+            if ($null -eq $env:APPVEYOR_PULL_REQUEST_NUMBER -or $env:APPVEYOR_PULL_REQUEST_NUMBER -ne $expectedValue) {
+                throw "The worker did not receive the expected blank PR number."
             }
             . ./tests/appveyor.common.ps1
             $env:APPVEYOR_REPO_COMMIT_MESSAGE_EXTENDED = $null
@@ -97,7 +106,7 @@ Describe $CommandName {
         $scriptPath = Join-Path $TestDrive "select-worker.ps1"
         Set-Content -LiteralPath $scriptPath -Value $worker.ToString()
         $start = New-Object -TypeName System.Diagnostics.ProcessStartInfo
-        $start.FileName = if ($env:OS -eq "Windows_NT") { "powershell.exe" } else { "pwsh" }
+        $start.FileName = $shell
         $start.WorkingDirectory = $repo
         $start.UseShellExecute = $false
         $start.RedirectStandardOutput = $true
@@ -105,7 +114,7 @@ Describe $CommandName {
         $start.ArgumentList.Add("-NonInteractive")
         $start.ArgumentList.Add("-File")
         $start.ArgumentList.Add($scriptPath)
-        $start.Environment["APPVEYOR_PULL_REQUEST_NUMBER"] = ""
+        $start.Environment["APPVEYOR_PULL_REQUEST_NUMBER"] = $prNumber
         $start.Environment["APPVEYOR_REPO_BRANCH"] = "development"
         $start.Environment["DBATOOLS_USE_TEST_PLAN"] = "false"
         $start.Environment["SCENARIO"] = $row.scenario
