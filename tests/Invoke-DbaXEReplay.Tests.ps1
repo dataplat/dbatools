@@ -357,6 +357,9 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
 
     Context "Replaying as a SQL login" {
         BeforeAll {
+            # Taken before anything here can fail, because AfterAll puts this value back also after a failed setup.
+            $sessionPasswordBeforeContext = [Environment]::GetEnvironmentVariable("SQLCMDPASSWORD")
+
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
             # sqlcmd gets the password through the environment variable SQLCMDPASSWORD, so it never shows on the command
@@ -372,7 +375,6 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
 
             # A value of the caller, which the command has to put back.
-            $sessionPasswordBeforeContext = [Environment]::GetEnvironmentVariable("SQLCMDPASSWORD")
             $callerPassword = "dbatoolsci_caller_value"
             [Environment]::SetEnvironmentVariable("SQLCMDPASSWORD", $callerPassword)
 
