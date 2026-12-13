@@ -64,6 +64,71 @@ Describe $CommandName {
         $matrix.include[0].files | Should -BeNullOrEmpty
     }
 
+    It "runs the full and scoped MULTI worker on a push or dispatch with an empty PR number and stale base" {
+        $matrix = New-AzureTestMatrix -ModuleBase $repo
+        $row = $matrix.include | Where-Object scenario -EQ "MULTI"
+        git -C $repo update-ref refs/remotes/origin/development HEAD
+        if ($LASTEXITCODE) {
+            throw "Could not set the image's tracking ref."
+        }
+        $null = Get-PlanForChange -Paths "tests/dbatools.Tests.ps1"
+        git -C $repo diff --name-only origin/development...HEAD | Should -Be "tests/dbatools.Tests.ps1"
+
+        # Assigning "" inside Windows PowerShell can remove the variable.
+        # Pass it through the process environment just like Actions does.
+        $worker = {
+            $ErrorActionPreference = "Stop"
+            if ($null -eq $env:APPVEYOR_PULL_REQUEST_NUMBER -or $env:APPVEYOR_PULL_REQUEST_NUMBER.Length -ne 0) {
+                throw "The worker must inherit an empty PR number."
+            }
+            . ./tests/appveyor.common.ps1
+            $env:APPVEYOR_REPO_COMMIT_MESSAGE_EXTENDED = $null
+            $env:APPVEYOR_REPO_COMMIT_MESSAGE = "Full-suite validation run"
+            (Get-TestsForBuildScenario -ModuleBase $PWD.Path -Silent).Name
+            $env:APPVEYOR_REPO_COMMIT_MESSAGE = "(do =Connect-DbaInstance)"
+            (Get-TestsForBuildScenario -ModuleBase $PWD.Path -Silent).Name | ForEach-Object { "scoped: $PSItem" }
+
+            # A real legacy PR should still pick up the one changed test.
+            $env:APPVEYOR_PULL_REQUEST_NUMBER = "42"
+            $env:SCENARIO = "default"
+            $env:APPVEYOR_REPO_COMMIT_MESSAGE = "Full-suite validation run"
+            (Get-TestsForBuildScenario -ModuleBase $PWD.Path -Silent).Name | ForEach-Object { "PR: $PSItem" }
+        }
+        $scriptPath = Join-Path $TestDrive "select-worker.ps1"
+        Set-Content -LiteralPath $scriptPath -Value $worker.ToString()
+        $start = New-Object -TypeName System.Diagnostics.ProcessStartInfo
+        $start.FileName = if ($env:OS -eq "Windows_NT") { "powershell.exe" } else { "pwsh" }
+        $start.WorkingDirectory = $repo
+        $start.UseShellExecute = $false
+        $start.RedirectStandardOutput = $true
+        $start.ArgumentList.Add("-NoProfile")
+        $start.ArgumentList.Add("-NonInteractive")
+        $start.ArgumentList.Add("-File")
+        $start.ArgumentList.Add($scriptPath)
+        $start.Environment["APPVEYOR_PULL_REQUEST_NUMBER"] = ""
+        $start.Environment["APPVEYOR_REPO_BRANCH"] = "development"
+        $start.Environment["DBATOOLS_USE_TEST_PLAN"] = "false"
+        $start.Environment["SCENARIO"] = $row.scenario
+        $start.Environment["PART"] = ""
+        $process = [System.Diagnostics.Process]::Start($start)
+        try {
+            $output = $process.StandardOutput.ReadToEnd().Trim() -split "\r?\n"
+            $process.WaitForExit()
+            $process.ExitCode | Should -Be 0
+        } finally {
+            $process.Dispose()
+        }
+
+        . "$repo/tests/pester.groups.ps1"
+        $enabled = Get-ChildItem -File -Path "$repo/tests/*.Tests.ps1" | Where-Object {
+            $PSItem.Name.Split(".")[0] -notin ($TestsRunGroups.disabled + $TestsRunGroups.appveyor_disabled)
+        }
+        $expected = Get-TestsForScenario -Scenario MULTI -AllTests $enabled
+        $output | Where-Object { $PSItem -like "scoped:*" } | Should -Be "scoped: Connect-DbaInstance.Tests.ps1"
+        $output | Where-Object { $PSItem -like "PR:*" } | Should -Be "PR: dbatools.Tests.ps1"
+        $output | Where-Object { $PSItem -notmatch ":" } | Sort-Object | Should -Be @($expected.Name | Sort-Object)
+    }
+
     It "covers the certificate commands, dependent restart tests and default tests exactly once" {
         $paths = @(
             "public/Add-DbaComputerCertificate.ps1"

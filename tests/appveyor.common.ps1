@@ -92,7 +92,9 @@ function Get-TestsForBuildScenario {
     $AllTests = $AllTests | Where-Object { ($_.Name -replace '^([^.]+)(.+)?.Tests.ps1', '$1') -notin $TestsRunGroups['appveyor_disabled'] }
 
     # Check if we're in a Pull Request and auto-detect changed files
-    $IsInPullRequest = $null -ne $env:APPVEYOR_PULL_REQUEST_NUMBER
+    # Actions supplies an empty value on push and dispatch. Those runs must
+    # never narrow the suite against a tracking ref baked into the VM image.
+    $IsInPullRequest = -not [string]::IsNullOrWhiteSpace($env:APPVEYOR_PULL_REQUEST_NUMBER)
 
     if ($IsInPullRequest) {
         if (-not($Silent)) {
