@@ -365,7 +365,7 @@ namespace AddDbaComputerCertificateTest {
             }
             $sourceEntry = Get-DbaComputerCertificate @splatSourceEntry
             $splatSameComputer = @{
-                ComputerName    = $resolvedComputer.FQDN
+                ComputerName    = $resolvedComputer.FullComputerName
                 SecurePassword  = $keyPfxPassword
                 Flag            = "NonExportable"
                 EnableException = $true
@@ -516,7 +516,7 @@ Describe "$CommandName with a certificate of another computer" -Tag IntegrationT
 
             $remoteComputer = Resolve-DbaNetworkName -ComputerName ([DbaInstanceParameter]$TestConfig.InstanceSingle).ComputerName
             $remoteShortName = $remoteComputer.ComputerName
-            $remoteFullName = $remoteComputer.FQDN
+            $remoteFullName = $remoteComputer.FullComputerName
             $remotePassword = Get-RandomPassword
             # An account that does not exist, so that the failed logons cannot lock out a real one
             $wrongCredential = New-Object System.Management.Automation.PSCredential ("$env:USERDOMAIN\dbatoolsci_nobody_$(Get-Random)", (Get-RandomPassword))
@@ -585,9 +585,20 @@ Describe "$CommandName with a certificate of another computer" -Tag IntegrationT
                     ArgumentList = $remoteThumbprint
                 }
                 $null = Invoke-Command2 @splatRemoveRemoteCopy
-                Remove-Item -LiteralPath "Cert:\CurrentUser\AddressBook\$remoteThumbprint" -DeleteKey -ErrorAction SilentlyContinue
+                $splatRemoveLocalCopy = @{
+                    LiteralPath = "Cert:\CurrentUser\AddressBook\$remoteThumbprint"
+                    DeleteKey   = $true
+                    ErrorAction = "SilentlyContinue"
+                }
+                Remove-Item @splatRemoveLocalCopy
             }
-            Remove-Item -Path $remoteBackupPath -Recurse -Force -ErrorAction SilentlyContinue
+            $splatRemoveBackupPath = @{
+                Path        = $remoteBackupPath
+                Recurse     = $true
+                Force       = $true
+                ErrorAction = "SilentlyContinue"
+            }
+            Remove-Item @splatRemoveBackupPath
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }

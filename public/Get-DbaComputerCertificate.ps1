@@ -150,8 +150,10 @@ function Get-DbaComputerCertificate {
                 # A folder of the StoreName enum by its enum name, so that CertificateAuthority opens CA. Every other folder, such as
                 # WebHosting or Remote Desktop, by its own name. Those used to fail the validation of the parameter, which the catch
                 # below hid, so that the folder looked empty.
-                $foldername = $Folder -as [System.Security.Cryptography.X509Certificates.StoreName]
-                if ($null -eq $foldername) {
+                # Only an actual name of the enum: -as would also turn a number into one of its values
+                if ([System.Enum]::GetNames([System.Security.Cryptography.X509Certificates.StoreName]) -contains $Folder) {
+                    $foldername = [System.Security.Cryptography.X509Certificates.StoreName]$Folder
+                } else {
                     $foldername = [string]$Folder
                 }
                 # OpenExistingOnly, so that a misspelled folder is not created by reading it

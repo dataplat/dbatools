@@ -83,10 +83,10 @@ function Invoke-Command2 {
         # sessions with different Authentication should have different session names
         # The same for different accounts: a session opened with one credential ran later calls with another credential, or with
         # none, as the account of the first call.
-        if ($Credential.UserName) {
-            $sessionAccount = $Credential.UserName -replace "[^\w.@-]", "_"
-        } elseif ($Credential) {
-            $sessionAccount = "$Credential" -replace "[^\w.@-]", "_"
+        # The account name goes in hex, so that no two names map to the same session and none matches the current account.
+        if ($Credential) {
+            $accountName = if ($Credential.UserName) { $Credential.UserName } else { "$Credential" }
+            $sessionAccount = "user" + ([System.BitConverter]::ToString([System.Text.Encoding]::UTF8.GetBytes($accountName)) -replace "-", "")
         } else {
             $sessionAccount = "current"
         }

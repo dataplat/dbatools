@@ -616,7 +616,12 @@ function New-DbaComputerCertificate {
                                 $PSItem
                             }
                             if (-not $readBack) {
-                                Write-Message -Level Warning -Message "The certificate $($imported.Thumbprint -join ", ") was imported into $Store\$Folder on $computer, but could not be read back from there." -Target $computer
+                                $splatReadBackWarning = @{
+                                    Level   = "Warning"
+                                    Message = "The certificate $($imported.Thumbprint -join ", ") was imported into $Store\$Folder on $computer, but could not be read back from there."
+                                    Target  = $computer
+                                }
+                                Write-Message @splatReadBackWarning
                             }
                         } catch {
                             Remove-Item -Path $certDir -Recurse -Force -ErrorAction SilentlyContinue

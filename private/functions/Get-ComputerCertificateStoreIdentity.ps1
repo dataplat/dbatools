@@ -28,6 +28,10 @@ function Get-ComputerCertificateStoreIdentity {
         } finally {
             $baseKey.Close()
         }
+        # Without the MachineGuid two computers of the same name in different domains would look the same
+        if (-not $machineGuid) {
+            throw "Could not read the MachineGuid of $env:COMPUTERNAME, so it cannot tell whether it is the source computer."
+        }
         $identity = "$env:COMPUTERNAME|$machineGuid"
         if ($Store -eq "CurrentUser") {
             $identity += "|$([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"

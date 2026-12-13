@@ -299,10 +299,20 @@ function Add-DbaComputerCertificate {
                     # The names cannot tell: one computer has several, and two computers in different domains can share one.
                     try {
                         if (-not $sourceIdentity) {
-                            $sourceIdentity = Get-ComputerCertificateStoreIdentity -ComputerName $sourceComputer -Credential $sourceAccount -Store $sourceStore
+                            $splatSourceIdentity = @{
+                                ComputerName = $sourceComputer
+                                Credential   = $sourceAccount
+                                Store        = $sourceStore
+                            }
+                            $sourceIdentity = Get-ComputerCertificateStoreIdentity @splatSourceIdentity
                         }
                         if (-not $destinationIdentities.ContainsKey($computer.ComputerName)) {
-                            $destinationIdentities[$computer.ComputerName] = Get-ComputerCertificateStoreIdentity -ComputerName $computer -Credential $Credential -Store $Store
+                            $splatDestinationIdentity = @{
+                                ComputerName = $computer
+                                Credential   = $Credential
+                                Store        = $Store
+                            }
+                            $destinationIdentities[$computer.ComputerName] = Get-ComputerCertificateStoreIdentity @splatDestinationIdentity
                         }
                     } catch {
                         $splatFailure = @{
