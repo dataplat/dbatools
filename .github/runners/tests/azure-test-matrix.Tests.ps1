@@ -23,6 +23,11 @@ Describe $CommandName {
         foreach ($folder in @("tests", "public", "private")) {
             Copy-Item -Path "$root/$folder" -Destination $repo -Recurse
         }
+        $fleet = Join-Path $repo ".github/runners"
+        $null = New-Item -Path $fleet -ItemType Directory -Force
+        foreach ($item in @("controller", "tests", "image-scripts", "runner-policy.ps1", "janitor-runbook.ps1", "azure-test-matrix.ps1", "bootstrap-runner.ps1")) {
+            Copy-Item -Path "$root/.github/runners/$item" -Destination $fleet -Recurse
+        }
         git -C $repo add --all
         git -C $repo commit -q -m "Baseline"
         if ($LASTEXITCODE) {
@@ -167,6 +172,53 @@ Describe $CommandName {
         }
     }
 
+    It "keeps the general module check alongside the dedicated fleet suite for controller changes" {
+        $paths = @(
+            ".github/runners/controller/Modules/FleetCore/FleetCore.psm1"
+            ".github/runners/tests/released-runner.Tests.ps1"
+        )
+        $matrix = Get-PlanForChange -Paths $paths
+        $matrix.include.Count | Should -Be 1
+        $matrix.include[0].files | Should -Be "dbatools.Tests.ps1"
+    }
+
+    It "keeps only the general module check for the policy and janitor" {
+        $paths = @(".github/runners/runner-policy.ps1", ".github/runners/janitor-runbook.ps1")
+        $matrix = Get-PlanForChange -Paths $paths
+        $matrix.include.Count | Should -Be 1
+        $matrix.include[0].files | Should -Be "dbatools.Tests.ps1"
+    }
+
+    BeforeDiscovery {
+        $sharedChanges = @(
+            @{ SharedPath = "tests/appveyor.common.ps1" }
+            @{ SharedPath = ".github/runners/azure-test-matrix.ps1" }
+            @{ SharedPath = ".github/runners/bootstrap-runner.ps1" }
+            @{ SharedPath = ".github/runners/image-scripts/step1-tools.ps1" }
+            @{ SharedPath = ".github/runners/tests/helper.ps1" }
+        )
+    }
+
+    It "keeps full coverage when a controller change also touches <SharedPath>" -ForEach $sharedChanges {
+        $matrix = Get-PlanForChange -Paths @(".github/runners/controller/profile.ps1", $SharedPath)
+        $matrix.include.Count | Should -Be 10
+    }
+
+    It "keeps full coverage for a deleted fleet file" {
+        $base = git -C $repo rev-parse HEAD
+        git -C $repo rm -q .github/runners/controller/host.json
+        $LASTEXITCODE | Should -Be 0
+        git -C $repo commit -qm "Remove a controller file"
+        $LASTEXITCODE | Should -Be 0
+        $splatPlan = @{
+            ModuleBase = $repo
+            BaseSha    = $base
+            HeadSha    = git -C $repo rev-parse HEAD
+        }
+        $matrix = New-AzureTestMatrix @splatPlan
+        $matrix.include.Count | Should -Be 10
+    }
+
     It "plans one default worker for a change to the general test alone" {
         $matrix = Get-PlanForChange -Paths "tests/dbatools.Tests.ps1"
         $matrix.include.Count | Should -Be 1
@@ -262,5 +314,37 @@ Describe $CommandName {
             $env:DBATOOLS_TEST_FILES = $value
             { Get-TestsForBuildScenario -ModuleBase $repo -Silent } | Should -Throw
         }
+    }
+
+    It "finds callers added on development without treating its harness changes as PR changes" {
+        $base = git -C $repo rev-parse HEAD
+        git -C $repo checkout -q -b feature
+        Add-Content -LiteralPath "$repo/private/functions/ConvertTo-JsDate.ps1" -Value " "
+        Add-Content -LiteralPath "$repo/.github/runners/controller/profile.ps1" -Value " "
+        git -C $repo commit -qam "Change a helper and the fleet controller"
+        $LASTEXITCODE | Should -Be 0
+        git -C $repo checkout -q -b updated-base $base
+        Add-Content -LiteralPath "$repo/tests/appveyor.common.ps1" -Value " "
+        Add-Content -LiteralPath "$repo/public/Backup-DbaComputerCertificate.ps1" -Value "ConvertTo-JsDate"
+        git -C $repo commit -qam "Change the harness and introduce a caller"
+        $LASTEXITCODE | Should -Be 0
+        git -C $repo checkout -q feature
+        git -C $repo merge -q --no-edit updated-base
+        $LASTEXITCODE | Should -Be 0
+        git -C $repo checkout -q updated-base
+        git -C $repo merge -q --no-edit --no-ff feature
+        $LASTEXITCODE | Should -Be 0
+        $splatPlan = @{
+            ModuleBase = $repo
+            BaseSha    = git -C $repo rev-parse "HEAD^1"
+            HeadSha    = git -C $repo rev-parse HEAD
+        }
+        $matrix = New-AzureTestMatrix @splatPlan
+        $files = $matrix.include.files -split "\|"
+        $files | Should -Not -Contain "appveyor.common.Tests.ps1"
+        $files | Should -Contain "Backup-DbaComputerCertificate.Tests.ps1"
+        $files | Should -Contain "ConvertTo-DbaTimeline.Tests.ps1"
+        $files | Should -Contain "dbatools.Tests.ps1"
+        $matrix.include.Count | Should -BeLessThan 10
     }
 }
