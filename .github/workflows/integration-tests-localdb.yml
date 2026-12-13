@@ -1,0 +1,60 @@
+name: Run LocalDB Integration Tests
+
+on:
+  push:
+    branches-ignore:
+      - master
+    tags-ignore:
+      - "**"
+    paths:
+      - "public/Get-DbaLocalDbInstance.ps1"
+      - "private/functions/Initialize-LocalDbApi.ps1"
+      - "tests/Get-DbaLocalDbInstance.Tests.ps1"
+      - ".github/workflows/integration-tests-localdb.yml"
+  pull_request:
+    paths:
+      - "public/Get-DbaLocalDbInstance.ps1"
+      - "private/functions/Initialize-LocalDbApi.ps1"
+      - "tests/Get-DbaLocalDbInstance.Tests.ps1"
+      - ".github/workflows/integration-tests-localdb.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: integration-tests-localdb-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  localdb-tests:
+    # The hosted Windows image includes LocalDB with Visual Studio.
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install dbatools.library and Pester
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          ./.github/scripts/install-dbatools-library.ps1
+          Install-Module -Name Pester -RequiredVersion 6.0.0 -Force -Scope CurrentUser -SkipPublisherCheck
+
+      - name: Test LocalDB discovery
+        run: |
+          Import-Module Pester -RequiredVersion 6.0.0
+          Import-Module ./dbatools.psd1 -ErrorAction Stop
+          $module = Get-Module dbatools | Where-Object ModuleType -eq "Script"
+          $TestConfig = & $module { Get-TestConfig }
+          $config = New-PesterConfiguration
+          $config.Run.Path = "tests/Get-DbaLocalDbInstance.Tests.ps1"
+          $config.Run.Exit = $true
+          $config.Output.Verbosity = "Detailed"
+          Invoke-Pester -Configuration $config
