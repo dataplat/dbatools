@@ -94,8 +94,10 @@ existing policies. This setting does not change the legacy CLI or the janitor.
   after three more seconds. Three failed scans or an incomplete job or runner
   page stop the pass. The next event or safety timer retries with fresh state.
 * When Azure lists no VMs but still reports a positive scale set capacity,
-  wait three seconds before increasing it. Confirm the same settled capacity
-  and an empty inventory. If either changed, defer growth to the next pass.
+  wait three seconds before increasing it. Verify the inventory is still
+  empty with no online runners. If nominal capacity fell to zero, request
+  only the quota-limited increase. Keep the original target for unchanged
+  drift and defer on other changes.
 * Check `MAX_RUNNERS` against the combined targets for selected and legacy pools.
   Before cleanup, count each pool’s busy, idle and starting machines. Credit
   an unassigned VM to at most one deficit. A surplus in a different pool

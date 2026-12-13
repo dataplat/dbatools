@@ -905,20 +905,31 @@ Describe "East US runner quota" -Tag UnitTests {
         }
     }
 
-    It "rejects a stale nominal count while the final VM is being deleted" {
+    It "requests one VM when the last deletion clears the old nominal capacity" {
         InModuleScope FleetCore {
-            $snapshot = @{ Nominal = 1; ProvisioningState = "Succeeded"; State = @{ Vms = @() } }
-            $confirmation = @{ Nominal = 0; ProvisioningState = "Succeeded"; State = @{ Vms = @() } }
-            Test-FleetEmptyGrowth -Snapshot $snapshot -Confirmation $confirmation | Should -BeFalse
+            $state = @{ Vms = @(); Runners = @() }
+            $confirmation = @{ Nominal = 0; ProvisioningState = "Succeeded"; State = $state }
+            $splatConfirm = @{
+                Snapshot     = @{ Nominal = 1; ProvisioningState = "Succeeded"; State = $state }
+                Confirmation = $confirmation
+                NewCapacity  = 2
+            }
+            Get-ConfirmedEmptyFleetCapacity @splatConfirm | Should -Be 1
             $confirmation.Nominal = 1
-            Test-FleetEmptyGrowth -Snapshot $snapshot -Confirmation $confirmation | Should -BeTrue
+            Get-ConfirmedEmptyFleetCapacity @splatConfirm | Should -Be 2
+            $confirmation.Nominal = 2
+            Get-ConfirmedEmptyFleetCapacity @splatConfirm | Should -BeNullOrEmpty
+            $confirmation.Nominal = 0
             $confirmation.ProvisioningState = "Updating"
-            Test-FleetEmptyGrowth -Snapshot $snapshot -Confirmation $confirmation | Should -BeFalse
+            Get-ConfirmedEmptyFleetCapacity @splatConfirm | Should -BeNullOrEmpty
             $confirmation.ProvisioningState = "Succeeded"
-            $confirmation.State.Vms = @(@{ name = "new" })
-            Test-FleetEmptyGrowth -Snapshot $snapshot -Confirmation $confirmation | Should -BeFalse
-            $confirmation.State.Vms = $null
-            Test-FleetEmptyGrowth -Snapshot $snapshot -Confirmation $confirmation | Should -BeFalse
+            $state.Runners = @(@{ status = "online" })
+            Get-ConfirmedEmptyFleetCapacity @splatConfirm | Should -BeNullOrEmpty
+            $state.Runners = @()
+            $state.Vms = @(@{ name = "new" })
+            Get-ConfirmedEmptyFleetCapacity @splatConfirm | Should -BeNullOrEmpty
+            $state.Vms = $null
+            Get-ConfirmedEmptyFleetCapacity @splatConfirm | Should -BeNullOrEmpty
         }
     }
 

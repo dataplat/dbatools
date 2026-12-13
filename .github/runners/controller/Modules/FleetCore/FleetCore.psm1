@@ -2148,18 +2148,24 @@ function Get-FleetFinalCapacityStep {
     Limit-FleetGrowth -Snapshot $Snapshot -Capacity $step
 }
 
-function Test-FleetEmptyGrowth {
-    param($Snapshot, $Confirmation)
+function Get-ConfirmedEmptyFleetCapacity {
+    param($Snapshot, $Confirmation, [int]$NewCapacity)
 
     # The last VM disappeared from the list two seconds before its deletion
     # finished. Adding demand to its old nominal count bought an extra VM.
-    # Require the same settled capacity and empty inventory on both reads.
-    $null -ne $Confirmation -and
-        $null -ne $Confirmation.State.Vms -and
-        $Confirmation.State.Vms.Count -eq 0 -and
-        $Confirmation.Nominal -eq $Snapshot.Nominal -and
-        $Confirmation.ProvisioningState -eq $Snapshot.ProvisioningState -and
-        $Confirmation.ProvisioningState -in @("Succeeded", "Failed", "Canceled")
+    if ($null -eq $Confirmation.State.Vms -or $Confirmation.State.Vms.Count -ne 0 -or
+        $null -eq $Confirmation.State.Runners -or ($Confirmation.State.Runners | Where-Object status -EQ "online") -or
+        $Confirmation.ProvisioningState -notin @("Succeeded", "Failed", "Canceled") -or
+        $Confirmation.ProvisioningState -ne $Snapshot.ProvisioningState) {
+        return
+    }
+    if ($Confirmation.Nominal -eq $Snapshot.Nominal) {
+        return $NewCapacity
+    }
+    if ($Confirmation.Nominal -eq 0) {
+        # The deletion settled. Keep only the already quota-limited increase.
+        return $NewCapacity - $Snapshot.Nominal
+    }
 }
 
 function Set-FleetCapacity {
@@ -2174,10 +2180,19 @@ function Set-FleetCapacity {
         # Only a cold start with apparent nominal drift pays for this check.
         Start-Sleep -Seconds 3
         $confirmation = Get-FleetCapacitySnapshot
-        if (-not (Test-FleetEmptyGrowth -Snapshot $Snapshot -Confirmation $confirmation)) {
-            Write-Warning "VMSS changed while confirming empty inventory. Deferring growth from $capacity to $NewCapacity."
+        $splatConfirm = @{
+            Snapshot     = $Snapshot
+            Confirmation = $confirmation
+            NewCapacity  = $NewCapacity
+        }
+        $confirmed = Get-ConfirmedEmptyFleetCapacity @splatConfirm
+        if ($null -eq $confirmed -or $confirmed -le $confirmation.Nominal) {
+            Write-Warning "Could not confirm empty fleet growth from $capacity to $NewCapacity. Deferring to the next pass."
             return
         }
+        Write-Host "Confirmed empty fleet growth from $($confirmation.Nominal) to $confirmed"
+        $capacity = $confirmation.Nominal
+        $NewCapacity = $confirmed
     }
     # Fire and forget, matching the CLI's --no-wait. Deliberately no in-line
     # readiness poll: the queue is serialized, so a pass that sleeps on
