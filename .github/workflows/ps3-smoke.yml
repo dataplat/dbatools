@@ -38,36 +38,13 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Boot legacy VM, run smoke, tear down
+      - name: Boot legacy VM and run smoke
+        timeout-minutes: 30
         run: |
           set -euo pipefail
           VM="ps3smoke-${{ github.run_number }}"
           # no tr|head pipeline here: with pipefail the SIGPIPE would kill the step
           PASS="Db$(openssl rand -hex 10)!5k"
-
-          # an NRP transient (NetworkingInternalOperationError) has leaked a VM before,
-          # and the || true made it invisible: retry each delete, then surface anything
-          # left behind as a warning annotation instead of failing the smoke verdict
-          retry() {
-            for attempt in 1 2 3; do
-              "$@" && return 0
-              echo "delete attempt $attempt failed, retrying in 30s: $*"
-              sleep 30
-            done
-            return 1
-          }
-
-          cleanup() {
-            echo "== cleanup"
-            retry az vm delete -g "$RG" -n "$VM" --yes || true
-            retry az network nic delete -g "$RG" -n "${VM}VMNic" || true
-            retry az network public-ip delete -g "$RG" -n "${VM}PublicIP" || true
-            leaked=$(az resource list -g "$RG" --query "[?contains(name, '$VM')].name" -o tsv 2>/dev/null | paste -sd, - || true)
-            if [ -n "$leaked" ]; then
-              echo "::warning::ps3-smoke cleanup leaked $leaked in $RG -- delete manually"
-            fi
-          }
-          trap cleanup EXIT
 
           echo "== creating $VM from the legacy 2012 image (ephemeral OS disk)"
           az vm create -g "$RG" -n "$VM" \
@@ -101,5 +78,45 @@ jobs:
             echo "smoke green"
           else
             echo "::error::ps3-smoke failed -- see summary"
+            exit 1
+          fi
+
+      - name: Renew Azure login for cleanup
+        if: always()
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Delete and verify smoke resources
+        if: always()
+        run: |
+          set -euo pipefail
+          VM="ps3smoke-${{ github.run_number }}"
+
+          # Retry transient Azure deletion failures and verify the exact resources.
+          retry() {
+            for attempt in 1 2 3; do
+              "$@" && return 0
+              if [ "$attempt" -lt 3 ]; then
+                echo "delete attempt $attempt failed, retrying in 30s: $*"
+                sleep 30
+              fi
+            done
+            return 1
+          }
+
+          retry az vm delete -g "$RG" -n "$VM" --yes || true
+          retry az network nic delete -g "$RG" -n "${VM}VMNic" || true
+          retry az network public-ip delete -g "$RG" -n "${VM}PublicIP" || true
+
+          if ! leaked=$(az resource list -g "$RG" --query "[?name=='$VM' || name=='${VM}VMNic' || name=='${VM}PublicIP'].name" -o tsv); then
+            echo "::error::Could not verify ps3-smoke cleanup in $RG"
+            exit 1
+          fi
+          if [ -n "$leaked" ]; then
+            echo "::error::ps3-smoke cleanup left resources in $RG"
+            printf '%s\n' "$leaked"
             exit 1
           fi
