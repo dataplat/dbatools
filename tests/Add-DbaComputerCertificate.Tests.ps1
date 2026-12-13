@@ -396,6 +396,13 @@ Describe "$CommandName from a Windows certificate store" -Tag IntegrationTests {
         $source = New-SelfSignedCertificate @splatSource
         $persisted = New-SelfSignedCertificate @splatSource
         $aliased = New-SelfSignedCertificate @splatSource
+        $caStore = New-Object System.Security.Cryptography.X509Certificates.X509Store -ArgumentList "CA", "CurrentUser"
+        try {
+            $caStore.Open("ReadWrite, OpenExistingOnly")
+            $caStore.Add($aliased)
+        } finally {
+            $caStore.Close()
+        }
         $splatSource.KeyExportPolicy = "NonExportable"
         $locked = New-SelfSignedCertificate @splatSource
         $splatCopy = @{
@@ -481,6 +488,48 @@ Describe "$CommandName from a Windows certificate store" -Tag IntegrationTests {
         $pfx.Length | Should -BeGreaterThan 0
     }
 
+    It "copies a private key selected through CertificateAuthority and skips the source CA store" {
+        $splatFindCa = @{
+            Store           = "CurrentUser"
+            Folder          = "CertificateAuthority"
+            Thumbprint      = $aliased.Thumbprint
+            EnableException = $true
+        }
+        $entry = Get-DbaComputerCertificate @splatFindCa
+        $entry.HasPrivateKey | Should -BeTrue
+        $splatSkipCa = @{
+            Store           = "CurrentUser"
+            Folder          = "CA"
+            SecurePassword  = $splatCopy.SecurePassword
+            Flag            = "NonExportable"
+            EnableException = $true
+        }
+        $entry | Add-DbaComputerCertificate @splatSkipCa | Should -BeNullOrEmpty
+
+        # A previously selected certificate can carry only the caller's folder spelling.
+        $olderEntry = $entry | Select-Object -Property * -ExcludeProperty SourceStoreName
+        $olderEntry | Add-DbaComputerCertificate @splatSkipCa | Should -BeNullOrEmpty
+        $copy = $olderEntry | Add-DbaComputerCertificate @splatCopy -EnableException
+        $copy.Thumbprint | Should -Be $aliased.Thumbprint
+        $copy.HasPrivateKey | Should -BeTrue
+        $entry.SourceStoreName | Should -Be "CA"
+        $entry.Folder | Should -Be "CertificateAuthority"
+        $splatCaBackup = @{
+            FilePath        = "$TestDrive\ca.pfx"
+            Type            = "Pfx"
+            SecurePassword  = $splatCopy.SecurePassword
+            EnableException = $true
+        }
+        $backup = $entry | Backup-DbaComputerCertificate @splatCaBackup
+        $pfx = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $backup.FullName, $splatCopy.SecurePassword
+        try {
+            $pfx.Thumbprint | Should -Be $aliased.Thumbprint
+            $pfx.HasPrivateKey | Should -BeTrue
+        } finally {
+            $pfx.Reset()
+        }
+    }
+
     It "leaves the source alone when it also appears as a destination" {
         $entry = Get-DbaComputerCertificate -Store CurrentUser -Thumbprint $locked.Thumbprint
         $result = $entry | Add-DbaComputerCertificate -Store CurrentUser -EnableException
@@ -524,13 +573,24 @@ Describe "$CommandName with a certificate of another computer" -Tag IntegrationT
             $null = New-Item -Path $remoteBackupPath -ItemType Directory
 
             $newRemoteCertificate = {
-                param ($Subject)
+                param ($Subject, $Folder = "My")
                 $splatRemoteCertificate = @{
                     Subject           = $Subject
                     CertStoreLocation = "Cert:\LocalMachine\My"
                     KeyExportPolicy   = "Exportable"
                 }
-                (New-SelfSignedCertificate @splatRemoteCertificate).Thumbprint
+                $remoteCert = New-SelfSignedCertificate @splatRemoteCertificate
+                if ($Folder -eq "CA") {
+                    $remoteCaStore = New-Object System.Security.Cryptography.X509Certificates.X509Store -ArgumentList "CA", "LocalMachine"
+                    try {
+                        $remoteCaStore.Open("ReadWrite, OpenExistingOnly")
+                        $remoteCaStore.Add($remoteCert)
+                        Remove-Item -LiteralPath "Cert:\LocalMachine\My\$($remoteCert.Thumbprint)"
+                    } finally {
+                        $remoteCaStore.Close()
+                    }
+                }
+                $remoteCert.Thumbprint
             }
             $splatNewRemote = @{
                 ComputerName = $remoteShortName
@@ -539,6 +599,8 @@ Describe "$CommandName with a certificate of another computer" -Tag IntegrationT
                 Raw          = $true
             }
             $remoteThumbprint = Invoke-Command2 @splatNewRemote
+            $splatNewRemote.ArgumentList = "CN=dbatoolsci-$(Get-Random)", "CA"
+            $remoteCaThumbprint = Invoke-Command2 @splatNewRemote
 
             # Remove-Item -DeleteKey cannot remove a key in a WinRM session (#10823), so the key file is deleted by name.
             $removeEntryAndKey = {
@@ -571,6 +633,14 @@ Describe "$CommandName with a certificate of another computer" -Tag IntegrationT
         AfterAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
+            if ($remoteCaThumbprint) {
+                $splatRemoveRemoteCa = @{
+                    ComputerName = $remoteShortName
+                    ScriptBlock  = $removeEntryAndKey
+                    ArgumentList = $remoteCaThumbprint, @("CA")
+                }
+                $null = Invoke-Command2 @splatRemoveRemoteCa
+            }
             if ($remoteThumbprint) {
                 $splatRemoveRemote = @{
                     ComputerName = $remoteShortName
@@ -581,8 +651,15 @@ Describe "$CommandName with a certificate of another computer" -Tag IntegrationT
                 # New-SelfSignedCertificate also put a copy without the key into the intermediate authorities of the account there
                 $splatRemoveRemoteCopy = @{
                     ComputerName = $remoteShortName
-                    ScriptBlock  = { param ($Thumbprint) Remove-Item -Path "Cert:\CurrentUser\CA\$Thumbprint" -ErrorAction SilentlyContinue }
-                    ArgumentList = $remoteThumbprint
+                    ScriptBlock  = {
+                        param ($Thumbprints)
+                        foreach ($thumbprint in $Thumbprints) {
+                            if ($thumbprint) {
+                                Remove-Item -LiteralPath "Cert:\CurrentUser\CA\$thumbprint" -ErrorAction SilentlyContinue
+                            }
+                        }
+                    }
+                    ArgumentList = , @($remoteThumbprint, $remoteCaThumbprint)
                 }
                 $null = Invoke-Command2 @splatRemoveRemoteCopy
                 $splatRemoveLocalCopy = @{
@@ -669,6 +746,42 @@ Describe "$CommandName with a certificate of another computer" -Tag IntegrationT
             $remoteBackup = $entry | Backup-DbaComputerCertificate @splatRemoteBackup
             @($remoteBackup).Count | Should -Be 1
             $remoteBackup.Length | Should -BeGreaterThan 0
+        }
+
+        It "Should reopen the remote CA store and preserve its key when the source is also a destination" {
+            $splatFindRemoteCa = @{
+                ComputerName    = $remoteShortName
+                Folder          = "CertificateAuthority"
+                Thumbprint      = $remoteCaThumbprint
+                EnableException = $true
+            }
+            $entry = Get-DbaComputerCertificate @splatFindRemoteCa
+            $entry.HasPrivateKey | Should -BeTrue
+            $entry.SourceStoreName | Should -Be "CA"
+            $splatSameCa = @{
+                ComputerName    = $remoteFullName
+                Folder          = "CA"
+                SecurePassword  = $remotePassword
+                Flag            = "NonExportable"
+                EnableException = $true
+            }
+            $entry | Add-DbaComputerCertificate @splatSameCa | Should -BeNullOrEmpty
+
+            $splatBackupCa = @{
+                Path            = $remoteBackupPath
+                Type            = "Pfx"
+                SecurePassword  = $remotePassword
+                EnableException = $true
+            }
+            $backup = $entry | Backup-DbaComputerCertificate @splatBackupCa
+            @($backup).Count | Should -Be 1
+            $pfx = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $backup.FullName, $remotePassword
+            try {
+                $pfx.Thumbprint | Should -Be $remoteCaThumbprint
+                $pfx.HasPrivateKey | Should -BeTrue
+            } finally {
+                $pfx.Reset()
+            }
         }
 
         It "Should give a copy on that computer a key of its own" {

@@ -286,7 +286,7 @@ function Add-DbaComputerCertificate {
                     $sourceComputer = if ($cert.SourceComputerName) { $cert.SourceComputerName } else { $cert.ComputerName }
                     $sourceAccount = $SourceCredential
                     $sourceStore = $cert.Store
-                    $sourceFolder = $cert.Folder
+                    $sourceFolder = Get-ComputerCertificateSourceStoreName -Certificate $cert
                 } elseif ($cert -is [System.Security.Cryptography.X509Certificates.X509Certificate2] -and $cert.PSParentPath -match "::(CurrentUser|LocalMachine)\\([^\\]+)$") {
                     $sourceComputer = $env:COMPUTERNAME
                     $sourceStore = $Matches[1]

@@ -56,11 +56,12 @@ function Export-ComputerCertificate {
     }
 
     $sourceComputer = if ($Certificate.SourceComputerName) { $Certificate.SourceComputerName } else { $Certificate.ComputerName }
+    $sourceFolder = Get-ComputerCertificateSourceStoreName -Certificate $Certificate
     $splatExport = @{
         ComputerName = $sourceComputer
         Credential   = $Credential
         ScriptBlock  = $exportKey
-        ArgumentList = $Certificate.Store, $Certificate.Folder, $Certificate.Thumbprint, $SecurePassword
+        ArgumentList = $Certificate.Store, $sourceFolder, $Certificate.Thumbprint, $SecurePassword
         ErrorAction  = "Stop"
         Raw          = $true
     }

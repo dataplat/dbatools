@@ -79,6 +79,7 @@ function Get-DbaComputerCertificate {
         - HasPrivateKey: Boolean indicating if the certificate in the store has a private key, also for remote computers
         - EnhancedKeyUsageList: The enhanced key usages of the certificate, including the ones the certificate store adds, also for remote computers
         - SourceComputerName: For a remote store, the address used to connect to the computer, retained for a later export
+        - SourceStoreName: The Windows name of the opened store (for example, CA for CertificateAuthority), retained for a later export
         - PrivateKey: The private key object, only for the local computer. It is $null for a remote computer, also when HasPrivateKey is True, and in Windows PowerShell also for a key of a Key Storage Provider (CNG)
         - Version: The X.509 certificate version
         - SerialNumber: The serial number assigned by the issuer
@@ -172,15 +173,21 @@ function Get-DbaComputerCertificate {
                     [string]$Folder,
                     [ValidateSet("ReadOnly", "ReadWrite")]
                     [string]$Flag = "ReadOnly",
-                    [string[]]$Thumbprint,
-                    [System.Security.Cryptography.X509Certificates.X509Store[]]$InputObject
+                    [string[]]$Thumbprint
                 )
 
-                if (-not $InputObject) {
-                    $InputObject += Get-CoreCertStore -Store $Store -Folder $Folder -Flag $Flag
+                $splatCoreStore = @{
+                    Store  = $Store
+                    Folder = $Folder
+                    Flag   = $Flag
                 }
-
-                $certs = ($InputObject).Certificates
+                $openedStore = Get-CoreCertStore @splatCoreStore
+                try {
+                    $sourceStoreName = $openedStore.Name
+                    $certs = $openedStore.Certificates
+                } finally {
+                    $openedStore.Close()
+                }
 
                 if ($Thumbprint) {
                     $certs = $certs | Where-Object Thumbprint -in $Thumbprint
@@ -197,6 +204,7 @@ function Get-DbaComputerCertificate {
                     Add-Member -Force -InputObject $c -NotePropertyName HasKey -NotePropertyValue $c.HasPrivateKey
                     Add-Member -Force -InputObject $c -NotePropertyName EkuList -NotePropertyValue $c.EnhancedKeyUsageList
                     Add-Member -Force -InputObject $c -NotePropertyName Store -NotePropertyValue $Store
+                    Add-Member -Force -InputObject $c -NotePropertyName SourceStoreName -NotePropertyValue $sourceStoreName
                     Add-Member -Force -InputObject $c -NotePropertyName Folder -NotePropertyValue $Folder -Passthru
                 }
             }
