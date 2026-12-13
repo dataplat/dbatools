@@ -22,13 +22,14 @@ function Invoke-FleetLeaseRequest {
         $headers["x-ms-lease-id"] = $Lease.Id
     }
     $splatRequest = @{
-        Method             = "Put"
-        Uri                = $Lease.Uri
-        Headers            = $headers
-        TimeoutSec         = 10
-        MaximumRedirection = 0
-        SkipHttpErrorCheck = $true
-        ErrorAction        = "Stop"
+        Method                   = "Put"
+        Uri                      = $Lease.Uri
+        Headers                  = $headers
+        ConnectionTimeoutSeconds = 10
+        OperationTimeoutSeconds  = 10
+        MaximumRedirection       = 0
+        SkipHttpErrorCheck       = $true
+        ErrorAction              = "Stop"
     }
     # Measure from before the request. Stop sending writes ten seconds early
     # even if the renewal thread stalls or the host was suspended.
@@ -58,6 +59,7 @@ function Enter-FleetLease {
             Authorization = $Authorization
             Id            = [guid]::NewGuid().ToString()
             Deadline      = 0
+            Ready         = New-Object -TypeName System.Threading.ManualResetEventSlim
             Stop          = New-Object -TypeName System.Threading.ManualResetEventSlim
         })
     # A busy lease is retried by the queue until the nudge goes stale.
@@ -77,11 +79,19 @@ function Enter-FleetLease {
         $lease.Worker = [powershell]::Create()
         $renew = {
             param($Lease, $Path)
-            . $Path
-            Update-FleetLease -Lease $Lease
+            $ErrorActionPreference = "Stop"
+            try {
+                . $Path
+                Update-FleetLease -Lease $Lease
+            } finally {
+                $Lease.Deadline = 0
+            }
         }
         $null = $lease.Worker.AddScript($renew.ToString()).AddArgument($lease).AddArgument($PSCommandPath)
         $lease.Handle = $lease.Worker.BeginInvoke()
+        if (-not $lease.Ready.Wait(5000) -or $lease.Handle.IsCompleted) {
+            throw "Fleet lease renewal worker failed to start. Refusing to reconcile."
+        }
         $lease
     } catch {
         Exit-FleetLease -Lease $lease
@@ -95,6 +105,7 @@ function Update-FleetLease {
     $until = [Environment]::TickCount64 + 1800000
     $delay = 15000
     try {
+        $Lease.Ready.Set()
         while (-not $Lease.Stop.Wait($delay)) {
             if ([Environment]::TickCount64 -ge [math]::Min([long]$Lease.Deadline, [long]$until)) {
                 break
@@ -102,7 +113,7 @@ function Update-FleetLease {
             try {
                 if ($Lease.Status -eq 401 -and $Lease.Authorization) {
                     $Lease.Authorization = Get-FleetStorageAuthorization
-                    if ([Environment]::TickCount64 -ge $Lease.Deadline) {
+                    if ($Lease.Stop.IsSet -or [Environment]::TickCount64 -ge $Lease.Deadline) {
                         break
                     }
                 }
@@ -128,6 +139,13 @@ function Exit-FleetLease {
     param($Lease)
 
     $Lease.Stop.Set()
+    if ($Lease.Handle -and -not $Lease.Handle.AsyncWaitHandle.WaitOne(15000)) {
+        # EndInvoke and Dispose can both block on a stalled request. The
+        # worker will see Stop before its next renewal. Let the lease expire.
+        Write-Warning "Fleet renewal worker did not stop in 15 seconds. Letting the lease expire."
+        $null = $Lease.Worker.BeginStop($null, $null)
+        return
+    }
     try {
         if ($Lease.Handle) {
             $null = $Lease.Worker.EndInvoke($Lease.Handle)
@@ -138,6 +156,7 @@ function Exit-FleetLease {
         if ($Lease.Worker) {
             $Lease.Worker.Dispose()
         }
+        $Lease.Ready.Dispose()
         $Lease.Stop.Dispose()
     }
     if ($Lease.LastFailure) {
@@ -156,10 +175,11 @@ function Get-FleetStorageAuthorization {
         throw "Live reconciliation requires FLEET_LOCK_ACCOUNT and a managed identity"
     }
     $splatToken = @{
-        Uri         = "$($env:IDENTITY_ENDPOINT)?resource=https://storage.azure.com/&api-version=2019-08-01"
-        Headers     = @{ "X-IDENTITY-HEADER" = $env:IDENTITY_HEADER }
-        TimeoutSec  = 10
-        ErrorAction = "Stop"
+        Uri                      = "$($env:IDENTITY_ENDPOINT)?resource=https://storage.azure.com/&api-version=2019-08-01"
+        Headers                  = @{ "X-IDENTITY-HEADER" = $env:IDENTITY_HEADER }
+        ConnectionTimeoutSeconds = 10
+        OperationTimeoutSeconds  = 10
+        ErrorAction              = "Stop"
     }
     $token = Invoke-RestMethod @splatToken
     if (-not $token.access_token) {

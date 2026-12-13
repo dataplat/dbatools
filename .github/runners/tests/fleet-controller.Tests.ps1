@@ -1195,7 +1195,7 @@ Describe "controller-infra rerun safety" {
         # only meant to refresh a Key Vault reference therefore switched off a working tick.
         function az {
             if ($args[0] -eq "functionapp") {
-                return "[{`"name`":`"GITHUB_APP_ID`",`"value`":`"1234567`"},{`"name`":`"GITHUB_INSTALLATION_ID`",`"value`":`"7654321`"}]"
+                return "[{`"name`":`"GITHUB_APP_ID`",`"value`":`"1234567`"},{`"name`":`"GITHUB_INSTALLATION_ID`",`"value`":`"7654321`"},{`"name`":`"DRY_RUN`",`"value`":`"false`"}]"
             }
             "https://dbatools-fleet-kv.vault.azure.net/secrets/a-secret/0123456789abcdef"
         }
@@ -1205,11 +1205,13 @@ Describe "controller-infra rerun safety" {
         $KeyVaultName = "dbatools-fleet-kv"
         $GitHubAppId = ""
         $GitHubInstallationId = ""
+        $DryRun = "true"
         $settings = @()
 
         . $script:TickDecision
 
         $settings | Should -Contain "AzureWebJobs.SafetyTick.Disabled=0"
+        $settings | Should -Not -Contain "DRY_RUN=true"
     }
 
     It "keeps the tick off when the app carries nothing to run on" {
