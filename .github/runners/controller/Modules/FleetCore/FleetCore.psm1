@@ -26,6 +26,7 @@ class TransientFleetException : System.Exception {
 }
 
 $script:Fleet = $null
+$script:QuotaReadDeniedUntil = @{}
 
 function Resolve-FleetFile {
     [CmdletBinding()]
@@ -191,13 +192,20 @@ function Invoke-WithRetry {
         [Parameter(Mandatory)]
         [string]$Operation,
         [Parameter(Mandatory)]
-        [scriptblock]$Action
+        [scriptblock]$Action,
+        [switch]$ScaleOut
     )
 
     foreach ($attempt in 1..3) {
         try {
             return & $Action
         } catch {
+            # Repeating the same scale request cannot free cores. Keep the pass
+            # alive for registration and cleanup, then price the next pass afresh.
+            if ($ScaleOut -and $PSItem.Exception.Message -match "OperationNotAllowed" -and $PSItem.Exception.Message -match "quota") {
+                Write-Warning "$Operation rejected by Azure quota. Deferring growth until the next pass."
+                return
+            }
             if ($attempt -eq 3) {
                 throw (New-TransientFleetException -Message "$Operation failed after 3 attempts. $($PSItem.Exception.Message)")
             }
@@ -327,7 +335,8 @@ function Invoke-ArmWeb {
         [string]$Method = "Get",
         $Body,
         [Parameter(Mandatory)]
-        [string]$Operation
+        [string]$Operation,
+        [switch]$ScaleOut
     )
 
     $uri = $Path
@@ -344,13 +353,18 @@ function Invoke-ArmWeb {
         $splatRequest["Body"] = ($Body | ConvertTo-Json -Depth 10)
         $splatRequest["ContentType"] = "application/json"
     }
-    Invoke-WithRetry -Operation $Operation -Action {
-        try {
-            Invoke-WebRequest @splatRequest -UseBasicParsing
-        } catch {
-            throw (Get-HttpErrorText -ErrorRecord $PSItem)
+    $splatRetry = @{
+        Operation = $Operation
+        ScaleOut  = $ScaleOut
+        Action    = {
+            try {
+                Invoke-WebRequest @splatRequest -UseBasicParsing
+            } catch {
+                throw (Get-HttpErrorText -ErrorRecord $PSItem)
+            }
         }
     }
+    Invoke-WithRetry @splatRetry
 }
 
 function Invoke-ArmJson {
@@ -383,7 +397,8 @@ function Invoke-ArmList {
         [Parameter(Mandatory)]
         [string]$Path,
         [Parameter(Mandatory)]
-        [string]$Operation
+        [string]$Operation,
+        [scriptblock]$ReadPage
     )
 
     # ARM list operations paginate at the service's discretion, and reading only the
@@ -396,7 +411,11 @@ function Invoke-ArmList {
             Path      = $next
             Operation = $Operation
         }
-        $page = Invoke-ArmJson @splatPage
+        $page = if ($ReadPage) {
+            & $ReadPage $next
+        } else {
+            Invoke-ArmJson @splatPage
+        }
         if ($null -eq $page -or $page.value -isnot [array]) {
             # A list page without a value array is a garbled read, not an empty
             # result -- ARM always ships value as an array, empty or not, so a
@@ -1541,6 +1560,102 @@ function Get-UnallocatedVmPlan {
     }
 }
 
+function Get-FleetComputeUsage {
+    # This read is optional. The controller's resource-group role does not
+    # grant subscription usage access. Avoid delaying the serialized queue
+    # with transport retries or probing a known denial on every nudge.
+    $endpoint = "https://management.azure.com/subscriptions/$($script:Fleet.SubscriptionId)/providers/Microsoft.Compute/locations/eastus/usages"
+    if ($script:QuotaReadDeniedUntil[$endpoint] -gt [DateTimeOffset]::UtcNow) {
+        return
+    }
+    $splatUsage = @{
+        Path      = "${endpoint}?api-version=2024-07-01"
+        Operation = "read East US compute usage"
+        ReadPage  = {
+            param($Uri)
+            if (-not $Uri.StartsWith("${endpoint}?", [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Unexpected compute usage page"
+            }
+            $splatRequest = @{
+                Uri         = $Uri
+                Headers     = @{ Authorization = "Bearer $(Get-ArmToken)" }
+                TimeoutSec  = 5
+                ErrorAction = "Stop"
+            }
+            Invoke-RestMethod @splatRequest
+        }
+    }
+    try {
+        # Only publish the rows if every page was readable.
+        $rows = @(Invoke-ArmList @splatUsage)
+        if (-not $rows) {
+            throw "Empty compute usage response"
+        }
+        $rows
+    } catch {
+        if ($PSItem.Exception.Response.StatusCode -eq 403) {
+            $script:QuotaReadDeniedUntil[$endpoint] = [DateTimeOffset]::UtcNow.AddHours(1)
+        }
+        Write-Warning "East US compute usage unavailable. Using the fleet-only quota estimate."
+    }
+}
+
+function Get-FleetQuotaSlots {
+    param([int]$Actual, [object[]]$Usage)
+
+    # Standard_D4ds_v5 costs four cores in both buckets. A stale usage
+    # sample cannot erase machines already present in the ARM inventory.
+    $coresPerVm = 4
+    $fallbackLimit = 65
+    $slots = 35
+    $estimated = $false
+    foreach ($bucket in @("cores", "standardDDSv5Family")) {
+        $rows = @($Usage | Where-Object { $PSItem.name.value -eq $bucket })
+        $limit = 0
+        $used = 0
+        if ($rows.Count -ne 1 -or $rows[0].unit -ne "Count" -or
+            -not [int]::TryParse([string]$rows[0].limit, [ref]$limit) -or $limit -lt 0 -or
+            -not [int]::TryParse([string]$rows[0].currentValue, [ref]$used) -or $used -lt 0) {
+            if ($Usage) {
+                Write-Warning "Incomplete East US quota data for $bucket. Using the fleet-only estimate for this limit."
+            }
+            $estimated = $true
+            $limit = $fallbackLimit
+            $used = 0
+        }
+        $used = [math]::Max($used, $Actual * $coresPerVm)
+        $free = [int][math]::Floor(([math]::Max(0, $limit - $used)) / $coresPerVm)
+        $slots = [math]::Min($slots, $free)
+    }
+    if ($estimated) {
+        Write-Host "quota source=fleet-estimate fallbackCores=$fallbackLimit actual=$Actual freeSlots=$slots"
+    } else {
+        Write-Host "quota source=subscription actual=$Actual freeSlots=$slots"
+    }
+    $slots
+}
+
+function Limit-FleetGrowth {
+    param($Snapshot, $Capacity)
+
+    # The policy already decided whether growth is safe. Clip only the
+    # positive increment. Never use quota to lower the target or reclaim.
+    if ($null -eq $Capacity -or $Capacity -le $Snapshot.Nominal -or
+        $Snapshot.Location -ne "eastus" -or $Snapshot.Sku -ne "Standard_D4ds_v5" -or
+        $script:Fleet.ResourceGroup -ne "dbatools-ci" -or $script:Fleet.Vmss -ne "dbatools-runners") {
+        return $Capacity
+    }
+    $actual = @($Snapshot.State.Vms).Count
+    $slots = Get-FleetQuotaSlots -Actual $actual -Usage @(Get-FleetComputeUsage)
+    $requested = $Capacity - $Snapshot.Nominal
+    if ($slots -lt $requested) {
+        Write-Host "quota constrained growth: nominal=$($Snapshot.Nominal) actual=$actual requested=$requested available=$slots"
+    }
+    if ($slots -gt 0) {
+        $Snapshot.Nominal + [math]::Min($slots, $requested)
+    }
+}
+
 function Get-FleetGrowthStep {
     param($Snapshot, $Allocation)
 
@@ -1573,7 +1688,8 @@ function Get-FleetGrowthStep {
         ActualCapacity    = $actual
         TargetCapacity    = $actual + [math]::Min($room, $Allocation.Missing)
     }
-    Get-FleetCapacityStep @splatGrowth
+    $step = Get-FleetCapacityStep @splatGrowth
+    Limit-FleetGrowth -Snapshot $Snapshot -Capacity $step
 }
 
 function Get-FleetTrimCandidate {
@@ -1885,6 +2001,8 @@ function Get-FleetVmssCapacity {
     }
     [pscustomobject]@{
         Path              = $vmssPath
+        Location          = [string]$capacityResponse.location
+        Sku               = [string]$capacityResponse.sku.name
         Nominal           = $capacity
         ProvisioningState = [string]$capacityResponse.properties.provisioningState
     }
@@ -1916,6 +2034,8 @@ function Get-FleetCapacitySnapshot {
     }
     [pscustomobject]@{
         Path              = $vmss.Path
+        Location          = $vmss.Location
+        Sku               = $vmss.Sku
         Nominal           = $vmss.Nominal
         ProvisioningState = $vmss.ProvisioningState
         State             = $state
@@ -1958,7 +2078,8 @@ function Get-FleetFinalCapacityStep {
         ActualCapacity    = @($Snapshot.State.Vms).Count
         TargetCapacity    = $Target
     }
-    Get-FleetCapacityStep @splatCapacityStep
+    $step = Get-FleetCapacityStep @splatCapacityStep
+    Limit-FleetGrowth -Snapshot $Snapshot -Capacity $step
 }
 
 function Set-FleetCapacity {
@@ -1980,6 +2101,7 @@ function Set-FleetCapacity {
         Method    = "Patch"
         Body      = @{ sku = @{ capacity = $newCapacity } }
         Operation = "scale VMSS to $newCapacity"
+        ScaleOut  = $newCapacity -gt $capacity
     }
     $null = Invoke-ArmWeb @splatScale
 }

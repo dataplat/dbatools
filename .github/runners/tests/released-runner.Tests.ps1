@@ -734,6 +734,121 @@ Describe "Azure operation completion" -Tag UnitTests {
     }
 }
 
+Describe "East US runner quota" -Tag UnitTests {
+    BeforeEach {
+        InModuleScope FleetCore {
+            $script:Fleet = @{
+                ResourceGroup  = "dbatools-ci"
+                Vmss           = "dbatools-runners"
+                SubscriptionId = "test-subscription"
+                MaxRunners     = 35
+                DemandPools    = @("andreasjordan", "potatoqualitee")
+            }
+            $script:QuotaReadDeniedUntil["https://management.azure.com/subscriptions/test-subscription/providers/Microsoft.Compute/locations/eastus/usages"] = [DateTimeOffset]::UtcNow.AddHours(1)
+            $script:usage = @(
+                @{ name = @{ value = "cores" }; unit = "Count"; currentValue = 64; limit = 65 }
+                @{ name = @{ value = "standardDDSv5Family" }; unit = "Count"; currentValue = 64; limit = 65 }
+            )
+        }
+    }
+
+    It "requires whole slots in both quotas and includes other East US workloads" {
+        InModuleScope FleetCore {
+            Get-FleetQuotaSlots -Actual 12 -Usage $script:usage | Should -Be 0
+            $script:usage[1].currentValue = 48
+            Get-FleetQuotaSlots -Actual 12 -Usage $script:usage | Should -Be 0
+            $script:usage[0].currentValue = 58
+            Get-FleetQuotaSlots -Actual 12 -Usage $script:usage | Should -Be 1
+            $script:usage[1].limit = 51
+            Get-FleetQuotaSlots -Actual 12 -Usage $script:usage | Should -Be 0
+            $script:usage[1].limit = 80
+            $script:usage[0].limit = 80
+            Get-FleetQuotaSlots -Actual 12 -Usage $script:usage | Should -Be 5
+            Get-FleetQuotaSlots -Actual 19 -Usage $script:usage | Should -Be 1
+        }
+    }
+
+    It "keeps a tighter known bound when another quota is incomplete" {
+        InModuleScope FleetCore {
+            Get-FleetQuotaSlots -Actual 8 -Usage @($script:usage[0]) | Should -Be 0
+            $script:usage[0].currentValue = 32
+            $script:usage[1].currentValue = "unavailable"
+            Get-FleetQuotaSlots -Actual 8 -Usage $script:usage | Should -Be 8
+            Get-FleetQuotaSlots -Actual 16 -Usage @() | Should -Be 0
+        }
+    }
+
+    It "clips growth against actual membership without changing demand, cleanup or reclaim" {
+        InModuleScope FleetCore {
+            $state = @{
+                Vms     = @(1..16 | ForEach-Object {
+                        @{
+                            name         = "vm-$PSItem"
+                            provisioning = "Succeeded"
+                            tags         = @{ runnerPool = if ($PSItem -le 9) { "andreasjordan" } else { "potatoqualitee" } }
+                        }
+                    })
+                Runners = @(@{ name = "vm-16"; status = "online"; busy = $true })
+            }
+            $snapshot = @{
+                Sku               = "Standard_D4ds_v5"
+                Location          = "eastus"
+                State             = $state
+                Nominal           = 33
+                ProvisioningState = "Failed"
+            }
+            $plan = @{
+                Desired = @{ andreasjordan = 10; potatoqualitee = 10 }
+                Spent   = @{ "vm-1" = $true }
+            }
+            $allocation = Get-UnallocatedVmPlan -State $state -Plan $plan
+            $allocation.Total | Should -Be 20
+            Get-FleetGrowthStep -Snapshot $snapshot -Allocation $allocation | Should -BeNullOrEmpty
+            Get-FleetFinalCapacityStep -Snapshot $snapshot -Target 20 | Should -BeNullOrEmpty
+            $probes = @(Get-PoolRegistration -State $state -Desired $plan.Desired)
+            $probes.Vm.name | Should -Contain "vm-1"
+            $probes.Vm.name | Should -Not -Contain "vm-16"
+
+            # A confirmed removal releases one physical slot even with 33 nominal.
+            $state.Vms = @($state.Vms | Where-Object name -ne "vm-1")
+            $allocation = Get-UnallocatedVmPlan -State $state -Plan $plan
+            $growth = Get-FleetGrowthStep -Snapshot $snapshot -Allocation $allocation
+            $growth | Should -Be 34
+            Get-FleetFinalCapacityStep -Snapshot $snapshot -Target 20 | Should -Be 34
+            $splatFinal = @{
+                Snapshot    = $snapshot
+                Target      = 20
+                EarlyGrowth = $growth
+            }
+            Get-FleetFinalCapacityStep @splatFinal | Should -BeNullOrEmpty
+            $allocation.Total | Should -Be 20
+            $snapshot.Nominal = 35
+            Get-FleetFinalCapacityStep -Snapshot $snapshot -Target 20 | Should -BeNullOrEmpty
+            $state.Vms = @()
+            $state.Runners = @()
+            Get-FleetFinalCapacityStep -Snapshot $snapshot -Target 20 | Should -Be 0
+            $snapshot.Nominal = 0
+            Get-FleetFinalCapacityStep -Snapshot $snapshot -Target 20 | Should -Be 16
+            $snapshot.Sku = "another-size"
+            Get-FleetFinalCapacityStep -Snapshot $snapshot -Target 20 | Should -Be 20
+        }
+    }
+
+    It "does not retry the same quota rejection during the pass" {
+        InModuleScope FleetCore {
+            $failures = New-Object -TypeName System.Collections.Queue
+            $failures.Enqueue("OperationNotAllowed exceeding approved Total Regional Cores quota")
+            $splatScale = @{
+                Operation = "scale VMSS to 22"
+                ScaleOut  = $true
+                Action    = { throw $failures.Dequeue() }
+            }
+            $warnings = Invoke-WithRetry @splatScale 3>&1
+            "$warnings" | Should -Match "rejected by Azure quota"
+        }
+    }
+}
+
 Describe "Fleet removal telemetry" -Tag UnitTests {
     BeforeEach {
         InModuleScope FleetCore {
@@ -1031,6 +1146,23 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
                 })
             $released = Get-FleetPoolPlan @splatReplay
             $released.UncertainPools | Should -BeNullOrEmpty
+            $released.Desired[$pool] | Should -Be ([math]::Min($cap, $matrix.Count))
+
+            # Replay those released jobs alongside a second pool. Throttling
+            # growth must leave the released target intact for later passes.
+            $quotaSnapshot = @{
+                State             = $script:emptyState
+                Nominal           = 0
+                ProvisioningState = "Succeeded"
+                Location          = "eastus"
+                Sku               = "Standard_D4ds_v5"
+            }
+            $script:Fleet.ResourceGroup = "dbatools-ci"
+            $script:Fleet.Vmss = "dbatools-runners"
+            $script:Fleet.SubscriptionId = "test-subscription"
+            $script:QuotaReadDeniedUntil["https://management.azure.com/subscriptions/test-subscription/providers/Microsoft.Compute/locations/eastus/usages"] = [DateTimeOffset]::UtcNow.AddHours(1)
+            $target = $released.Desired[$pool] + 10
+            Get-FleetFinalCapacityStep -Snapshot $quotaSnapshot -Target $target | Should -Be ([math]::Min(16, $target))
             $released.Desired[$pool] | Should -Be ([math]::Min($cap, $matrix.Count))
 
             # A different pool's last idle VM can drain. Leave the final

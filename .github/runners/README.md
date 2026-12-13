@@ -111,6 +111,31 @@ existing policies. This setting does not change the legacy CLI or the janitor.
   removal and reading inventory for the next stage. Reclaim nominal capacity
   downward only on a verified empty fleet.
 
+### East US core quota
+
+For the `dbatools-ci/dbatools-runners` scale set in East US, each
+`Standard_D4ds_v5` VM consumes four cores against both the regional
+`cores` limit and `standardDDSv5Family`. Before growing, FleetCore takes
+the smaller whole-VM allowance across those two limits. It uses at least
+four cores per actual instance even if the usage response lags. This clips
+only the increase in nominal capacity. Pool demand, cleanup, registration
+and the verified empty-fleet reclaim stay independent of quota.
+
+The resource-group role alone cannot read subscription compute usage.
+The controller backs off for an hour per worker after a 403. For an
+unavailable limit it estimates from the 65 cores verified on December 13,
+2026 and actual runner count. With 16 VMs and 33 nominal slots it requests
+nothing. After one removal it can request 34 nominal, restoring 16 VMs.
+The log distinguishes `source=fleet-estimate` from `source=subscription`.
+
+The fallback cannot see other consumers such as the image builder. Azure
+can also reject a request after a successful read. A synchronous quota
+rejection ends that purchase attempt. Subsequent passes recompute room.
+When quotas change, verify both rows with `az vm list-usage --location eastus`
+and update `$fallbackLimit` in `Get-FleetQuotaSlots` to the smaller confirmed
+limit if the controller still lacks access. Update the quota tests with it.
+Other SKUs and regions keep the existing policy until explicitly mapped.
+
 ### Rollout and rollback
 
 Merging code does not deploy the Function. Before a pilot, verify the deployed
