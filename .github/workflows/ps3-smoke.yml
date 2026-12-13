@@ -91,30 +91,57 @@ jobs:
 
       - name: Delete and verify smoke resources
         if: always()
+        # Deletes stop by minute 17 and the inventory by minute 19, so the check always
+        # reports. After at most 30 minutes of smoke, this still ends inside the job's 55.
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           VM="ps3smoke-${{ github.run_number }}"
 
           # Retry transient Azure deletion failures and verify the exact resources.
+          # an NRP transient (NetworkingInternalOperationError) has leaked a VM before,
+          # and the || true made it invisible: retry each delete, then surface anything
+          # left behind as an error that fails the run
+          # A smoke step stopped by its timeout leaves its Run Command going in Azure for
+          # up to 90 minutes, and that may hold up the VM delete. So retry until a deadline
+          # rather than a fixed count, and bound every call by the time left. Force deletion
+          # skips the graceful shutdown, which a throwaway VM does not need.
+          now() { date +%s; }
+          deadline=$(($(now) + 14 * 60))
           retry() {
-            for attempt in 1 2 3; do
-              "$@" && return 0
-              if [ "$attempt" -lt 3 ]; then
-                echo "delete attempt $attempt failed, retrying in 30s: $*"
-                sleep 30
+            local attempt=1 left output
+            while :; do
+              left=$((deadline - $(now)))
+              # past the deadline, each delete still gets one short attempt
+              if [ "$left" -lt 60 ]; then
+                left=60
               fi
+              if output=$(timeout "$left" "$@" 2>&1); then
+                return 0
+              fi
+              printf '%s\n' "$output"
+              # never created, or deleted by an attempt that timed out on our side
+              if grep -qE '^Code: (Resource)?NotFound$' <<< "$output"; then
+                return 0
+              fi
+              if [ $(($(now) + 30)) -ge "$deadline" ]; then
+                echo "delete attempt $attempt failed, giving up: $*"
+                return 1
+              fi
+              echo "delete attempt $attempt failed, retrying in 30s: $*"
+              attempt=$((attempt + 1))
+              sleep 30
             done
-            return 1
           }
 
-          retry az vm delete -g "$RG" -n "$VM" --yes || true
+          retry az vm delete -g "$RG" -n "$VM" --yes --force-deletion true || true
           retry az network nic delete -g "$RG" -n "${VM}VMNic" || true
           retry az network public-ip delete -g "$RG" -n "${VM}PublicIP" || true
 
           # Azure can change name casing. Match whole names and report the original spelling.
           # With -e, an empty array joined to "" succeeds, but missing or non-array input fails.
           if ! leaked=$(
-            az resource list -g "$RG" -o json |
+            timeout 120 az resource list -g "$RG" -o json |
               jq -er --args '
                 ($ARGS.positional | map(ascii_downcase)) as $expected
                 | arrays
