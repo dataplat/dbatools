@@ -16,6 +16,7 @@ Describe $CommandName -Tag UnitTests {
                 "Path",
                 "FilePath",
                 "Type",
+                "Credential",
                 "EnableException"
             )
             Compare-Object -ReferenceObject $expectedParameters -DifferenceObject $hasParameters | Should -BeNullOrEmpty
@@ -23,7 +24,8 @@ Describe $CommandName -Tag UnitTests {
     }
 }
 
-Describe $CommandName -Tag IntegrationTests -Skip:($PSVersionTable.PSVersion.Major -gt 5) {
+Describe $CommandName -Tag IntegrationTests {
+    # Historical reason for the old skip, now covered by the round trip below.
     # Skip IntegrationTests on pwsh because we need code changes (X509Certificate is immutable on this platform. Use the equivalent constructor instead.)
 
     BeforeAll {
@@ -39,11 +41,17 @@ Describe $CommandName -Tag IntegrationTests -Skip:($PSVersionTable.PSVersion.Maj
         # To test certificate backup, we need a certificate installed on the computer.
 
         # Set variables. They are available in all the It blocks.
-        $certThumbprint = "29C469578D6C6211076A09CEE5C5797EEA0C2713"
-        $certPath = "$($TestConfig.appveyorlabrepo)\certificates\localhost.crt"
+        $password = Get-RandomPassword
 
         # Create the objects.
-        $null = Add-DbaComputerCertificate -Path $certPath
+        $splatSource = @{
+            Subject           = "CN=dbatoolsci-$(Get-Random)"
+            CertStoreLocation = "Cert:\CurrentUser\My"
+            KeyExportPolicy   = "Exportable"
+        }
+        $source = New-SelfSignedCertificate @splatSource
+        $certThumbprint = $source.Thumbprint
+        $entry = Get-DbaComputerCertificate -Store CurrentUser -Thumbprint $certThumbprint
 
         # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
         $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
@@ -54,18 +62,109 @@ Describe $CommandName -Tag IntegrationTests -Skip:($PSVersionTable.PSVersion.Maj
         $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
         # Cleanup all created object.
-        $null = Remove-DbaComputerCertificate -Thumbprint $certThumbprint -ErrorAction SilentlyContinue
+        if ($certThumbprint) {
+            foreach ($folder in "AddressBook", "My") {
+                $splatRemove = @{
+                    LiteralPath = "Cert:\CurrentUser\$folder\$certThumbprint"
+                    DeleteKey   = $true
+                    ErrorAction = "SilentlyContinue"
+                }
+                Remove-Item @splatRemove
+            }
+        }
 
         # Remove the backup directory.
-        Remove-Item -Path $backupPath -Recurse
+        if ($backupPath) {
+            $splatCleanup = @{
+                LiteralPath = $backupPath
+                Recurse     = $true
+                ErrorAction = "SilentlyContinue"
+            }
+            Remove-Item @splatCleanup
+        }
 
         $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
     }
 
     Context "Certificate is backed up properly" {
         It "Returns the proper results" {
-            $backupResult = Get-DbaComputerCertificate -Thumbprint $certThumbprint | Backup-DbaComputerCertificate -Path $backupPath
-            $backupResult.Name | Should -Match "$certThumbprint.cer"
+            $backupResult = $entry | Backup-DbaComputerCertificate -Path $backupPath
+            @($backupResult).Count | Should -Be 1
+            $backupResult.Name | Should -Be "$($entry.ComputerName)-$certThumbprint.cer"
+            $publicCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $backupResult.FullName
+            $publicCert.Thumbprint | Should -Be $certThumbprint
+            $publicCert.HasPrivateKey | Should -BeFalse
+        }
+
+        It "protects the PFX with the supplied password and backs up a usable private key" {
+            $splatBackup = @{
+                Path           = $backupPath
+                Type           = "Pfx"
+                SecurePassword = $password
+            }
+            $result = $entry | Backup-DbaComputerCertificate @splatBackup
+            @($result).Count | Should -Be 1
+            $result.Name | Should -Be "$($entry.ComputerName)-$certThumbprint.pfx"
+            $certType = "System.Security.Cryptography.X509Certificates.X509Certificate2"
+            $splatNoPassword = @{
+                TypeName     = $certType
+                ArgumentList = $result.FullName
+                ErrorAction  = "Stop"
+            }
+            { New-Object @splatNoPassword } | Should -Throw
+            $restored = New-Object $certType -ArgumentList $result.FullName, $password
+            try {
+                $restored.Thumbprint | Should -Be $certThumbprint
+                $privateKey = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($restored)
+                $publicKey = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($source)
+                $data = [byte[]](1, 2, 3)
+                $hash = [System.Security.Cryptography.HashAlgorithmName]::SHA256
+                $padding = [System.Security.Cryptography.RSASignaturePadding]::Pkcs1
+                $signature = $privateKey.SignData($data, $hash, $padding)
+                $publicKey.VerifyData($data, $signature, $hash, $padding) | Should -BeTrue
+            } finally {
+                if ($privateKey) { $privateKey.Dispose() }
+                if ($publicKey) { $publicKey.Dispose() }
+                $restored.Reset()
+            }
+        }
+
+        It "restores a PKCS12 backup through Add-DbaComputerCertificate with a non-exportable key" {
+            $splatBackup = @{
+                FilePath       = "$backupPath\restore.p12"
+                Type           = "Pkcs12"
+                SecurePassword = $password
+            }
+            $file = $entry | Backup-DbaComputerCertificate @splatBackup
+            @($file).Count | Should -Be 1
+            $splatRestore = @{
+                Path           = $file.FullName
+                SecurePassword = $password
+                Store          = "CurrentUser"
+                Folder         = "AddressBook"
+                Flag           = "NonExportable"
+            }
+            $result = Add-DbaComputerCertificate @splatRestore
+            @($result).Count | Should -Be 1
+            $result.Thumbprint | Should -Be $certThumbprint
+            $installed = Get-Item -LiteralPath "Cert:\CurrentUser\AddressBook\$certThumbprint"
+            $key = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($installed)
+            try {
+                $key.KeySize | Should -BeGreaterThan 0
+                { $installed.Export("Pfx", $password) } | Should -Throw
+            } finally {
+                if ($key) { $key.Dispose() }
+            }
+        }
+
+        It "refuses an unprotected PKCS12 backup before writing a file" {
+            $splatUnprotected = @{
+                Type            = "Pkcs12"
+                FilePath        = "$backupPath\unprotected.pfx"
+                EnableException = $true
+            }
+            { $entry | Backup-DbaComputerCertificate @splatUnprotected } | Should -Throw "*SecurePassword*"
+            Test-Path -LiteralPath $splatUnprotected.FilePath | Should -BeFalse
         }
     }
 }

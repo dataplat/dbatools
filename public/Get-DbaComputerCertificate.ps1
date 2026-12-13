@@ -59,7 +59,7 @@ function Get-DbaComputerCertificate {
     .OUTPUTS
         System.Security.Cryptography.X509Certificates.X509Certificate2
 
-        Returns one object per certificate found in the specified store and folder. The object is a copy of the properties of the X509Certificate2 (type name Selected.System.Security.Cryptography.X509Certificates.X509Certificate2), also for the local computer, so the methods of the certificate are not available on it. Backup-DbaComputerCertificate rebuilds the certificate from RawData.
+        Returns one object per certificate found in the specified store and folder. The object is a copy of the properties of the X509Certificate2 (type name Selected.System.Security.Cryptography.X509Certificates.X509Certificate2), also for the local computer, so the methods of the certificate are not available on it. For a private key, pipe the selected store entry to Add-DbaComputerCertificate or Backup-DbaComputerCertificate -Type Pfx with -SecurePassword. These commands reopen the source store by thumbprint.
 
         Default display properties (via Select-DefaultView):
         - ComputerName: The name of the computer where the certificate is stored
@@ -78,6 +78,7 @@ function Get-DbaComputerCertificate {
         - PublicKey: The public key cryptographic information
         - HasPrivateKey: Boolean indicating if the certificate in the store has a private key, also for remote computers
         - EnhancedKeyUsageList: The enhanced key usages of the certificate, including the ones the certificate store adds, also for remote computers
+        - SourceComputerName: For a remote store, the address used to connect to the computer, retained for a later export
         - PrivateKey: The private key object, only for the local computer. It is $null for a remote computer, also when HasPrivateKey is True, and in Windows PowerShell also for a key of a Key Storage Provider (CNG)
         - Version: The X.509 certificate version
         - SerialNumber: The serial number assigned by the issuer
@@ -146,9 +147,9 @@ function Get-DbaComputerCertificate {
                     [string]$Flag = "ReadOnly"
                 )
 
-                $storename = [System.Security.Cryptography.X509Certificates.StoreLocation]::$Store
-                $foldername = [System.Security.Cryptography.X509Certificates.StoreName]::$Folder
-                $flags = [System.Security.Cryptography.X509Certificates.OpenFlags]::$Flag
+                $storename = [System.Security.Cryptography.X509Certificates.StoreLocation]$Store
+                $foldername = [System.Security.Cryptography.X509Certificates.StoreName]$Folder
+                $flags = [System.Security.Cryptography.X509Certificates.OpenFlags]$Flag
                 $certstore = New-Object System.Security.Cryptography.X509Certificates.X509Store -ArgumentList $foldername, $storename
                 $certstore.Open($flags)
 
@@ -254,6 +255,10 @@ function Get-DbaComputerCertificate {
                         Stop-Function -Message "Issue connecting to computer" -ErrorRecord $_ -Target $computer -Continue
                     }
                     foreach ($certificate in $certificates) {
+                        # Use the caller's address for a later export. The remote store reports only its short computer name.
+                        if (-not $computer.IsLocalHost -and -not $Path) {
+                            $certificate | Add-Member -NotePropertyName SourceComputerName -NotePropertyValue $computer.ComputerName
+                        }
                         # Remoting rebuilds the certificate on this side from its raw bytes, and the friendly name is a
                         # property of the store entry, not of the certificate - so it arrives empty from a remote computer.
                         # The scriptblock carries it over as Name; put it back where callers expect it.

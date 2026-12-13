@@ -19,6 +19,7 @@ Describe $CommandName -Tag UnitTests {
                 "Store",
                 "Folder",
                 "Flag",
+                "SourceCredential",
                 "EnableException"
             )
             Compare-Object -ReferenceObject $expectedParameters -DifferenceObject $hasParameters | Should -BeNullOrEmpty
@@ -351,5 +352,78 @@ namespace AddDbaComputerCertificateTest {
             # used PersistKeySet, which left the private key in a key store here on every call.
             $leftKeyFiles.FullName | Should -BeNullOrEmpty
         }
+    }
+}
+Describe "$CommandName from a Windows certificate store" -Tag IntegrationTests {
+    BeforeAll {
+        $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+        $splatSource = @{
+            Subject           = "CN=dbatoolsci-$(Get-Random)"
+            CertStoreLocation = "Cert:\CurrentUser\My"
+            KeyExportPolicy   = "Exportable"
+        }
+        $source = New-SelfSignedCertificate @splatSource
+        $splatSource.KeyExportPolicy = "NonExportable"
+        $locked = New-SelfSignedCertificate @splatSource
+        $splatCopy = @{
+            ComputerName   = "localhost"
+            SecurePassword = Get-RandomPassword
+            Store          = "CurrentUser"
+            Folder         = "AddressBook"
+        }
+        $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+    }
+
+    AfterAll {
+        $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+        foreach ($cert in $source, $locked) {
+            if ($cert) {
+                foreach ($folder in "AddressBook", "My") {
+                    $splatRemove = @{
+                        LiteralPath = "Cert:\CurrentUser\$folder\$($cert.Thumbprint)"
+                        DeleteKey   = $true
+                        ErrorAction = "SilentlyContinue"
+                    }
+                    Remove-Item @splatRemove
+                }
+            }
+        }
+        $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+    }
+
+    It "copies the selected certificate and key to another store and keeps the original" {
+        $result = Get-DbaComputerCertificate -Store CurrentUser -Thumbprint $source.Thumbprint | Add-DbaComputerCertificate @splatCopy
+        @($result).Count | Should -Be 1
+        $result.Thumbprint | Should -Be $source.Thumbprint
+        $result.HasPrivateKey | Should -BeTrue
+        foreach ($folder in "AddressBook", "My") {
+            $stored = Get-Item -LiteralPath "Cert:\CurrentUser\$folder\$($source.Thumbprint)"
+            $key = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($stored)
+            try {
+                $key.KeySize | Should -BeGreaterThan 0
+            } finally {
+                if ($key) { $key.Dispose() }
+            }
+        }
+    }
+
+    It "leaves the source alone when it also appears as a destination" {
+        $entry = Get-DbaComputerCertificate -Store CurrentUser -Thumbprint $locked.Thumbprint
+        $result = $entry | Add-DbaComputerCertificate -Store CurrentUser -EnableException
+        $result | Should -BeNullOrEmpty
+        (Get-Item -LiteralPath "Cert:\CurrentUser\My\$($locked.Thumbprint)").HasPrivateKey | Should -BeTrue
+    }
+
+    It "does not try to export a non-exportable key under WhatIf" {
+        $entry = Get-DbaComputerCertificate -Store CurrentUser -Thumbprint $locked.Thumbprint
+        $result = $entry | Add-DbaComputerCertificate @splatCopy -WhatIf -EnableException
+        $result | Should -BeNullOrEmpty
+        Test-Path -LiteralPath "Cert:\CurrentUser\AddressBook\$($locked.Thumbprint)" | Should -BeFalse
+    }
+
+    It "reports a non-exportable key without installing a public-only copy" {
+        $entry = Get-DbaComputerCertificate -Store CurrentUser -Thumbprint $locked.Thumbprint
+        { $entry | Add-DbaComputerCertificate @splatCopy -EnableException } | Should -Throw "*Export*"
+        Test-Path -LiteralPath "Cert:\CurrentUser\AddressBook\$($locked.Thumbprint)" | Should -BeFalse
     }
 }

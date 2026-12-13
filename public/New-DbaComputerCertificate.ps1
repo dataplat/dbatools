@@ -24,6 +24,9 @@ function New-DbaComputerCertificate {
 
         The certificate is generated using AD's webserver SSL template on the client machine and pushed to the remote machine.
 
+        To install an existing certificate on other computers, use Get-DbaComputerCertificate with Add-DbaComputerCertificate.
+        Use Add-DbaComputerCertificate -Path if you already have a PFX file.
+
         The command leaves nothing behind on the computer it runs on: the copy of a self-signed certificate that certreq puts into the intermediate CA store is removed right away, a request the CA did not answer is removed from the REQUEST store together with its key, and a certificate created for another computer is removed from the local store together with its key once it has been exported.
 
     .PARAMETER ComputerName
@@ -241,21 +244,6 @@ function New-DbaComputerCertificate {
         [int]$MonthsValid = 12
     )
     begin {
-        if ("NonExportable" -in $Flag) {
-            $flags = ($Flag | Where-Object { $PSItem -ne "Exportable" -and $PSItem -ne "NonExportable" } ) -join ","
-
-            # It needs at least one flag
-            if (-not $flags) {
-                if ($Store -eq "LocalMachine") {
-                    $flags = "MachineKeySet"
-                } else {
-                    $flags = "UserKeySet"
-                }
-            }
-        } else {
-            $flags = $Flag -join ","
-        }
-
         if ($DocumentEncryptionCert -and -not $SelfSigned -and -not $PSBoundParameters.ContainsKey("CertificateTemplate")) {
             Stop-Function -Message "DocumentEncryptionCert requires -SelfSigned or an explicit -CertificateTemplate configured for Always Encrypted column master keys. The default WebServer template is intended for TLS server certificates."
             return
@@ -597,32 +585,31 @@ function New-DbaComputerCertificate {
                         if ($ClusterInstanceName) { $secondaryNode = $true }
                     }
 
-                    $scriptBlock = {
-                        param (
-                            $CertificateData,
-                            [SecureString]$SecurePassword,
-                            $Store,
-                            $Folder,
-                            $flags
-                        )
-                        Write-Verbose -Message "Importing cert to $Folder\$Store using flags: $flags"
-
-                        $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($CertificateData, $SecurePassword, $flags)
-                        $certstore = New-Object System.Security.Cryptography.X509Certificates.X509Store($Folder, $Store)
-                        $certstore.Open('ReadWrite')
-                        $certstore.Add($cert)
-                        $certstore.Close()
-                        Get-ChildItem "Cert:\$($Store)\$($Folder)" -Recurse | Where-Object { $_.Thumbprint -eq $cert.Thumbprint }
-                    }
-
                     if ($PScmdlet.ShouldProcess($computer, "Attempting to import new cert")) {
-                        if ($flags -contains "UserProtected" -and -not $computer.IsLocalHost) {
+                        if ("UserProtected" -in $Flag) {
                             Remove-Item -Path $certDir -Recurse -Force -ErrorAction SilentlyContinue
                             Stop-Function -Message "UserProtected flag is only valid for localhost because it causes a prompt, skipping for $computer" -Continue
                         }
                         try {
-                            $thumbprint = (Invoke-Command2 -ComputerName $computer -Credential $Credential -ArgumentList $certdata, $SecurePassword, $Store, $Folder, $flags -ScriptBlock $scriptBlock -ErrorAction Stop -Verbose).Thumbprint
-                            Get-DbaComputerCertificate -ComputerName $computer -Credential $Credential -Thumbprint $thumbprint
+                            $splatImport = @{
+                                ComputerName    = $computer
+                                Credential      = $Credential
+                                CertificateData = $certData
+                                SecurePassword  = $SecurePassword
+                                Store           = $Store
+                                Folder          = $Folder
+                                Flag            = $Flag
+                            }
+                            $imported = Import-ComputerCertificate @splatImport
+                            $splatGet = @{
+                                ComputerName    = $computer
+                                Credential      = $Credential
+                                Thumbprint      = $imported.Thumbprint
+                                Store           = $Store
+                                Folder          = $Folder
+                                EnableException = $true
+                            }
+                            Get-DbaComputerCertificate @splatGet
                         } catch {
                             Remove-Item -Path $certDir -Recurse -Force -ErrorAction SilentlyContinue
                             Stop-Function -Message "Issue importing new cert on $computer" -ErrorRecord $_ -Target $computer -Continue
