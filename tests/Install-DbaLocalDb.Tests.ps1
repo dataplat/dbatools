@@ -327,8 +327,8 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         It "starts nothing when the instance is replaced by another version while waiting for confirmation" {
-            # This test sets up its own precondition: both versions are installed. The mock only marks
-            # the moment between the first read and the confirmation; LocalDB really replaces the instance.
+            # This test sets up its own precondition: both versions are installed. The command prompts
+            # for real, and LocalDB replaces the instance while the prompt waits.
             if (-not (Test-Path -LiteralPath "$versionsKey\$targetMajor.0")) {
                 $null = Install-DbaLocalDb -Path $packagePath -EnableException
             }
@@ -346,18 +346,21 @@ Describe $CommandName -Tag IntegrationTests {
             }
             $null = New-DbaLocalDbInstance @splatReplacedInstance
             try {
+                $module = Get-Module dbatools | Where-Object ModuleType -eq "Script"
                 $splatReplaceDuringConfirmation = @{
-                    CommandName = "Get-LocalDbTargetMismatch"
-                    ModuleName  = "dbatools"
-                    MockWith    = {
-                        $null = & $newestLocalDb delete $replacedName
-                        $null = & $newestLocalDb create $replacedName "$newestMajor.0"
-                    }
+                    ScriptBlock = { param($Name) Start-DbaLocalDbInstance -Name $Name -Confirm }
+                    Parameters  = @{ Name = $replacedName }
+                    Program     = @(
+                        @{ FilePath = $newestLocalDb; ArgumentList = "delete", $replacedName },
+                        @{ FilePath = $newestLocalDb; ArgumentList = "create", $replacedName, "$newestMajor.0" }
+                    )
                 }
-                Mock @splatReplaceDuringConfirmation
-                @(Start-DbaLocalDbInstance -Name $replacedName).Count | Should -Be 0
-                $WarnVar | Should -Match "changed from version $targetMajor\.\S+ to $newestMajor\."
-                $WarnVar | Should -Match "It was not started"
+                $confirmed = & $module { param($Splat) Invoke-TestConfirmation @Splat } $splatReplaceDuringConfirmation
+                $confirmed.PromptCount | Should -Be 1
+                $confirmed.Output.Count | Should -Be 0
+                $confirmedWarnings = $confirmed.Warnings -join " "
+                $confirmedWarnings | Should -Match "changed from version $targetMajor\.\S+ to $newestMajor\."
+                $confirmedWarnings | Should -Match "It was not started"
                 $replaced = Get-DbaLocalDbInstance -Name $replacedName
                 $replaced.Version.Major | Should -Be $newestMajor
                 $replaced.State | Should -Be "Stopped"
@@ -368,8 +371,8 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         It "removes nothing when the instance is replaced by another version while waiting for confirmation" {
-            # This test sets up its own precondition: both versions are installed. The mock only marks
-            # the moment between the first read and the confirmation; LocalDB really replaces the instance.
+            # This test sets up its own precondition: both versions are installed. The command prompts
+            # for real, and LocalDB replaces the instance while the prompt waits.
             if (-not (Test-Path -LiteralPath "$versionsKey\$targetMajor.0")) {
                 $null = Install-DbaLocalDb -Path $packagePath -EnableException
             }
@@ -387,18 +390,21 @@ Describe $CommandName -Tag IntegrationTests {
             }
             $null = New-DbaLocalDbInstance @splatReplacedRemoveInstance
             try {
+                $module = Get-Module dbatools | Where-Object ModuleType -eq "Script"
                 $splatReplaceDuringRemoval = @{
-                    CommandName = "Get-LocalDbTargetMismatch"
-                    ModuleName  = "dbatools"
-                    MockWith    = {
-                        $null = & $newestLocalDb delete $replacedRemoveName
-                        $null = & $newestLocalDb create $replacedRemoveName "$newestMajor.0"
-                    }
+                    ScriptBlock = { param($Name) Remove-DbaLocalDbInstance -Name $Name -Force -Confirm }
+                    Parameters  = @{ Name = $replacedRemoveName }
+                    Program     = @(
+                        @{ FilePath = $newestLocalDb; ArgumentList = "delete", $replacedRemoveName },
+                        @{ FilePath = $newestLocalDb; ArgumentList = "create", $replacedRemoveName, "$newestMajor.0" }
+                    )
                 }
-                Mock @splatReplaceDuringRemoval
-                @(Remove-DbaLocalDbInstance -Name $replacedRemoveName -Force).Count | Should -Be 0
-                $WarnVar | Should -Match "changed from version $targetMajor\.\S+ to $newestMajor\."
-                $WarnVar | Should -Match "It was not removed"
+                $confirmed = & $module { param($Splat) Invoke-TestConfirmation @Splat } $splatReplaceDuringRemoval
+                $confirmed.PromptCount | Should -Be 1
+                $confirmed.Output.Count | Should -Be 0
+                $confirmedWarnings = $confirmed.Warnings -join " "
+                $confirmedWarnings | Should -Match "changed from version $targetMajor\.\S+ to $newestMajor\."
+                $confirmedWarnings | Should -Match "It was not removed"
                 $replaced = @(Get-DbaLocalDbInstance -Name $replacedRemoveName)
                 $replaced.Count | Should -Be 1
                 $replaced[0].Version.Major | Should -Be $newestMajor

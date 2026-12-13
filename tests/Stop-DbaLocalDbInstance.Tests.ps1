@@ -204,26 +204,29 @@ Describe $CommandName -Tag IntegrationTests {
     }
 
     It "stops nothing when the instance is removed while waiting for confirmation" {
-        # The mock only marks the moment between the first read and the confirmation; LocalDB
-        # really removes the instance. The instance of the other tests stays in place.
+        # The command prompts for real, and LocalDB removes the instance while the prompt waits.
+        # The instance of the other tests stays in place.
         $removedName = "dbatoolsci_stopremoved_$(Get-Random)"
         $null = & $localDb create $removedName
         $LASTEXITCODE | Should -Be 0
         $null = & $localDb start $removedName
         $LASTEXITCODE | Should -Be 0
         try {
+            $module = Get-Module dbatools | Where-Object ModuleType -eq "Script"
             $splatRemoveDuringConfirmation = @{
-                CommandName = "Get-LocalDbTargetMismatch"
-                ModuleName  = "dbatools"
-                MockWith    = {
-                    $null = & $localDb stop $removedName -k
-                    $null = & $localDb delete $removedName
-                }
+                ScriptBlock = { param($Name) Stop-DbaLocalDbInstance -Name $Name -Confirm }
+                Parameters  = @{ Name = $removedName }
+                Program     = @(
+                    @{ FilePath = $localDb; ArgumentList = "stop", $removedName, "-k" },
+                    @{ FilePath = $localDb; ArgumentList = "delete", $removedName }
+                )
             }
-            Mock @splatRemoveDuringConfirmation
-            @(Stop-DbaLocalDbInstance -Name $removedName).Count | Should -Be 0
-            $WarnVar | Should -Match "was removed while waiting for confirmation"
-            $WarnVar | Should -Match "It was not stopped"
+            $confirmed = & $module { param($Splat) Invoke-TestConfirmation @Splat } $splatRemoveDuringConfirmation
+            $confirmed.PromptCount | Should -Be 1
+            $confirmed.Output.Count | Should -Be 0
+            $confirmedWarnings = $confirmed.Warnings -join " "
+            $confirmedWarnings | Should -Match "was removed while waiting for confirmation"
+            $confirmedWarnings | Should -Match "It was not stopped"
             @(Get-DbaLocalDbInstance -Name $removedName).Count | Should -Be 0
         } finally {
             if (@(Get-DbaLocalDbInstance -Name $removedName).Count -gt 0) {

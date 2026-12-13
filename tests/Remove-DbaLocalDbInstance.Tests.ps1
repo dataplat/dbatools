@@ -170,23 +170,26 @@ Describe $CommandName -Tag IntegrationTests {
     }
 
     It "refuses with Force an instance that was started while waiting for confirmation" {
-        # The prompt for a stopped instance does not mention a shutdown. The mock only marks the
-        # moment between the first read and the confirmation; LocalDB really starts the instance.
+        # The prompt for a stopped instance does not mention a shutdown. The command prompts for
+        # real, and LocalDB starts the instance while the prompt waits.
         $startedName = "dbatoolsci_started_$(Get-Random)"
         $null = & $localDb create $startedName
         $LASTEXITCODE | Should -Be 0
         try {
             (Get-DbaLocalDbInstance -Name $startedName).State | Should -Be "Stopped"
+            $module = Get-Module dbatools | Where-Object ModuleType -eq "Script"
             $splatStartDuringConfirmation = @{
-                CommandName = "Get-LocalDbTargetMismatch"
-                ModuleName  = "dbatools"
-                MockWith    = {
-                    $null = & $localDb start $startedName
-                }
+                ScriptBlock = { param($Name) Remove-DbaLocalDbInstance -Name $Name -Force -Confirm }
+                Parameters  = @{ Name = $startedName }
+                Program     = @(
+                    @{ FilePath = $localDb; ArgumentList = "start", $startedName }
+                )
             }
-            Mock @splatStartDuringConfirmation
-            @(Remove-DbaLocalDbInstance -Name $startedName -Force).Count | Should -Be 0
-            $WarnVar | Should -Match "was started while waiting for confirmation"
+            $confirmed = & $module { param($Splat) Invoke-TestConfirmation @Splat } $splatStartDuringConfirmation
+            $confirmed.PromptCount | Should -Be 1
+            $confirmed.Output.Count | Should -Be 0
+            $confirmedWarnings = $confirmed.Warnings -join " "
+            $confirmedWarnings | Should -Match "was started while waiting for confirmation"
             $remaining = @(Get-DbaLocalDbInstance -Name $startedName)
             $remaining.Count | Should -Be 1
             $remaining[0].State | Should -Be "Running"
@@ -421,9 +424,10 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         # A shared name can be pointed to another instance while a confirmation prompt waits.
-        # The mock only marks that moment; LocalDB really moves the shared name. An instance has
-        # one shared name, and only an administrator can share, so every test moves a name of its
-        # own to an instance of its own of the other user, and nothing has to be unshared between.
+        # The commands prompt for real, and LocalDB moves the shared name while the prompt waits.
+        # An instance has one shared name, and only an administrator can share, so every test
+        # moves a name of its own to an instance of its own of the other user, and nothing has
+        # to be unshared between.
         Context "Shared name moved to the other user while waiting for confirmation" {
             BeforeAll {
                 $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
@@ -487,18 +491,21 @@ Describe $CommandName -Tag IntegrationTests {
                 $null = & $localDb share $movedOwn $aliasStart
                 $LASTEXITCODE | Should -Be 0
                 (Get-DbaLocalDbInstance -Name ".\$aliasStart").Owner | Should -Be $currentUser
+                $module = Get-Module dbatools | Where-Object ModuleType -eq "Script"
                 $splatMoveStart = @{
-                    CommandName = "Get-LocalDbTargetMismatch"
-                    ModuleName  = "dbatools"
-                    MockWith    = {
-                        $null = & $localDb unshare $movedOwn
-                        $null = & $localDb share "$env:COMPUTERNAME\$otherUser" $movedOtherStart $aliasStart
-                    }
+                    ScriptBlock = { param($Name) Start-DbaLocalDbInstance -Name $Name -Confirm }
+                    Parameters  = @{ Name = ".\$aliasStart" }
+                    Program     = @(
+                        @{ FilePath = $localDb; ArgumentList = "unshare", $movedOwn },
+                        @{ FilePath = $localDb; ArgumentList = "share", "$env:COMPUTERNAME\$otherUser", $movedOtherStart, $aliasStart }
+                    )
                 }
-                Mock @splatMoveStart
-                @(Start-DbaLocalDbInstance -Name ".\$aliasStart").Count | Should -Be 0
-                $WarnVar | Should -Match "belongs to $([regex]::Escape("$env:COMPUTERNAME\$otherUser")) since the confirmation"
-                $WarnVar | Should -Match "It was not started"
+                $confirmed = & $module { param($Splat) Invoke-TestConfirmation @Splat } $splatMoveStart
+                $confirmed.PromptCount | Should -Be 1
+                $confirmed.Output.Count | Should -Be 0
+                $confirmedWarnings = $confirmed.Warnings -join " "
+                $confirmedWarnings | Should -Match "belongs to $([regex]::Escape("$env:COMPUTERNAME\$otherUser")) since the confirmation"
+                $confirmedWarnings | Should -Match "It was not started"
                 $moved = Get-DbaLocalDbInstance -Name ".\$aliasStart"
                 $moved.Owner | Should -Be "$env:COMPUTERNAME\$otherUser"
                 $moved.State | Should -Be "Stopped"
@@ -511,18 +518,21 @@ Describe $CommandName -Tag IntegrationTests {
                 $null = & $localDb start $movedOwn
                 $LASTEXITCODE | Should -Be 0
                 (Get-DbaLocalDbInstance -Name ".\$aliasStop").Owner | Should -Be $currentUser
+                $module = Get-Module dbatools | Where-Object ModuleType -eq "Script"
                 $splatMoveStop = @{
-                    CommandName = "Get-LocalDbTargetMismatch"
-                    ModuleName  = "dbatools"
-                    MockWith    = {
-                        $null = & $localDb unshare $movedOwn
-                        $null = & $localDb share "$env:COMPUTERNAME\$otherUser" $movedOtherStop $aliasStop
-                    }
+                    ScriptBlock = { param($Name) Stop-DbaLocalDbInstance -Name $Name -Confirm }
+                    Parameters  = @{ Name = ".\$aliasStop" }
+                    Program     = @(
+                        @{ FilePath = $localDb; ArgumentList = "unshare", $movedOwn },
+                        @{ FilePath = $localDb; ArgumentList = "share", "$env:COMPUTERNAME\$otherUser", $movedOtherStop, $aliasStop }
+                    )
                 }
-                Mock @splatMoveStop
-                @(Stop-DbaLocalDbInstance -Name ".\$aliasStop").Count | Should -Be 0
-                $WarnVar | Should -Match "belongs to $([regex]::Escape("$env:COMPUTERNAME\$otherUser")) since the confirmation"
-                $WarnVar | Should -Match "It was not stopped"
+                $confirmed = & $module { param($Splat) Invoke-TestConfirmation @Splat } $splatMoveStop
+                $confirmed.PromptCount | Should -Be 1
+                $confirmed.Output.Count | Should -Be 0
+                $confirmedWarnings = $confirmed.Warnings -join " "
+                $confirmedWarnings | Should -Match "belongs to $([regex]::Escape("$env:COMPUTERNAME\$otherUser")) since the confirmation"
+                $confirmedWarnings | Should -Match "It was not stopped"
                 (Get-DbaLocalDbInstance -Name ".\$aliasStop").Owner | Should -Be "$env:COMPUTERNAME\$otherUser"
                 (Get-DbaLocalDbInstance -Name $movedOwn).State | Should -Be "Running"
             }
