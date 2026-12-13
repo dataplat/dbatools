@@ -1014,14 +1014,19 @@ function Test-DbaLastBackup {
         } finally {
             # Each run gives its copies names of their own, so the next run never overwrites a copy left behind: without this
             # removal every stopped run left another full copy of the backups in the folder.
+            $failedRemovals = @()
             foreach ($stagedBackupFile in @($stagedBackupFiles.Keys)) {
                 try {
                     Remove-Item -LiteralPath $stagedBackupFile -Force -ErrorAction Stop
                 } catch {
-                    Write-Message -Level Warning -Message "Failed to remove the copied backup file $stagedBackupFile - $_"
+                    $failedRemovals += "Failed to remove the copied backup file $stagedBackupFile - $_"
                 }
             }
             $stagedBackupFiles.Clear()
+            # The warnings only after every file was tried: with -WarningAction Stop the first warning ends the finally.
+            foreach ($failedRemoval in $failedRemovals) {
+                Write-Message -Level Warning -Message $failedRemoval
+            }
         }
     }
 }

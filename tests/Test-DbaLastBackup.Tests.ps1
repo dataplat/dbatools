@@ -603,6 +603,9 @@ Describe $CommandName -Tag IntegrationTests {
             $readOnlyResults = Test-DbaLastBackup @splatCopyRemovalTest -CopyPath $readOnlyCopyPath
             $WarnVar | Should -BeNullOrEmpty
             $readOnlyResults.RestoreResult | Should -Be "Success"
+            # A file that cannot be copied is restored from where it is, so both files have to come from the copies.
+            @($readOnlyResults.BackupFiles) | Should -HaveCount 2
+            @($readOnlyResults.BackupFiles | Where-Object { $PSItem -notlike "*\readonlycopy$random\*" }) | Should -BeNullOrEmpty
             @(Get-ChildItem -Path $readOnlyCopyPath -File) | Should -BeNullOrEmpty
         }
 
@@ -618,7 +621,7 @@ Describe $CommandName -Tag IntegrationTests {
                     param($Folder, $State)
                     $stream = $null
                     $waitUntil = (Get-Date).AddMinutes(10)
-                    while (-not $stream -and (Get-Date) -lt $waitUntil) {
+                    while (-not $stream -and -not $State.Release -and (Get-Date) -lt $waitUntil) {
                         $firstCopy = Get-ChildItem -Path $Folder -File | Sort-Object -Property Name | Select-Object -First 1
                         if ($firstCopy) {
                             try {
@@ -651,6 +654,8 @@ Describe $CommandName -Tag IntegrationTests {
             }
             $lockState.LockedFile | Should -Not -BeNullOrEmpty
             $lockedResults.RestoreResult | Should -Be "Success"
+            @($lockedResults.BackupFiles) | Should -HaveCount 2
+            @($lockedResults.BackupFiles | Where-Object { $PSItem -notlike "*\lockedcopy$random\*" }) | Should -BeNullOrEmpty
             $lockedCopiesLeft.Name | Should -Be $lockState.LockedFile
             @($lockedWarn) | Should -HaveCount 1
             "$lockedWarn" | Should -BeLike "*Failed to remove the copied backup file*$($lockState.LockedFile)*"
