@@ -28,7 +28,7 @@ git show refs/remotes/pr/<number>:bin/dbatools-buildref-index.json | Set-Content
 ./.github/scripts/Sync-BuildReferenceIndex.ps1 -Path $prIndex | Format-Table -AutoSize
 ```
 
-- **No output** - the pull request has every build, with the values of Microsoft. Report it and stop.
+- **No output** - the pull request has every build, with the values of Microsoft. Check its `LastUpdated` too, see "Newer than development" in step 4: when it is newer, report the pull request as right and stop; when it is not, say so on the pull request.
 - **Missing or Differs** - look up the rows on the page of Microsoft, then say so on the pull request, with the page as the source. Example: #10920 listed 15.0.4520 (2019 CU32 + GDR) with KB5136061, the KB of the GDR build 15.0.2220; Microsoft lists KB5136060.
 
 A maintainer can push the fix to the branch of the contributor instead of waiting for it, when the pull request allows edits from maintainers. Run the script of your own `development` checkout against a worktree of the pull request, never the copy of the script in the pull request: its branch can change the script as well, and the script would run with your rights. For the same reason, a pull request that changes more files than `bin/dbatools-buildref-index.json` is no plain buildref pull request - review it like any other instead.
@@ -44,7 +44,7 @@ git -C ../dbatools-pr-<number> push https://github.com/<headRepositoryOwner>/dba
 git worktree remove ../dbatools-pr-<number>
 ```
 
-A fix that only corrects values adds no build, so `LastUpdated` does not move by itself - move it by hand, see "A correction only" in step 4.
+A fix that only corrects values adds no build, so `LastUpdated` does not move by itself - move it by hand, see "Newer than development" in step 4.
 
 When the contributor pushed in the meantime, the push is rejected. Fetch the pull request again and check it again; never force the push.
 
@@ -98,7 +98,17 @@ The diff must show only new entries and the moved `LastUpdated`. Each entry look
 
 `LastUpdated` moves to the newest release date added, as the hand-made updates do. It must not be in the future, and `Get-DbaBuild.Tests.ps1` fails for everybody once it is older than 45 days.
 
-**A correction only.** A change that fixes a KB number, CU name or release date but adds no build leaves `LastUpdated` where it is - and then nobody gets the correction: `Update-DbaBuildReference` and `Get-DbaBuild -Update` replace their copy only with an index whose `LastUpdated` is newer. Move it by hand to the time of the correction, with hour and minute, because the last update can be from the same day: `"LastUpdated": "2026-12-09T14:30:00",`. A later `-Apply` moves it on to the next release date as usual.
+**Newer than development.** `Update-DbaBuildReference` and `Get-DbaBuild -Update` replace their copy only with an index whose `LastUpdated` is newer. So every change to the index, whoever makes it, must leave `LastUpdated` newer than on `development`, or nobody gets the change. The script does not see to that in three cases: a correction that adds no build, new builds that are not newer than the current `LastUpdated`, and a `LastUpdated` with a time of day, which the script writes back as midnight. Check it after every `-Apply` or hand edit, with `$index` set to the file you changed - `$prIndex` or `$fixIndex` for a pull request of somebody else:
+
+```powershell
+$index = "bin/dbatools-buildref-index.json"
+git fetch origin development
+$current = Get-Date -Date (git show origin/development:bin/dbatools-buildref-index.json | Out-String | ConvertFrom-Json).LastUpdated
+$new = Get-Date -Date (Get-Content -Path $index -Raw | ConvertFrom-Json).LastUpdated
+if ($new -le $current) { "Not newer than development - set LastUpdated to $($current.AddMinutes(1).ToString("yyyy-MM-ddTHH:mm:ss"))" }
+```
+
+Set it by hand to the value the check prints: the one of `development` plus one minute. Not the time of day - "LastUpdated is not in the future" in `Get-DbaBuild.Tests.ps1` compares it with the local clock of whoever runs the test, so 14:30 written in Europe fails on a runner in UTC for an hour. A later `-Apply` moves it on to the next release date as usual.
 
 ## 5. What the script does not do
 
