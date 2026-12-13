@@ -8,18 +8,24 @@ on:
       - "**"
     paths:
       - "public/*LocalDb*.ps1"
+      - "public/Connect-DbaInstance.ps1"
       - "private/functions/*LocalDb*.ps1"
       - "private/functions/Get-MsiProductInfo.ps1"
       - "private/functions/Assert-MicrosoftSignature.ps1"
       - "tests/*LocalDb*.Tests.ps1"
+      - ".github/dbatools-library-version.json"
+      - ".github/scripts/install-dbatools-library.ps1"
       - ".github/workflows/integration-tests-localdb.yml"
   pull_request:
     paths:
       - "public/*LocalDb*.ps1"
+      - "public/Connect-DbaInstance.ps1"
       - "private/functions/*LocalDb*.ps1"
       - "private/functions/Get-MsiProductInfo.ps1"
       - "private/functions/Assert-MicrosoftSignature.ps1"
       - "tests/*LocalDb*.Tests.ps1"
+      - ".github/dbatools-library-version.json"
+      - ".github/scripts/install-dbatools-library.ps1"
       - ".github/workflows/integration-tests-localdb.yml"
   workflow_dispatch:
 
@@ -31,7 +37,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  impact:
+    if: github.event_name == 'push' && github.ref_name != github.event.repository.default_branch
+    uses: ./.github/workflows/integration-test-impact.yml
+    with:
+      workflow: integration-tests-localdb.yml
+
   localdb-tests:
+    needs: impact
+    if: >-
+      !cancelled() && (needs.impact.result == 'skipped' || needs.impact.outputs.impacted == 'true')
     # The hosted Windows image includes LocalDB with Visual Studio. The install tests download
     # and install a second LocalDB version on it.
     runs-on: windows-latest

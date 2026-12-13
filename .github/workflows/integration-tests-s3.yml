@@ -12,9 +12,14 @@ on:
       - "public/Test-DbaLastBackup.ps1"
       - "public/Test-DbaBackupInformation.ps1"
       - "public/Test-DbaBackupStorageCompatibility.ps1"
+      - "public/Read-DbaBackupHeader.ps1"
+      - "public/Invoke-DbaAdvancedRestore.ps1"
+      - "public/New-DbaCredential.ps1"
+      - "public/Get-DbaDbBackupHistory.ps1"
+      - "private/functions/Get-XpDirTreeRestoreFile.ps1"
       - "private/functions/Get-DbaS3BackupStorageEstimate.ps1"
-      - "private/functions/Read-DbaBackupHeader.ps1"
-      - "private/functions/Invoke-DbaAdvancedRestore.ps1"
+      - ".github/dbatools-library-version.json"
+      - ".github/scripts/install-dbatools-library.ps1"
       - ".github/workflows/integration-tests-s3.yml"
       - ".github/scripts/gh-s3actions.ps1"
       - ".github/scripts/Build-MinioCiImage.sh"
@@ -28,9 +33,14 @@ on:
       - "public/Test-DbaLastBackup.ps1"
       - "public/Test-DbaBackupInformation.ps1"
       - "public/Test-DbaBackupStorageCompatibility.ps1"
+      - "public/Read-DbaBackupHeader.ps1"
+      - "public/Invoke-DbaAdvancedRestore.ps1"
+      - "public/New-DbaCredential.ps1"
+      - "public/Get-DbaDbBackupHistory.ps1"
+      - "private/functions/Get-XpDirTreeRestoreFile.ps1"
       - "private/functions/Get-DbaS3BackupStorageEstimate.ps1"
-      - "private/functions/Read-DbaBackupHeader.ps1"
-      - "private/functions/Invoke-DbaAdvancedRestore.ps1"
+      - ".github/dbatools-library-version.json"
+      - ".github/scripts/install-dbatools-library.ps1"
       - ".github/workflows/integration-tests-s3.yml"
       - ".github/scripts/gh-s3actions.ps1"
       - ".github/scripts/Build-MinioCiImage.sh"
@@ -50,7 +60,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  impact:
+    if: github.event_name == 'push' && github.ref_name != github.event.repository.default_branch
+    uses: ./.github/workflows/integration-test-impact.yml
+    with:
+      workflow: integration-tests-s3.yml
+
   s3-backup-tests:
+    needs: impact
+    if: >-
+      !cancelled() && (needs.impact.result == 'skipped' || needs.impact.outputs.impacted == 'true')
     env:
       SMODefaultModuleName: dbatools
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

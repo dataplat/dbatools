@@ -32,11 +32,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  impact:
+    if: github.actor != 'dependabot[bot]' && github.event_name == 'push' && github.ref_name != github.event.repository.default_branch
+    uses: ./.github/workflows/integration-test-impact.yml
+    with:
+      workflow: azure-migration-tests.yml
+
   azure-migration-tests:
+    needs: impact
     # GitHub withholds repository secrets from Dependabot-triggered runs, so azure/login
     # sees an empty VMSS_AZURE_CREDENTIALS and hard-fails. This file is one of the trigger
     # paths above, so every Dependabot bump of an action used here would otherwise go red.
-    if: github.actor != 'dependabot[bot]'
+    if: >-
+      github.actor != 'dependabot[bot]' &&
+      !cancelled() && (needs.impact.result == 'skipped' || needs.impact.outputs.impacted == 'true')
     env:
       SMODefaultModuleName: dbatools
     runs-on: ubuntu-latest

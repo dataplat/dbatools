@@ -5,21 +5,22 @@ on:
       - master
     tags-ignore:
       - '**'
-    paths-ignore:
-      - '**/*.md'
-      - '**/*.json'
-      - 'docs/**'
-      - '.github/FUNDING.yml'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - '.aider/**'
-      - '.devcontainer/**'
-      - '.vscode/**'
-      - 'bin/**'
-      - 'en-us/**'
-      - '!.github/dbatools-library-version.json'
-      - '!bin/dbatools-buildref-index.json'
-      - '!bin/dbatools-sqlinstallationcomponents.json'
+    paths:
+      - "dbatools.psd1"
+      - "dbatools.psm1"
+      - "public/**"
+      - "private/**"
+      - "opt/**"
+      - "xml/**"
+      - "bin/dbatools-buildref-index.json"
+      - "bin/dbatools-sqlinstallationcomponents.json"
+      - "bin/typealiases.ps1"
+      - ".github/scripts/gh-actions.ps1"
+      - ".github/scripts/gh-macactions.ps1"
+      - ".github/dbatools-library-version.json"
+      - ".github/scripts/install-dbatools-library.ps1"
+      - ".github/workflows/integration-tests.yml"
+
 defaults:
   run:
     shell: pwsh
@@ -33,7 +34,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  impact:
+    if: github.event_name == 'push' && github.ref_name != github.event.repository.default_branch
+    uses: ./.github/workflows/integration-test-impact.yml
+    with:
+      workflow: integration-tests.yml
+
   linux-tests:
+    needs: impact
+    if: >-
+      !cancelled() && (needs.impact.result == 'skipped' || needs.impact.outputs.impacted == 'true')
     env:
         SMODefaultModuleName: dbatools
         GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
@@ -184,6 +194,9 @@ jobs:
           }
 
   macos-tests:
+    needs: impact
+    if: >-
+      !cancelled() && (needs.impact.result == 'skipped' || needs.impact.outputs.impacted == 'true')
     env:
         SMODefaultModuleName: dbatools
         GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}

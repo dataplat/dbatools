@@ -5,22 +5,21 @@ on:
       - master
     tags-ignore:
       - '**'
-    paths-ignore:
-      - '**/*.md'
-      - '**/*.json'
-      - 'docs/**'
-      - '.github/FUNDING.yml'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - '.aider/**'
-      - '.devcontainer/**'
-      - '.vscode/**'
-      - 'bin/**'
-      - 'en-us/**'
-      - '!.github/dbatools-library-version.json'
-      - '!.github/smo-resource-floors.json'
-      - '!bin/dbatools-buildref-index.json'
-      - '!bin/dbatools-sqlinstallationcomponents.json'
+    paths:
+      - "dbatools.psd1"
+      - "dbatools.psm1"
+      - "public/**"
+      - "private/**"
+      - "opt/**"
+      - "xml/**"
+      - "bin/dbatools-buildref-index.json"
+      - "bin/dbatools-sqlinstallationcomponents.json"
+      - "bin/typealiases.ps1"
+      - ".github/scripts/Test-SmoResourceFloor.ps1"
+      - ".github/smo-resource-floors.json"
+      - ".github/dbatools-library-version.json"
+      - ".github/scripts/install-dbatools-library.ps1"
+      - ".github/workflows/xplat-import.yml"
 
 permissions:
   contents: read
@@ -30,7 +29,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  impact:
+    if: github.event_name == 'push' && github.ref_name != github.event.repository.default_branch
+    uses: ./.github/workflows/integration-test-impact.yml
+    with:
+      workflow: xplat-import.yml
+
   build:
+    needs: impact
+    if: >-
+      !cancelled() && (needs.impact.result == 'skipped' || needs.impact.outputs.impacted == 'true')
     env:
       SMODefaultModuleName: dbatools
     name: Module imports on all platforms
