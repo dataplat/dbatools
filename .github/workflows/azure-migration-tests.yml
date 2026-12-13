@@ -7,6 +7,7 @@ on:
       - '**'
     paths:
       - 'public/Start-DbaAzMigration.ps1'
+      - 'public/Get-DbaDatabase.ps1'
       - 'public/Export-DbaDacPackage.ps1'
       - 'public/Publish-DbaDacPackage.ps1'
       - 'public/New-DbaDacOption.ps1'

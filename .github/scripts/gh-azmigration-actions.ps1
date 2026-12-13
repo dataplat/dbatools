@@ -304,6 +304,18 @@ FROM Numbers;
             $verboseText | Should -Not -Match "Using connection string"
 
             $script:destinationMaster = & $script:connectDestinationDatabase "master"
+            # Reproduce the lookup used during promotion on a token connection with a warm SMO collection.
+            $script:destinationMaster.DatabaseEngineEdition | Should -Be "SqlDatabase"
+            $script:destinationMaster.Databases.Refresh()
+            $script:destinationMaster.Databases[$databaseName].Name | Should -Be $databaseName
+            $splatGetPromotedDatabase = @{
+                SqlInstance     = $script:destinationMaster
+                Database        = $databaseName
+                EnableException = $true
+            }
+            $promotedDatabases = @(Get-DbaDatabase @splatGetPromotedDatabase)
+            $promotedDatabases.Count | Should -Be 1
+            $promotedDatabases[0].Name | Should -Be $databaseName
             $splatGetExcludedDestination = @{
                 SqlInstance     = $script:destinationMaster
                 Database        = $excludedDatabaseName

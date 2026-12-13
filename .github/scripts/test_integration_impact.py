@@ -100,6 +100,10 @@ class IntegrationImpact(unittest.TestCase):
         commit("tests/Install-DbaLocalDb.Tests.ps1")
         self.assertEqual(self.selected(self.base), {LOCALDB})
 
+    def test_database_lookup_used_by_azure_migration(self):
+        commit("public/Get-DbaDatabase.ps1")
+        self.assertEqual(self.selected(self.base), {AZURE, CORE, IMPORT})
+
     def test_new_branch_with_shared_minio_change(self):
         commit(".github/scripts/Build-MinioCiImage.sh")
         self.assertEqual(self.selected("0" * 40), {S3, EXTERNAL})
