@@ -18,6 +18,9 @@ function Get-LocalDbTargetMismatch {
 
     # The SID identifies the account even when an account with the same name was created again.
     # Only objects without a SID fall back to the account name.
+    # SIDs, accounts and computers are compared by their characters, ignoring case, as Windows
+    # does. The PowerShell operators compare by culture rules, which equate distinct names.
+    $ignoreCase = [System.StringComparison]::OrdinalIgnoreCase
     $differsFromInstance = $false
     $differsFromSession = $false
     if ($Target.ReportOwnerSid) {
@@ -25,14 +28,14 @@ function Get-LocalDbTargetMismatch {
         $reportAccount = "$($Target.ReportOwner) ($($Target.ReportOwnerSid))".TrimStart()
         $instanceAccount = "$($State.Owner) ($($State.OwnerSid))"
         $sessionAccount = "$($currentIdentity.Name) ($($currentIdentity.User.Value))"
-        $differsFromInstance = [bool]($State.OwnerSid -and $Target.ReportOwnerSid -ne $State.OwnerSid)
-        $differsFromSession = $Target.ReportOwnerSid -ne $currentIdentity.User.Value
+        $differsFromInstance = [bool]($State.OwnerSid -and -not [string]::Equals($Target.ReportOwnerSid, $State.OwnerSid, $ignoreCase))
+        $differsFromSession = -not [string]::Equals($Target.ReportOwnerSid, $currentIdentity.User.Value, $ignoreCase)
     } elseif ($Target.ReportOwner) {
-        $differsFromInstance = [bool]($State.Owner -and $Target.ReportOwner -ne $State.Owner)
-        $differsFromSession = $Target.ReportOwner -ne $currentIdentity.Name
+        $differsFromInstance = [bool]($State.Owner -and -not [string]::Equals($Target.ReportOwner, $State.Owner, $ignoreCase))
+        $differsFromSession = -not [string]::Equals($Target.ReportOwner, $currentIdentity.Name, $ignoreCase)
     }
 
-    if ($Target.ReportComputer -and $Target.ReportComputer -ne $env:COMPUTERNAME) {
+    if ($Target.ReportComputer -and -not [string]::Equals($Target.ReportComputer, $env:COMPUTERNAME, $ignoreCase)) {
         "The piped report of LocalDB instance $instanceName was read on $($Target.ReportComputer), not on $($env:COMPUTERNAME). LocalDB instances can only be managed on their own computer."
     } elseif ($State.Exists -and $differsFromInstance) {
         "The piped report describes LocalDB instance $instanceName of $reportAccount, but $instanceName here belongs to $instanceAccount. Nothing was changed."

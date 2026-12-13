@@ -134,6 +134,19 @@ Describe $CommandName -Tag IntegrationTests {
         (Get-DbaLocalDbInstance -Name $keepName).State | Should -Be "Running"
     }
 
+    It "refuses a report without SID whose owner differs only in a character that culture rules ignore" {
+        # A soft hyphen makes another account name, which a culture comparison still calls equal.
+        $report = Get-DbaLocalDbInstance -Name $keepName
+        $serializer = [System.Management.Automation.PSSerializer]
+        $lookalikeReport = $serializer::Deserialize($serializer::Serialize($report))
+        $lookalikeReport.OwnerSid = $null
+        $lookalikeReport.Owner = $currentUser.Insert($currentUser.Length - 2, [string][char]0xAD)
+        ($lookalikeReport.Owner -eq $currentUser) | Should -BeTrue
+        @($lookalikeReport | Remove-DbaLocalDbInstance -Force).Count | Should -Be 0
+        $WarnVar | Should -Match "describes LocalDB instance $keepName of"
+        (Get-DbaLocalDbInstance -Name $keepName).State | Should -Be "Running"
+    }
+
     It "refuses a name with a null character instead of removing the instance before it" {
         # LocalDB would read only the part before the null character, which names $keepName.
         $result = @(Remove-DbaLocalDbInstance -Name "$keepName$([char]0)suffix" -Force)
@@ -241,6 +254,26 @@ Describe $CommandName -Tag IntegrationTests {
             $result.Count | Should -Be 0
             $WarnVar | Should -Match "automatic LocalDB instance"
             @(Get-DbaLocalDbInstance -Name MSSQLLocalDB).Count | Should -Be 1
+        }
+
+        It "removes the automatic instance with Force and deletes its system databases" {
+            $automaticFolder = Join-Path $env:LOCALAPPDATA "Microsoft\Microsoft SQL Server Local DB\Instances\MSSQLLocalDB"
+            $null = & $localDb start MSSQLLocalDB
+            $LASTEXITCODE | Should -Be 0
+            Test-Path -LiteralPath (Join-Path $automaticFolder "master.mdf") | Should -BeTrue
+
+            $result = @(Remove-DbaLocalDbInstance -Name MSSQLLocalDB -Force)
+            $WarnVar | Should -BeNullOrEmpty
+            $result.Count | Should -Be 1
+            $result[0].Name | Should -Be "MSSQLLocalDB"
+            $result[0].Status | Should -Be "Removed"
+            @(Get-DbaLocalDbInstance -Name MSSQLLocalDB).Count | Should -Be 0
+            Test-Path -LiteralPath (Join-Path $automaticFolder "master.mdf") | Should -BeFalse
+        }
+
+        AfterAll {
+            # The runner keeps its automatic instance for the tests that follow.
+            $null = & $localDb create MSSQLLocalDB
         }
     }
 
