@@ -83,6 +83,76 @@ Describe $CommandName -Tag IntegrationTests {
         @(Get-DbaLocalDbInstance -Name "$testName-missing").Count | Should -Be 0
     }
 
+    It "tells apart names that differ only in a composed and a decomposed character" {
+        # LocalDB keeps both as separate instances. A culture comparison would equate them and
+        # hand New, Start and Stop the report of the other instance as well.
+        $unicodeSuffix = Get-Random
+        $composedName = "dbatoolsci_caf$([char]0xE9)_$unicodeSuffix"
+        $decomposedName = "dbatoolsci_cafe$([char]0x301)_$unicodeSuffix"
+        try {
+            $composed = @(New-DbaLocalDbInstance -Name $composedName)
+            $composed.Count | Should -Be 1
+            $decomposed = @(New-DbaLocalDbInstance -Name $decomposedName)
+            $decomposed.Count | Should -Be 1
+            [string]::Equals($decomposed[0].Name, $decomposedName, [System.StringComparison]::Ordinal) | Should -BeTrue
+
+            $listed = @(Get-DbaLocalDbInstance -Name $composedName)
+            $listed.Count | Should -Be 1
+            [string]::Equals($listed[0].Name, $composedName, [System.StringComparison]::Ordinal) | Should -BeTrue
+        } finally {
+            foreach ($unicodeName in $composedName, $decomposedName) {
+                $null = & $localDb delete $unicodeName
+            }
+        }
+    }
+
+    Context "Instance deleted while listing" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $vanishingNames = @(
+                "dbatoolsci_vanish1_$(Get-Random)",
+                "dbatoolsci_vanish2_$(Get-Random)"
+            )
+            foreach ($vanishingName in $vanishingNames) {
+                $null = & $localDb create $vanishingName
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Could not create LocalDB instance $vanishingName."
+                }
+            }
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            try {
+                foreach ($vanishingName in $vanishingNames) {
+                    $null = & $localDb delete $vanishingName
+                }
+            } finally {
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+        }
+
+        It "skips an instance that was deleted after the list was read" {
+            # The command lists the names first and reads every instance as it emits the reports.
+            # The first report deletes the other instance before the command reads it.
+            $deletedNames = @()
+            $result = @(Get-DbaLocalDbInstance -Name $vanishingNames | ForEach-Object {
+                    $reportedName = $PSItem.Name
+                    if (-not $deletedNames) {
+                        $otherName = $vanishingNames | Where-Object { $PSItem -ne $reportedName }
+                        $null = & $localDb delete $otherName
+                        $deletedNames += $otherName
+                    }
+                    $PSItem
+                })
+            $WarnVar | Should -BeNullOrEmpty
+            @($deletedNames).Count | Should -Be 1
+            $result.Count | Should -Be 1
+            $result[0].Name | Should -Not -Be $deletedNames[0]
+        }
+    }
+
     # Sharing requires elevation. Only publish an alias on the disposable hosted Windows runner.
     Context "Shared instance" -Skip:($env:RUNNER_ENVIRONMENT -ne "github-hosted") {
         BeforeAll {
@@ -101,7 +171,8 @@ Describe $CommandName -Tag IntegrationTests {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
             try {
                 if ($shared) {
-                    $null = & $localDb unshare $shareName
+                    # Unshare takes the private name of the instance.
+                    $null = & $localDb unshare $testName
                     if ($LASTEXITCODE -ne 0) {
                         throw "Could not unshare LocalDB instance $shareName."
                     }
