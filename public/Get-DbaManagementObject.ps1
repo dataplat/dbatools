@@ -81,6 +81,9 @@ function Get-DbaManagementObject {
         $scriptBlock = {
             $VersionNumber = [int]$args[0]
             $remote = $args[1]
+            # The load templates put a path in single quotes. PowerShell takes the typographic single quotes for quotes as
+            # well, so every one of the five is doubled, as EscapeSingleQuotedStringContent of PowerShell does.
+            $singleQuoteChars = "[" + [char]0x27 + [char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B + "]"
             <# DO NOT use Write-Message as this is inside of a script block #>
             Write-Verbose -Message "Checking currently loaded SMO, SqlClient, and related assemblies"
             $loadedassemblies = [AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.Fullname -like "Microsoft.SqlServer.SMO,*" -or $_.Fullname -like "*.smo.*" -or $_.Fullname -like "*SqlClient*" -or $_.Fullname -like "*sqlclient*sni*" }
@@ -118,7 +121,10 @@ function Get-DbaManagementObject {
 
             if (-not $remote) {
                 <# DO NOT use Write-Message as this is inside of a script block #>
-                $liblocation = ([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.Fullname -like "Microsoft.SqlServer.SMO,*" -or $_.Fullname -like "*.smo.*" -or $_.Fullname -like "*SqlClient*" -or $_.Fullname -like "*sqlclient*sni*" } | Select-Object -First 1).Location
+                # The SMO assembly itself: the first SQL related assembly of the AppDomain can as well be SqlClient,
+                # whose version would then be reported as the version of SMO.
+                $liblocation = ([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.Fullname -like "Microsoft.SqlServer.SMO,*" } | Select-Object -First 1).Location
+                $loadedversionPath = $liblocation
 
                 Write-Verbose -Message "Looking for included smo library at $liblocation"
                 $initialversion = (Get-ChildItem -Path $liblocation).VersionInfo.ProductVersion -split "\+" | Select-Object -First 1
@@ -142,14 +148,14 @@ function Get-DbaManagementObject {
                             Version      = [string]$localversion
                             Loaded       = [bool]$isLoaded
                             Path         = [string]$loadedversionPath
-                            LoadTemplate = [string]("Add-Type -Path " + [string]$loadedversionPath)
+                            # In single quotes, with an apostrophe of the path doubled: a path with a space, as under
+                            # C:\Program Files, was split into several arguments.
+                            LoadTemplate = [string]("Add-Type -Path '" + (([string]$loadedversionPath) -replace $singleQuoteChars, "`$0`$0") + "'")
                         }
                     } else {
                         <# DO NOT use Write-Message as this is inside of a script block #>
                         Write-Verbose -Message "Passed version $VersionNumber, looking for that specific version"
                         if ($localversion.ToString().StartsWith("$VersionNumber.")) {
-
-                            $loadedversionPath = $loadedversion.Location
                             <# DO NOT use Write-Message as this is inside of a script block #>
                             Write-Verbose -Message "Found the Version $VersionNumber"
                             # Check if any loaded version matches this local version (compare major.minor versions)
@@ -166,7 +172,7 @@ function Get-DbaManagementObject {
                                 Version      = [string]$localversion
                                 Loaded       = [bool]$isLoaded
                                 Path         = [string]$loadedversionPath
-                                LoadTemplate = [string]("Add-Type -Path " + [string]$loadedversionPath)
+                                LoadTemplate = [string]("Add-Type -Path '" + (([string]$loadedversionPath) -replace $singleQuoteChars, "`$0`$0") + "'")
                             }
                         }
                     }
@@ -188,14 +194,14 @@ function Get-DbaManagementObject {
                         }
                     }
 
-                    # Only output if not already covered by local file detection
-                    if (-not $alreadyCovered -and $assemblyVersion) {
+                    # Only output if not already covered by local file detection, and only the version asked for
+                    if (-not $alreadyCovered -and $assemblyVersion -and ($VersionNumber -eq 0 -or $assemblyVersion.StartsWith("$VersionNumber."))) {
                         [PSCustomObject]@{
                             ComputerName = [string]$env:COMPUTERNAME
                             Version      = [string]$assemblyVersion
                             Loaded       = $true
                             Path         = [string]$assembly.Location
-                            LoadTemplate = [string]("Add-Type -Path `"" + [string]$assembly.Location + "`"")
+                            LoadTemplate = [string]("Add-Type -Path '" + (([string]$assembly.Location) -replace $singleQuoteChars, "`$0`$0") + "'")
                         }
                     }
                 }
@@ -207,13 +213,13 @@ function Get-DbaManagementObject {
                 $second = $false
 
                 if (-not $smoList) {
-                    $smoList = (Get-ChildItem -Path "$($env:SystemRoot)\Microsoft.NET\assembly\GAC_MSIL\Microsoft.SqlServer.Smo" -Filter "*$number.*" -ErrorAction Ignore | Where-Object FullName -match "_$number" | Sort-Object Name -Descending).Name
+                    $smoList = (Get-ChildItem -Path "$($env:SystemRoot)\Microsoft.NET\assembly\GAC_MSIL\Microsoft.SqlServer.Smo" -ErrorAction Ignore | Sort-Object Name -Descending).Name
                     $second = $true
                 }
 
+                # The loop below does nothing for an empty list, and the SNI modules after it are reported either way.
                 if (-not $smolist) {
                     Write-Verbose -Message "No SMO versions found in GAC"
-                    continue
                 }
 
                 foreach ($version in $smolist) {
@@ -271,16 +277,22 @@ function Get-DbaManagementObject {
                 $sniPath = $sniModule.FileName
 
                 # Look for SqlClient in the same directory tree (usually parent of runtimes folder)
+                # Only Microsoft.Data.SqlClient itself: the other assemblies of its package, as
+                # Microsoft.Data.SqlClient.Extensions.Abstractions, lie in the same folder, and the template takes one path.
                 $sqlClientAssembly = $loadedassemblies | Where-Object {
-                    $_.FullName -like "*SqlClient*" -and
+                    $_.FullName -like "Microsoft.Data.SqlClient,*" -and
                     $sniPath -like "*$([System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName($_.Location))))*"
-                }
+                } | Select-Object -First 1
 
                 if (-not $sqlClientAssembly) {
                     # Fallback: try to find SqlClient in parent directories of SNI path
                     $sniDir = [System.IO.Path]::GetDirectoryName($sniPath)
                     while ($sniDir -and -not $sqlClientAssembly) {
                         $sniDir = [System.IO.Path]::GetDirectoryName($sniDir)
+                        # Above the root of the drive there is no folder left, and Join-Path refuses $null.
+                        if (-not $sniDir) {
+                            break
+                        }
                         $potentialSqlClientPath = Join-Path $sniDir "Microsoft.Data.SqlClient.dll"
                         $sqlClientAssembly = $loadedassemblies | Where-Object { $_.Location -eq $potentialSqlClientPath }
                     }
@@ -290,29 +302,42 @@ function Get-DbaManagementObject {
                     $sqlClientPath = $sqlClientAssembly.Location
                 }
 
-                [PSCustomObject]@{
-                    ComputerName = [string]$env:COMPUTERNAME
-                    Version      = [string]$moduleVersion
-                    Loaded       = $true
-                    Path         = [string]$sniModule.FileName
-                    LoadTemplate = if ($sqlClientPath) { [string]("Add-Type -Path `"" + [string]$sqlClientPath + "`" -ReferencedAssemblies `"" + [string]$sniModule.FileName + "`"") } else { "" }
+                if ($VersionNumber -eq 0 -or $moduleVersion.StartsWith("$VersionNumber.")) {
+                    [PSCustomObject]@{
+                        ComputerName = [string]$env:COMPUTERNAME
+                        Version      = [string]$moduleVersion
+                        Loaded       = $true
+                        Path         = [string]$sniModule.FileName
+                        LoadTemplate = if ($sqlClientPath) { [string]("Add-Type -Path '" + (([string]$sqlClientPath) -replace $singleQuoteChars, "`$0`$0") + "' -ReferencedAssemblies '" + (([string]$sniModule.FileName) -replace $singleQuoteChars, "`$0`$0") + "'") } else { "" }
+                    }
                 }
             }
         }
     }
 
     process {
-        foreach ($computer in $ComputerName.ComputerName) {
+        foreach ($computer in $ComputerName) {
             try {
-                if ($computer -eq $env:COMPUTERNAME -or $computer -eq "localhost") {
+                # IsLocalHost also knows the FQDN and the addresses of this computer, which remoting would answer
+                # from a session without the assemblies of this one. $env:COMPUTERNAME, the default, is this computer
+                # as well, even where IsLocalHost does not know it: on macOS dbatools sets it from hostname, and that
+                # name can differ from the one .NET reports for the computer.
+                if ($computer.IsLocalHost -or $computer.ComputerName -eq $env:COMPUTERNAME) {
                     Write-Message -Level Verbose -Message "Executing scriptblock against $computer"
-                    Invoke-Command -Scriptblock $scriptBlock -ErrorAction Stop
+                    Invoke-Command -Scriptblock $scriptBlock -ArgumentList $VersionNumber, $false -ErrorAction Stop
                 } else {
                     Write-Message -Level Verbose -Message "Executing scriptblock against $computer"
-                    Invoke-Command2 -ComputerName $computer -ScriptBlock $scriptBlock -Credential $Credential -ArgumentList $VersionNumber, $true -ErrorAction Stop
+                    $splatRemote = @{
+                        ComputerName = $computer.ComputerName
+                        ScriptBlock  = $scriptBlock
+                        Credential   = $Credential
+                        ArgumentList = $VersionNumber, $true
+                        ErrorAction  = "Stop"
+                    }
+                    Invoke-Command2 @splatRemote
                 }
             } catch {
-                Stop-Function -Continue -Message "Failure" -ErrorRecord $_ -Target $ComputerName
+                Stop-Function -Continue -Message "Failure" -ErrorRecord $_ -Target $computer
             }
         }
     }
