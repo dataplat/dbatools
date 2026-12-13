@@ -167,6 +167,17 @@ function Remove-DbaLocalDbInstance {
                 Stop-Function @splatRefusal
             }
 
+            try {
+                $confirmedFileId = $localDbApi::GetMasterFileId($instanceName)
+            } catch {
+                $splatIdentityFailure = @{
+                    Message     = "Could not identify master.mdf for LocalDB instance $instanceName. $($PSItem.Exception.Message)"
+                    ErrorRecord = $PSItem
+                    Target      = $instanceName
+                    Continue    = $true
+                }
+                Stop-Function @splatIdentityFailure
+            }
             $action = "Remove LocalDB instance and delete its system databases. Files stored in its instance folder can be deleted with it. Database files elsewhere stay on disk, detached"
             if ($state.IsRunning) {
                 $action = "Stop and remove LocalDB instance and delete its system databases. Files stored in its instance folder can be deleted with it. Database files elsewhere stay on disk, detached"
@@ -209,6 +220,9 @@ function Remove-DbaLocalDbInstance {
             }
 
             try {
+                if ($localDbApi::GetMasterFileId($instanceName) -ne $confirmedFileId) {
+                    throw "It was replaced while waiting for confirmation and was not removed."
+                }
                 if ($state.IsRunning) {
                     if (-not $localDbApi::Stop($instanceName, 0, [uint32]60)) {
                         throw "It did not stop within 60 seconds, or LocalDB could not acquire its locks to stop it, and it was not removed. Stop it with Stop-DbaLocalDbInstance -NoWait or -Kill first."
@@ -221,6 +235,9 @@ function Remove-DbaLocalDbInstance {
                     }
                     if ($stoppedRefusal) {
                         throw "$stoppedRefusal It was stopped, but not removed."
+                    }
+                    if ($localDbApi::GetMasterFileId($instanceName) -ne $confirmedFileId) {
+                        throw "It was replaced during shutdown and was not removed."
                     }
                 }
                 $localDbApi::Delete($instanceName)

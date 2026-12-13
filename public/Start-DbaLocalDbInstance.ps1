@@ -36,7 +36,8 @@ function Start-DbaLocalDbInstance {
         Dataplat.Dbatools.Discovery.DbaInstanceReport
 
         Returns the LocalDB instance report of Get-DbaLocalDbInstance for each instance, read
-        after the start.
+        after the start. For an owned shared name, the report identifies the private instance
+        that the shared name resolved to.
 
         Default display properties:
         - SqlInstance (String) - LocalDB connection name, such as (localdb)\ProjectTests
@@ -158,7 +159,11 @@ function Start-DbaLocalDbInstance {
             if ($state.IsRunning) {
                 Write-Message -Level Verbose -Message "LocalDB instance $instanceName is already running."
             } else {
-                if (-not $PSCmdlet.ShouldProcess($instanceName, "Start LocalDB instance")) {
+                $confirmationTarget = $instanceName
+                if ($state.IsSharedName) {
+                    $confirmationTarget = "$instanceName ($($state.PrivateName))"
+                }
+                if (-not $PSCmdlet.ShouldProcess($confirmationTarget, "Start LocalDB instance")) {
                     continue
                 }
                 # The confirmation prompt can wait for a long time, and a shared name can point to
@@ -185,7 +190,7 @@ function Start-DbaLocalDbInstance {
                     Stop-Function @splatChanged
                 }
                 try {
-                    $null = $localDbApi::Start($instanceName)
+                    $null = $localDbApi::Start($confirmedState.PrivateName)
                 } catch {
                     $splatStartFailure = @{
                         Message     = "Could not start LocalDB instance $instanceName. $($PSItem.Exception.Message)"
@@ -197,7 +202,7 @@ function Start-DbaLocalDbInstance {
                 }
             }
 
-            Get-DbaLocalDbInstance -Name $instanceName -EnableException:$EnableException
+            Get-DbaLocalDbInstance -Name $state.PrivateName -EnableException:$EnableException
         }
     }
 }

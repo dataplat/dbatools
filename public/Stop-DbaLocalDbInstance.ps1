@@ -51,7 +51,8 @@ function Stop-DbaLocalDbInstance {
         Dataplat.Dbatools.Discovery.DbaInstanceReport
 
         Returns the LocalDB instance report of Get-DbaLocalDbInstance for each instance, read
-        after the stop.
+        after the stop. For an owned shared name, the report identifies the private instance
+        that the shared name resolved to.
 
         Default display properties:
         - SqlInstance (String) - LocalDB connection name, such as (localdb)\ProjectTests
@@ -182,7 +183,11 @@ function Stop-DbaLocalDbInstance {
             if (-not $state.IsRunning) {
                 Write-Message -Level Verbose -Message "LocalDB instance $instanceName is already stopped."
             } else {
-                if (-not $PSCmdlet.ShouldProcess($instanceName, "Stop LocalDB instance by $shutdownMode")) {
+                $confirmationTarget = $instanceName
+                if ($state.IsSharedName) {
+                    $confirmationTarget = "$instanceName ($($state.PrivateName))"
+                }
+                if (-not $PSCmdlet.ShouldProcess($confirmationTarget, "Stop LocalDB instance by $shutdownMode")) {
                     continue
                 }
                 # The confirmation prompt can wait for a long time, and a shared name can point to
@@ -209,7 +214,7 @@ function Stop-DbaLocalDbInstance {
                     Stop-Function @splatChanged
                 }
                 try {
-                    $stopped = $localDbApi::Stop($instanceName, $shutdownFlags, [uint32]$Timeout)
+                    $stopped = $localDbApi::Stop($confirmedState.PrivateName, $shutdownFlags, [uint32]$Timeout)
                     if (-not $stopped -and $Timeout -eq 0) {
                         # LOCALDB_ERROR_WAIT_TIMEOUT also means that LocalDB could not acquire its locks.
                         Write-Message -Level Verbose -Message "Asked LocalDB to stop instance $instanceName without waiting. LocalDB does not confirm that the shutdown started; check the State later."
@@ -232,7 +237,7 @@ function Stop-DbaLocalDbInstance {
                 }
             }
 
-            Get-DbaLocalDbInstance -Name $instanceName -EnableException:$EnableException
+            Get-DbaLocalDbInstance -Name $state.PrivateName -EnableException:$EnableException
         }
     }
 }

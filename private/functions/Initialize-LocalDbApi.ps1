@@ -49,6 +49,31 @@ function Initialize-LocalDbApi {
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern int LocalDBStopInstance(string name, int flags, uint timeout);
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(
+            string path, uint access, System.IO.FileShare share, IntPtr security, System.IO.FileMode mode, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandleEx(Microsoft.Win32.SafeHandles.SafeFileHandle file,
+            int infoClass, [Out] byte[] info, int size);
+
+        // LocalDB can reuse the instance folder, but recreates master.mdf. Read only
+        // metadata, even while SQL Server has the file open, and close before prompting.
+        public static string GetMasterFileId(string name) {
+            string path = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                @"Microsoft\Microsoft SQL Server Local DB\Instances", name, "master.mdf");
+            const int FileIdInfo = 18;
+            // FILE_ID_INFO contains an 8-byte volume serial number and a 16-byte file ID.
+            byte[] id = new byte[24];
+            using (var file = CreateFile(path, 0, System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete,
+                IntPtr.Zero, System.IO.FileMode.Open, 0, IntPtr.Zero)) {
+                if (file.IsInvalid || !GetFileInformationByHandleEx(file, FileIdInfo, id, id.Length)) {
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                }
+                return BitConverter.ToString(id);
+            }
+        }
+
         // Turns a failed HRESULT into an exception that carries the LocalDB message text.
         private static void Check(int result) {
             if (result >= 0) return;

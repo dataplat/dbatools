@@ -45,6 +45,29 @@ function Get-LocalDbInstanceState {
         }
     }
 
+    # Resolve an owned alias in the private catalog. The alias can move to another
+    # instance of the same owner and version while a prompt is open.
+    $privateName = $Name
+    if ($isSharedName -and $isOwned) {
+        $privateName = $null
+        $aliasName = $Name.Substring(2)
+        foreach ($candidate in $Api::GetNames()) {
+            if ($candidate.StartsWith(".\")) {
+                continue
+            }
+            $candidateInfo = $Api::GetInfo($candidate)
+            if ($candidateInfo.Exists -and [string]::Equals($candidateInfo.SharedName, $aliasName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                if ($privateName) {
+                    throw "More than one private LocalDB instance matched $Name."
+                }
+                $privateName = $candidate
+            }
+        }
+        if (-not $privateName) {
+            throw "Could not resolve $Name to a private LocalDB instance of the current user."
+        }
+    }
+
     $version = $null
     if ($info.Exists) {
         $version = [version]"$($info.Major).$($info.Minor).$($info.Build).$($info.Revision)"
@@ -52,6 +75,7 @@ function Get-LocalDbInstanceState {
 
     [PSCustomObject]@{
         Name         = $Name
+        PrivateName  = $privateName
         Exists       = [bool]$info.Exists
         IsSharedName = $isSharedName
         IsOwned      = $isOwned

@@ -169,6 +169,42 @@ Describe $CommandName -Tag IntegrationTests {
         (Get-DbaLocalDbInstance -Name $keepName).State | Should -Be "Running"
     }
 
+    Context "Replacement with the same version" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $replacementName = "dbatoolsci_recreated_$(Get-Random)"
+            $original = New-DbaLocalDbInstance -Name $replacementName
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            if ($original) {
+                $null = & $localDb delete $replacementName
+            }
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "leaves the replacement intact when it was created during the removal prompt" {
+            $module = Get-Module dbatools | Where-Object ModuleType -eq "Script"
+            $splatReplace = @{
+                ScriptBlock = { param($Name) Remove-DbaLocalDbInstance -Name $Name -Confirm }
+                Parameters  = @{ Name = $replacementName }
+                Program     = @(
+                    @{ FilePath = $localDb; ArgumentList = "delete", $replacementName },
+                    @{ FilePath = $localDb; ArgumentList = "create", $replacementName, "$($original.Version.Major).0" }
+                )
+            }
+            $confirmed = & $module { param($Splat) Invoke-TestConfirmation @Splat } $splatReplace
+            $confirmed.PromptCount | Should -Be 1
+            $confirmed.Output.Count | Should -Be 0
+            ($confirmed.Warnings -join " ") | Should -Match "was replaced.*not removed"
+            $replacement = Get-DbaLocalDbInstance -Name $replacementName
+            $replacement.Version | Should -Be $original.Version
+            $replacement.State | Should -Be "Stopped"
+        }
+    }
+
     It "refuses with Force an instance that was started while waiting for confirmation" {
         # The prompt for a stopped instance does not mention a shutdown. The command prompts for
         # real, and LocalDB starts the instance while the prompt waits.
@@ -539,6 +575,75 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "Shared name moved between instances of the same owner" -Skip:($env:RUNNER_ENVIRONMENT -ne "github-hosted") {
+        BeforeDiscovery {
+            $moveCases = @(
+                @{
+                    Action       = "start"
+                    InitialState = "Stopped"
+                    Command      = { param($Name) Start-DbaLocalDbInstance -Name $Name -Confirm }
+                },
+                @{
+                    Action       = "stop"
+                    InitialState = "Running"
+                    Command      = { param($Name) Stop-DbaLocalDbInstance -Name $Name -Kill -Confirm }
+                }
+            )
+        }
+
+        BeforeEach {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $firstName = "dbatoolsci_first_$(Get-Random)"
+            $secondName = "dbatoolsci_second_$(Get-Random)"
+            $movingAlias = "dbatoolsci_moving_$(Get-Random)"
+            $createdNames = @()
+            foreach ($privateName in $firstName, $secondName) {
+                $null = New-DbaLocalDbInstance -Name $privateName
+                $createdNames += $privateName
+            }
+            $null = & $localDb share $firstName $movingAlias
+            if ($LASTEXITCODE -ne 0) {
+                throw "Could not share LocalDB instance $firstName."
+            }
+            if ($InitialState -eq "Running") {
+                $null = Start-DbaLocalDbInstance -Name $createdNames
+            }
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterEach {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            foreach ($privateName in $createdNames) {
+                $null = & $localDb unshare $privateName
+                $null = & $localDb stop $privateName -k
+                $null = & $localDb delete $privateName
+            }
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "does not <Action> either instance when the alias moves during confirmation" -ForEach $moveCases {
+            $module = Get-Module dbatools | Where-Object ModuleType -eq "Script"
+            $splatMove = @{
+                ScriptBlock = $Command
+                Parameters  = @{ Name = ".\$movingAlias" }
+                Program     = @(
+                    @{ FilePath = $localDb; ArgumentList = "unshare", $firstName },
+                    @{ FilePath = $localDb; ArgumentList = "share", $secondName, $movingAlias }
+                )
+            }
+            $confirmed = & $module { param($Splat) Invoke-TestConfirmation @Splat } $splatMove
+            $confirmed.PromptCount | Should -Be 1
+            $confirmed.Output.Count | Should -Be 0
+            ($confirmed.Warnings -join " ") | Should -Match "changed from $firstName to $secondName"
+            $first = Get-DbaLocalDbInstance -Name $firstName
+            $second = Get-DbaLocalDbInstance -Name $secondName
+            $second.SharedName | Should -Be $movingAlias
+            $second.Version | Should -Be $first.Version
+            $first.State | Should -Be $InitialState
+            $second.State | Should -Be $InitialState
+        }
+    }
+
     Context "Shared instance of the current user" -Skip:($env:RUNNER_ENVIRONMENT -ne "github-hosted") {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
@@ -577,12 +682,14 @@ Describe $CommandName -Tag IntegrationTests {
             $started = @(Start-DbaLocalDbInstance -Name ".\$aliasName")
             $WarnVar | Should -BeNullOrEmpty
             $started.Count | Should -Be 1
+            $started[0].Name | Should -Be $sharedOwnName
             $started[0].State | Should -Be "Running"
             (Get-DbaLocalDbInstance -Name $sharedOwnName).State | Should -Be "Running"
 
             $stopped = @(Stop-DbaLocalDbInstance -Name ".\$aliasName")
             $WarnVar | Should -BeNullOrEmpty
             $stopped.Count | Should -Be 1
+            $stopped[0].Name | Should -Be $sharedOwnName
             $stopped[0].State | Should -Be "Stopped"
             (Get-DbaLocalDbInstance -Name $sharedOwnName).State | Should -Be "Stopped"
         }
