@@ -62,6 +62,9 @@
 #   CLAUDE_CODEX_REVIEW_MAXBYTES  - max diff bytes sent (default 200000); a
 #                                   larger diff is marked truncated and fails
 #                                   safe toward CHANGES_REQUESTED.
+#   CLAUDE_CODEX_REVIEW_WINDOWS_SANDBOX - Windows only: codex sandbox mode of the
+#                                   reviewer (mxc | elevated); unset = codex
+#                                   default, see README.md.
 #   STOP_GUARD_MAX_BLOCKS         - ceiling on forced rounds (default 3).
 #
 # Live view: the codex transcript streams to $HOME/.codex-review.live.log
@@ -108,6 +111,31 @@ fi
 if ! command -v codex >/dev/null 2>&1; then
     exit 0
 fi
+
+# Windows: unless a Windows sandbox mode is usable, codex exec rejects every
+# command the reviewer runs, even a plain read of CLAUDE.md, and the review sees
+# nothing but the diff in the prompt. --ignore-user-config drops the user's own
+# setting, so CLAUDE_CODEX_REVIEW_WINDOWS_SANDBOX passes the mode the developer
+# set up: mxc (recent Windows 11) or elevated (one-time setup with administrator
+# rights). unelevated is refused: it isolates the network less well, and the
+# reviewer reads untrusted diffs. Unset keeps codex's default; any other value
+# skips the review with a message instead of running a blind one by mistake.
+CODEX_PLATFORM_ARGS=()
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*)
+        case "${CLAUDE_CODEX_REVIEW_WINDOWS_SANDBOX:-}" in
+            "")
+                ;;
+            mxc|elevated)
+                CODEX_PLATFORM_ARGS=(-c "windows.sandbox=\"$CLAUDE_CODEX_REVIEW_WINDOWS_SANDBOX\"")
+                ;;
+            *)
+                emit_system_message "codex auto-review skipped: CLAUDE_CODEX_REVIEW_WINDOWS_SANDBOX is '$CLAUDE_CODEX_REVIEW_WINDOWS_SANDBOX', expected mxc or elevated (see .claude/hooks/README.md)."
+                exit 0
+                ;;
+        esac
+        ;;
+esac
 
 REPO_ROOT=$(hook_to_unix_path "$(git rev-parse --show-toplevel 2>/dev/null)")
 [[ -z "$REPO_ROOT" ]] && exit 0
@@ -278,6 +306,7 @@ codex_review_setup_livelog
 OUT_FILE=$(mktemp "${TMPDIR:-/tmp}/codex-review-out.XXXXXXXX" 2>/dev/null) || OUT_FILE=/dev/null
 RUN_LOG=$(mktemp "${TMPDIR:-/tmp}/codex-review.XXXXXXXX" 2>/dev/null) || RUN_LOG=/dev/null
 
+# ${arr[@]+...} expands an empty array to nothing under set -u on bash < 4.4.
 printf '%s' "$PROMPT" | timeout "${CLAUDE_CODEX_REVIEW_TIMEOUT:-600}" codex exec \
     --json \
     -C "$REPO_ROOT" \
@@ -287,6 +316,7 @@ printf '%s' "$PROMPT" | timeout "${CLAUDE_CODEX_REVIEW_TIMEOUT:-600}" codex exec
     --color never \
     -o "$OUT_FILE" \
     -c model_reasoning_effort="${CLAUDE_CODEX_REVIEW_EFFORT:-xhigh}" \
+    ${CODEX_PLATFORM_ARGS[@]+"${CODEX_PLATFORM_ARGS[@]}"} \
     - 2>/dev/null | tee -a "$LIVE_LOG" > "$RUN_LOG"
 RC=${PIPESTATUS[1]}                              # codex's exit through the pipe, NOT tee's
 
