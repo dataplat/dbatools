@@ -38,10 +38,6 @@ defaults:
 permissions:
   contents: read
 
-concurrency:
-  group: integration-tests-external-table-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   impact:
     if: github.event_name == 'push' && github.ref_name != github.event.repository.default_branch
@@ -53,6 +49,9 @@ jobs:
     needs: impact
     if: >-
       !cancelled() && (needs.impact.result == 'skipped' || needs.impact.outputs.impacted == 'true')
+    concurrency:
+      group: integration-tests-external-table-${{ github.ref }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 30
 

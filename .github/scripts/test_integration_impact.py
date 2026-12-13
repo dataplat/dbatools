@@ -62,8 +62,33 @@ class IntegrationImpact(unittest.TestCase):
 
     def test_sync_does_not_repeat_upstream_or_earlier_feature_work(self):
         before = commit("public/Sync-DbaLoginPermission.ps1", "public/Backup-DbaDatabase.ps1")
+        self.assertEqual(self.selected(self.base), {S3, CORE, IMPORT})
         git("merge", "-q", "--no-edit", "development")
         self.assertEqual(self.selected(before), set())
+
+    def test_only_selected_jobs_can_cancel_or_replace_earlier_work(self):
+        # A sync starts the workflow while the feature push can still be running.
+        # Even with cancellation disabled, workflow concurrency replaces pending runs.
+        groups = set()
+        for name in SUITES:
+            config = yaml.load((WORKFLOWS / name).read_text(), Loader=yaml.BaseLoader)
+            self.assertNotIn("concurrency", config, name)
+            self.assertNotIn("concurrency", config["jobs"]["impact"], name)
+            for job_id, job in config["jobs"].items():
+                if job_id == "impact":
+                    continue
+                with self.subTest(workflow=name, job=job_id):
+                    self.assertEqual(job["needs"], "impact")
+                    self.assertIn("needs.impact.outputs.impacted == 'true'", job["if"])
+                    policy = job["concurrency"]
+                    group = policy["group"]
+                    self.assertIn("${{ github.ref }}", group)
+                    for axis in job.get("strategy", {}).get("matrix", {}):
+                        self.assertIn("${{ matrix." + axis + " }}", group)
+                    self.assertNotIn(group, groups)
+                    groups.add(group)
+                    cancel = "false" if name in {CORE, AZURE} else "true"
+                    self.assertEqual(policy["cancel-in-progress"], cancel)
 
     def test_same_push_includes_feature_edit_and_upstream_merge(self):
         before = commit("docs/change.md")

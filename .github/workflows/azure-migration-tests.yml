@@ -26,11 +26,6 @@ defaults:
 permissions:
   contents: read
 
-concurrency:
-  group: azure-migration-tests-${{ github.ref }}
-  # Azure tests own temporary databases until their AfterAll cleanup completes.
-  cancel-in-progress: false
-
 jobs:
   impact:
     if: github.actor != 'dependabot[bot]' && github.event_name == 'push' && github.ref_name != github.event.repository.default_branch
@@ -46,6 +41,10 @@ jobs:
     if: >-
       github.actor != 'dependabot[bot]' &&
       !cancelled() && (needs.impact.result == 'skipped' || needs.impact.outputs.impacted == 'true')
+    concurrency:
+      group: azure-migration-tests-${{ github.ref }}
+      # Azure tests own temporary databases until their AfterAll cleanup completes.
+      cancel-in-progress: false
     env:
       SMODefaultModuleName: dbatools
     runs-on: ubuntu-latest

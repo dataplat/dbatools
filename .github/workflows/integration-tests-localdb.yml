@@ -32,10 +32,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: integration-tests-localdb-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   impact:
     if: github.event_name == 'push' && github.ref_name != github.event.repository.default_branch
@@ -47,6 +43,9 @@ jobs:
     needs: impact
     if: >-
       !cancelled() && (needs.impact.result == 'skipped' || needs.impact.outputs.impacted == 'true')
+    concurrency:
+      group: integration-tests-localdb-${{ github.ref }}-${{ matrix.shell }}
+      cancel-in-progress: true
     # The hosted Windows image includes LocalDB with Visual Studio. The install tests download
     # and install a second LocalDB version on it.
     runs-on: windows-latest

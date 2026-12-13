@@ -28,11 +28,6 @@ defaults:
 permissions:
   contents: read
 
-concurrency:
-  group: integration-tests-${{ github.ref }}
-  # Core tests touch shared Azure resources and must finish their cleanup.
-  cancel-in-progress: false
-
 jobs:
   impact:
     if: github.event_name == 'push' && github.ref_name != github.event.repository.default_branch
@@ -44,6 +39,10 @@ jobs:
     needs: impact
     if: >-
       !cancelled() && (needs.impact.result == 'skipped' || needs.impact.outputs.impacted == 'true')
+    concurrency:
+      group: integration-tests-linux-${{ github.ref }}-${{ matrix.os }}
+      # Core tests touch shared Azure resources and must finish their cleanup.
+      cancel-in-progress: false
     env:
         SMODefaultModuleName: dbatools
         GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
@@ -197,6 +196,10 @@ jobs:
     needs: impact
     if: >-
       !cancelled() && (needs.impact.result == 'skipped' || needs.impact.outputs.impacted == 'true')
+    concurrency:
+      group: integration-tests-macos-${{ github.ref }}
+      # Core tests touch shared Azure resources and must finish their cleanup.
+      cancel-in-progress: false
     env:
         SMODefaultModuleName: dbatools
         GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}

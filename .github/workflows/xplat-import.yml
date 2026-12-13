@@ -24,10 +24,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: xplat-import-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   impact:
     if: github.event_name == 'push' && github.ref_name != github.event.repository.default_branch
@@ -39,6 +35,9 @@ jobs:
     needs: impact
     if: >-
       !cancelled() && (needs.impact.result == 'skipped' || needs.impact.outputs.impacted == 'true')
+    concurrency:
+      group: xplat-import-build-${{ github.ref }}-${{ matrix.os }}
+      cancel-in-progress: true
     env:
       SMODefaultModuleName: dbatools
     name: Module imports on all platforms

@@ -55,10 +55,6 @@ defaults:
 permissions:
   contents: read
 
-concurrency:
-  group: integration-tests-s3-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   impact:
     if: github.event_name == 'push' && github.ref_name != github.event.repository.default_branch
@@ -70,6 +66,9 @@ jobs:
     needs: impact
     if: >-
       !cancelled() && (needs.impact.result == 'skipped' || needs.impact.outputs.impacted == 'true')
+    concurrency:
+      group: integration-tests-s3-${{ github.ref }}
+      cancel-in-progress: true
     env:
       SMODefaultModuleName: dbatools
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
