@@ -172,6 +172,15 @@ Describe "Pool selection and reconciliation" -Tag UnitTests {
         }
     }
 
+    It "refuses further controller operations after losing the fleet lease" {
+        InModuleScope FleetCore {
+            $script:Fleet.Lease = @{ Deadline = [Environment]::TickCount64 - 1 }
+            { Invoke-WithRetry -Operation "read inventory" -Action { "unexpected" } } | Should -Throw "*Fleet lease lost*"
+            $script:Fleet.Lease.Deadline = [Environment]::TickCount64 + 50000
+            Invoke-WithRetry -Operation "read inventory" -Action { "ok" } | Should -Be "ok"
+        }
+    }
+
     It "repairs only a missing tag from an unambiguous busy runner and waits for Azure confirmation" {
         InModuleScope FleetCore {
             $state = $script:splatPlan.State

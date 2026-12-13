@@ -108,6 +108,26 @@ existing policies. This setting does not change the legacy CLI or the janitor.
   removal and reading inventory for the next stage. Reclaim nominal capacity
   downward only on a verified empty fleet.
 
+### Reconciliation across hosts
+
+During a host replacement, two hosts have run the same queue concurrently
+even at one configured instance and one message per batch. A live pass takes
+a 60-second lease on the empty `fleet-reconcile` container before reading
+demand. It renews every 15 seconds and releases on exit. If another host holds
+the lease for 30 seconds the invocation fails so the queue can retry its hint.
+If renewal fails, the pass stops issuing new operations. Requests already
+accepted by Azure can still finish. Deletions submitted in this pass also
+stay out of allocation, trimming and registration while Azure catches up.
+They still count against physical headroom.
+
+Before deploying this controller, provision the private container under the
+existing storage account, scope Storage Blob Data Contributor to that container
+for the Function identity, and set `FLEET_LOCK_ACCOUNT` to the account name.
+`controller-infra.ps1` includes those steps. Preserve the current dry-run
+setting and existing app configuration. A live pass fails closed if it cannot
+acquire the lease. Dry runs do not take a lease. For local verification, run
+`tests/Test-ReconcileLease.ps1` against Azurite as described in its header.
+
 ### Rollout and rollback
 
 Merging code does not deploy the Function. Before a pilot, verify the deployed

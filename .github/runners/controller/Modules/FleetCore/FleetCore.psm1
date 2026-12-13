@@ -53,6 +53,7 @@ function Resolve-FleetFile {
 }
 
 . (Resolve-FleetFile -Name "runner-policy.ps1")
+. "$PSScriptRoot/reconcile-lease.ps1"
 
 function New-TransientFleetException {
     [CmdletBinding()]
@@ -102,7 +103,8 @@ function Get-FleetConfig {
 function Initialize-FleetContext {
     [CmdletBinding()]
     param(
-        [string]$ConfigPath
+        [string]$ConfigPath,
+        [switch]$Reconcile
     )
 
     $config = Get-FleetConfig -ConfigPath $ConfigPath
@@ -167,6 +169,9 @@ function Initialize-FleetContext {
         ArmTokenExpiry          = [DateTimeOffset]::MinValue
         GitHubToken             = $null
     }
+    if ($Reconcile -and -not $script:Fleet.DryRun) {
+        $script:Fleet.Lease = New-FleetReconcileLease
+    }
     $script:Fleet
 }
 
@@ -194,6 +199,9 @@ function Invoke-WithRetry {
     )
 
     foreach ($attempt in 1..3) {
+        if ($script:Fleet.Lease -and [Environment]::TickCount64 -ge $script:Fleet.Lease.Deadline) {
+            throw "Fleet lease lost. Aborting reconciliation before $Operation."
+        }
         try {
             return & $Action
         } catch {
@@ -1750,7 +1758,9 @@ function Register-PoolVms {
     $armToken = Get-ArmToken
     $bootstrapLines = @(Get-Content -Path $script:Fleet.BootstrapPath)
     $runCommandDefinition = ${function:Invoke-VmRunCommand}.ToString()
+    $lease = $script:Fleet.Lease
     $results = $tasks | ForEach-Object -Parallel {
+        $activeLease = $using:lease
         ${function:Invoke-VmRunCommand} = $using:runCommandDefinition
         # Bind the task to its own name before the try. Inside catch, $PSItem is the
         # ErrorRecord, not the pipeline item, so reading $PSItem.VmName there yields
@@ -1772,6 +1782,9 @@ function Register-PoolVms {
         $result = $null
         foreach ($attempt in 1..3) {
             try {
+                if ($activeLease -and [Environment]::TickCount64 -ge $activeLease.Deadline) {
+                    throw "Fleet lease lost before registration"
+                }
                 $outputText = Invoke-VmRunCommand @splatRunCommand
                 $result = [pscustomobject]@{ VmName = $task.VmName; Vm = $task.Vm; Succeeded = $true; Output = $outputText }
                 break
@@ -1971,7 +1984,7 @@ function Invoke-FleetReconcile {
         [string]$DirectTriggerRef = ""
     )
 
-    $null = Initialize-FleetContext
+    $null = Initialize-FleetContext -Reconcile
     if ($script:Fleet.DryRun) {
         Write-Host "DRY_RUN is on: decisions are logged, nothing is mutated"
     }
@@ -2180,6 +2193,10 @@ function Invoke-FleetReconcile {
             } catch {
                 Write-Warning $PSItem.Exception.Message
             }
+        }
+        if ($script:Fleet.Lease) {
+            Exit-FleetLease -Lease $script:Fleet.Lease
+            $script:Fleet.Lease = $null
         }
     }
 }
