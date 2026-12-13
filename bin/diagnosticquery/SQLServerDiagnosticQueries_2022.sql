@@ -1,7 +1,7 @@
 
 -- SQL Server 2022 Diagnostic Information Queries
 -- Glenn Berry 
--- Last Modified: November 16, 2026
+-- Last Modified: December 9, 2026
 -- https://glennsqlperformance.com/ 
 -- https://sqlserverperformance.wordpress.com/
 -- YouTube: https://bit.ly/2PkoAM1 
@@ -109,11 +109,12 @@ SELECT @@SERVERNAME AS [Server Name], @@VERSION AS [SQL Server and OS Version In
 -- 16.0.4255.1		CU25								5/20/2026		https://learn.microsoft.com/en-us/troubleshoot/sql/releases/sqlserver-2022/cumulativeupdate25
 -- 16.0.4262.2		CU25 + GDR							7/14/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2022/general-distribution-release/kb5101347-july
 -- 16.0.4265.3		CU26								7/16/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2022/cumulative-update/kb5093420-cu26
--- 16.0.4275.2		CU26 + GDR							9/8/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2022/general-distribution-release/5122768
+-- 16.0.4275.2		CU26 + GDR							 9/8/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2022/general-distribution-release/5122768
 -- 16.0.4295.3		CU27								9/15/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2022/cumulative-update/kb5104824-cu27
 -- 16.0.4305.5		CU27 + GDR						   10/13/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2022/cumulative-update/kb5126934-cu27-gdr-october-2026
 -- 16.0.4315.2		CU27 + GDR						   11/10/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2022/cumulative-update/kb5129300-cu27-gdr-november-2026
 -- 16.0.4325.4		CU28							   11/12/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2022/cumulative-update/kb5125472-cu28
+-- 16.0.4335.5      CU28 + GDR						    12/8/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2022/cumulative-update/kb5133578-cu28-gdr-december-2026
 
 
 -- SQL Server 2022 will fall out of Mainstream Support on Jan 11, 2028

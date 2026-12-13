@@ -26,6 +26,7 @@ Describe "janitor runner protection" {
         $script:Nics = @()
         $script:Pips = @()
         $script:ResourceCreatedAt = @{ }
+        $script:ResourceTags = @{ }
         $script:CommitMessages = @{ }
         $script:CommitLookups = @()
         $script:RunsUnavailable = $false
@@ -118,7 +119,10 @@ Describe "janitor runner protection" {
                 [switch]$ExpandProperties,
                 [string]$ErrorAction
             )
-            [pscustomobject]@{ CreatedTime = $script:ResourceCreatedAt[$ResourceId] }
+            [pscustomobject]@{
+                CreatedTime = $script:ResourceCreatedAt[$ResourceId]
+                Tags        = $script:ResourceTags[$ResourceId]
+            }
         }
     }
 
@@ -673,6 +677,67 @@ Describe "janitor runner protection" {
         $mode | Should -Be "active"
         $activeMaintainers | Should -Be @("niphlod")
         $script:RemovedVms | Should -BeNullOrEmpty
+    }
+
+    It "uses expired smoke tags only for matching unattached resources without creation times" {
+        $expired = $script:Now.AddHours(-1).ToString("yyyy-MM-ddTHH:mm:ssZ")
+        $future = $script:Now.AddHours(1).ToString("yyyy-MM-ddTHH:mm:ssZ")
+        $script:Nics = @()
+        $script:Pips = @()
+        foreach ($number in 156..162) {
+            $name = "ps3smoke-$number"
+            $tags = @{
+                smokeRunId     = "123456789"
+                smokeRunNumber = "$number"
+                smokeExpiresAt = $expired
+            }
+            switch ($number) {
+                157 { $tags.smokeExpiresAt = $future }
+                158 { $tags.smokeRunNumber = "156" }
+                159 { $tags.smokeExpiresAt = "yesterday" }
+                160 { $tags.Remove("smokeRunId") }
+                161 { $tags = @{} }
+            }
+            $nic = "${name}VMNic"
+            $pip = "${name}PublicIP"
+            $script:ResourceTags[$nic] = $tags
+            $script:ResourceTags[$pip] = $tags
+            $script:Nics += [pscustomobject]@{ Name = $nic; Id = $nic; VirtualMachine = ($number -eq 162) }
+            $script:Pips += [pscustomobject]@{ Name = $pip; Id = $pip; IpConfiguration = ($number -eq 162) }
+        }
+        $script:Vms = @(
+            [pscustomobject]@{ Name = "ps3smoke-157"; Tags = $script:ResourceTags["ps3smoke-157VMNic"] }
+        )
+
+        . $script:JanitorPath | Out-Null
+
+        $script:RemovedNics | Should -Be @("ps3smoke-156VMNic")
+        $script:RemovedPips | Should -Be @("ps3smoke-156PublicIP")
+        $script:RemovedVms | Should -BeNullOrEmpty
+    }
+
+    It "keeps the two-hour smoke VM cap even with malformed or far-future tags" {
+        $script:Vms = @(
+            foreach ($number in 163..166) {
+                $expiry = $script:Now.AddHours(24).ToString("yyyy-MM-ddTHH:mm:ssZ")
+                if ($number % 2 -eq 0) {
+                    $expiry = "invalid"
+                }
+                [pscustomobject]@{
+                    Name        = "ps3smoke-$number"
+                    TimeCreated = if ($number -le 164) { $script:Now.AddHours(-3) }
+                    Tags        = @{
+                        smokeRunId     = "123456789"
+                        smokeRunNumber = "$number"
+                        smokeExpiresAt = $expiry
+                    }
+                }
+            }
+        )
+
+        . $script:JanitorPath | Out-Null
+
+        $script:RemovedVms | Should -Be @("ps3smoke-163", "ps3smoke-164", "ps3smoke-165", "ps3smoke-166")
     }
 
     It "deletes only orphaned networking older than the provisioning grace period" {

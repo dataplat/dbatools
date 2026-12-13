@@ -63,6 +63,25 @@ function Get-TestsForScenario {
 
 function Get-TestsForBuildScenario {
     param($ModuleBase, [switch]$Silent)
+    # Both prep and Pester consume the same hosted PR selection. A missing
+    # file must fail the job before the harness can report an empty success.
+    if ($env:DBATOOLS_USE_TEST_PLAN -eq "true") {
+        $seen = @{}
+        foreach ($name in $env:DBATOOLS_TEST_FILES -split "\|") {
+            if ($name -notmatch "^[\w.-]+\.Tests\.ps1$" -or $seen[$name]) {
+                throw "Invalid or duplicate planned test file '$name'."
+            }
+            $seen[$name] = $true
+            $path = Join-Path "$ModuleBase/tests" $name
+            $file = Get-Item -LiteralPath $path -ErrorAction Stop
+            if ($file.PSIsContainer) {
+                throw "Planned test '$name' is not a file."
+            }
+            $file
+        }
+        return
+    }
+
     # Invoke pester.groups.ps1 to know which tests to run
     . "$ModuleBase\tests\pester.groups.ps1"
     # retrieve all .Tests.
@@ -73,7 +92,9 @@ function Get-TestsForBuildScenario {
     $AllTests = $AllTests | Where-Object { ($_.Name -replace '^([^.]+)(.+)?.Tests.ps1', '$1') -notin $TestsRunGroups['appveyor_disabled'] }
 
     # Check if we're in a Pull Request and auto-detect changed files
-    $IsInPullRequest = $null -ne $env:APPVEYOR_PULL_REQUEST_NUMBER
+    # Actions supplies an empty value on push and dispatch. Those runs must
+    # never narrow the suite against a tracking ref baked into the VM image.
+    $IsInPullRequest = -not [string]::IsNullOrWhiteSpace($env:APPVEYOR_PULL_REQUEST_NUMBER)
 
     if ($IsInPullRequest) {
         if (-not($Silent)) {
@@ -249,7 +270,7 @@ function Get-TestsForBuildScenario {
         try {
             [int]$num, [int]$denom = $env:PART.Split('/')
             #shuffle things a bit (i.e. with natural sorting most of the *get* fall into the first part, all the *set* in the last, etc)
-            $AllScenarioTestsShuffled = $AllScenarioTests | Sort-Object -Property @{Expression = { $_.Name.Split('-')[-1].Replace('Dba', '') }; Ascending = $true }
+            $AllScenarioTestsShuffled = $AllScenarioTests | Sort-Object -Property @{Expression = { $_.Name.Split('-')[-1].Replace('Dba', '') }; Ascending = $true }, Name
             $scenarioParts = Split-ArrayInParts -array $AllScenarioTestsShuffled -parts $denom
             $AllScenarioTests = $scenarioParts[$num - 1] | Sort-Object -Property Name
             if (-not($Silent)) {
