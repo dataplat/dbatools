@@ -91,9 +91,9 @@ function Invoke-DbaDbDataMasking {
     .PARAMETER DictionaryFilePath
         Path to CSV files containing deterministic value mappings for consistent masking across multiple runs or environments.
         Use this when you need the same original values to always map to the same masked values, maintaining referential integrity across related systems.
-        Keys can contain up to 900 UTF-16 code units and replacements up to 4000. If a dictionary file cannot be imported, masking stops before any table is updated.
+        Keys can contain up to 900 UTF-16 code units and replacements up to 4000. If a dictionary file cannot be imported, masking stops before updating any table on that instance.
         A mapping also applies to a deterministic column in the key of a unique index. When the mapped value is one that the index does not accept, the command stops without updating the table.
-        If a new mapping cannot be saved while preparing a unique index, the command also stops before updating that table.
+        If a new mapping cannot be saved while preparing a unique index, the command stops before updating that table. With DictionaryExportPath, it still exports mappings for tables already masked.
         For other columns, a failure to save a new mapping warns and marks the table as failed, but masking continues unless you use EnableException.
 
     .PARAMETER DictionaryExportPath
@@ -360,8 +360,11 @@ SELECT NewValue FROM [$pendingTableName] WHERE $predicate;
             if ($null -eq $mapping -and $MaskColumn.ColumnType -eq "float" -and $SourceValue -is [double]) {
                 $replacement = $legacyFloatValues[$SourceValue]
             }
+            # A row with a NULL replacement is still a mapping. A legacy float may match
+            # by its numeric value even when the exact text lookup found no row.
             @{
                 Key      = $key
+                Found    = $null -ne $mapping -or $null -ne $replacement
                 NewValue = $replacement
             }
         }
@@ -510,11 +513,16 @@ SELECT NewValue FROM [$pendingTableName] WHERE $predicate;
                 # All 900 characters of an existing dictionary key must still fit. Index a checksum
                 # because the Unicode key can exceed the index byte limit. Always compare the full
                 # key too, using tempdb's collation, since distinct keys can have the same checksum.
+                # Enforce both widths with checks. A truncation error from a fixed-width column
+                # can put the rejected value in a PowerShell transcript even when it is caught.
+                # SELECT INTO does not copy checks, so apply the same limits to the pending table.
+                $dictionaryLimits = "CHECK (DATALENGTH(ValueKey) <= 1800 AND DATALENGTH(NewValue) <= 8000)"
                 $query = @"
 CREATE TABLE dbo.DeterministicValues
 (
-    ValueKey NVARCHAR(900),
-    NewValue NVARCHAR(4000),
+    ValueKey NVARCHAR(MAX),
+    NewValue NVARCHAR(MAX),
+    $dictionaryLimits,
     KeyChecksum AS CHECKSUM(ValueKey)
 );
 CREATE INDEX IX_ValueKey ON dbo.DeterministicValues (KeyChecksum);
@@ -527,8 +535,8 @@ CREATE INDEX IX_ValueKey ON dbo.DeterministicValues (KeyChecksum);
                 if ($DictionaryFilePath.Count -ge 1) {
                     foreach ($file in $DictionaryFilePath) {
                         Write-Message -Level Verbose -Message "Importing dictionary file '$file'"
-                        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
-                            Stop-Function -Message "Could not import dictionary file '$file'" -Target $file
+                        if (-not (Test-Path -Path $file -PathType Leaf)) {
+                            Stop-Function -Message "Could not import dictionary file '$file'. File not found." -Target $file
                             return
                         }
 
@@ -536,19 +544,25 @@ CREATE INDEX IX_ValueKey ON dbo.DeterministicValues (KeyChecksum);
                             # Import the keys and values
                             # Not to the output: the result of the import came out of this command as one more object
                             $splatImportDictionary = @{
-                                Path            = $file
-                                SqlInstance     = $server
-                                Database        = "tempdb"
-                                Schema          = "dbo"
-                                Table           = "DeterministicValues"
-                                EnableException = $true
+                                Path             = $file
+                                SqlInstance      = $server
+                                Database         = "tempdb"
+                                Schema           = "dbo"
+                                Table            = "DeterministicValues"
+                                CheckConstraints = $true
+                                EnableException  = $true
                             }
                             # Even a redirected warning from Import-DbaCsv reaches a caller's WarningVariable.
                             # Run the import in its own pipeline so a truncated source value stays out of that variable.
-                            $null = { Import-DbaCsv @splatImportDictionary }.Invoke()
+                            $null = { Import-DbaCsv @splatImportDictionary 3>$null }.Invoke()
                         } catch {
                             # A failed bulk copy can roll back the entire file. Its error can include the source value.
-                            Stop-Function -Message "Could not import dictionary file '$file'" -Target $file
+                            $importError = $PSItem.Exception.GetBaseException()
+                            $importReason = $importError.GetType().Name
+                            if ($importError.Number) {
+                                $importReason = "SQL Server error $($importError.Number)"
+                            }
+                            Stop-Function -Message "Could not import dictionary file '$file' ($importReason)." -Target $file
                             return
                         }
                     }
@@ -601,7 +615,9 @@ CREATE INDEX IX_ValueKey ON dbo.DeterministicValues (KeyChecksum);
                     $nullmod = 0
 
                     #region for each table
-                    foreach ($tableobject in $tables.Tables) {
+                    $maskedTable = $false
+                    $dictionaryFailure = $null
+                    :maskTables foreach ($tableobject in $tables.Tables) {
                         $elapsed = [System.Diagnostics.Stopwatch]::StartNew()
 
                         $uniqueDataTableName = $null
@@ -957,7 +973,7 @@ CREATE INDEX IX_ValueKey ON dbo.DeterministicValues (KeyChecksum);
                                             $query = @"
 SELECT TOP (0) ValueKey, NewValue, CAST(0 AS int) AS SourceRow
 INTO [$pendingTableName] FROM tempdb.dbo.DeterministicValues;
-ALTER TABLE [$pendingTableName] ADD KeyChecksum AS CHECKSUM(ValueKey);
+ALTER TABLE [$pendingTableName] ADD KeyChecksum AS CHECKSUM(ValueKey), $dictionaryLimits;
 CREATE INDEX [IX_ValueKey] ON [$pendingTableName] (KeyChecksum);
 CREATE INDEX [IX_SourceRow] ON [$pendingTableName] (SourceRow);
 "@
@@ -1004,7 +1020,7 @@ CREATE INDEX [IX_SourceRow] ON [$pendingTableName] (SourceRow);
                                                     # from a row above. As in the masking of the rows below, a row without a value and a 0
                                                     # are not looked up.
                                                     $uniqueLookupKey = $null
-                                                    $uniqueMappedValue = $null
+                                                    $lookupRow = $null
                                                     if ($columnMaskInfo.Deterministic -and $null -eq $columnMaskInfo.StaticValue) {
                                                         try {
                                                             $splatUniqueLookup = @{
@@ -1014,7 +1030,6 @@ CREATE INDEX [IX_SourceRow] ON [$pendingTableName] (SourceRow);
                                                             }
                                                             $lookupRow = Get-MaskingDictionaryEntry @splatUniqueLookup
                                                             $uniqueLookupKey = $lookupRow.Key
-                                                            $uniqueMappedValue = $lookupRow.NewValue
                                                         } catch {
                                                             Stop-Function -Message "Could not look up a deterministic value for [$indexColumn]. SQL Server error $($_.Exception.GetBaseException().Number)."
                                                             return
@@ -1030,8 +1045,8 @@ CREATE INDEX [IX_SourceRow] ON [$pendingTableName] (SourceRow);
                                                         # this column, to the copy and to the table.
                                                         $uniqueRowValue[$indexColumn] = $uniqueKeptValue
                                                         continue
-                                                    } elseif ($null -ne $uniqueMappedValue) {
-                                                        $newValue = $uniqueMappedValue
+                                                    } elseif ($lookupRow.Found) {
+                                                        $newValue = $lookupRow.NewValue
                                                     } else {
                                                         # These rearrange or replace the characters of the value of this row, as in the masking
                                                         # of the rows below. A row without a value has nothing to work on and keeps what it
@@ -1080,7 +1095,7 @@ CREATE INDEX [IX_SourceRow] ON [$pendingTableName] (SourceRow);
 
                                                     # A new value of a deterministic column waits for the dictionary once the copy has
                                                     # accepted the row, with the same key and value as in the masking of the rows below
-                                                    if ($null -ne $uniqueLookupKey -and $null -eq $uniqueMappedValue) {
+                                                    if ($null -ne $uniqueLookupKey -and -not $lookupRow.Found) {
                                                         try {
                                                             $query = @"
 INSERT INTO [$pendingTableName] (ValueKey, NewValue, SourceRow)
@@ -1089,13 +1104,17 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                                             $null = $pendingDictionaryDb.Query($query)
                                                             $rowAddedMappings = $true
                                                         } catch {
-                                                            # The old rule allowed an update that could not be reproduced.
+                                                            # Previous behavior (superseded by the stop below)
                                                             # A mapping can be too long for the dictionary even when the row fits
                                                             # its index. Report only the accepted attempt and keep its update.
-                                                            # Stop before updating the table and keep the source value out of the warning.
+                                                            # Leave this table untouched and export only the earlier tables' mappings.
+                                                            # The SQL error text can include the source value.
+                                                            $dictionaryFailure = "Could not save a deterministic value for [$indexColumn] in [$($tableobject.Schema)].[$($tableobject.Name)]."
                                                             $stageError = $PSItem.Exception.GetBaseException().Number
-                                                            Stop-Function -Message "Could not save a deterministic value for [$indexColumn] in [$($tableobject.Schema)].[$($tableobject.Name)]. SQL Server error $stageError." -Target $tableobject
-                                                            return
+                                                            if ($stageError) {
+                                                                $dictionaryFailure += " SQL Server error $stageError."
+                                                            }
+                                                            break maskTables
                                                         }
                                                     }
                                                 }
@@ -1183,8 +1202,8 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                         $query = "INSERT INTO tempdb.dbo.DeterministicValues (ValueKey, NewValue) SELECT ValueKey, NewValue FROM [$pendingTableName];"
                                         $null = $uniqueStagingContext.ExecuteWithResults($query)
                                     } catch {
-                                        Stop-Function -Message "Could not save deterministic values of [$($tableobject.Schema)].[$($tableobject.Name)]. SQL Server error $($_.Exception.GetBaseException().Number)."
-                                        return
+                                        $dictionaryFailure = "Could not save deterministic values of [$($tableobject.Schema)].[$($tableobject.Name)]. SQL Server error $($PSItem.Exception.GetBaseException().Number)."
+                                        break maskTables
                                     }
                                 }
 
@@ -1270,7 +1289,7 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                             }
 
                                             # If we haven't determined a value yet, generate one
-                                            if ($null -eq $newValue -and -not $writePeriodicNull -and $null -eq $columnobject.StaticValue) {
+                                            if (-not $lookupResult.Found -and -not $writePeriodicNull -and $null -eq $columnobject.StaticValue) {
                                                 $newValueParams = Get-MaskingGeneratorArgument -MaskColumn $columnobject -SourceValue $row.($columnobject.Name)
                                                 if (-not $newValueParams) {
                                                     continue
@@ -1307,12 +1326,13 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                             # Add to the updates
                                             # Before the dictionary takes the value: a row is also masked when the dictionary
                                             # refuses its key, such as one of more than 900 bytes
+                                            # The Unicode dictionary now holds 900 UTF-16 code units.
                                             $updates += "[$($columnobject.Name.Replace("]", "]]"))] = $convertedValue"
 
                                             # Handle deterministic values storage
                                             # Not for a value that was checked against a unique index: the dictionary was read and
                                             # written for it when it was prepared
-                                            if ($lookupKey -and $null -eq $lookupResult.NewValue) {
+                                            if ($lookupKey -and -not $lookupResult.Found) {
                                                 try {
                                                     $query = "INSERT INTO dbo.DeterministicValues (ValueKey, NewValue) VALUES ($lookupKey, $convertedValue);"
                                                     $null = $server.Databases["tempdb"].Query($query)
@@ -1539,6 +1559,7 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                 }
 
                                 # Return the masking results
+                                $maskedTable = $true
                                 if ($maskingErrorFlag) {
                                     $maskingStatus = "Failed"
                                 } else {
@@ -1618,7 +1639,9 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                     #endregion for each table
 
                     # Export the dictionary when needed
-                    if ($DictionaryExportPath) {
+                    # A failed table's pending mappings were discarded during cleanup. Earlier tables
+                    # may already have changed, so export their mappings before Stop-Function can throw.
+                    if ($DictionaryExportPath -and ($maskedTable -or -not $dictionaryFailure)) {
                         try {
                             # Handle dictionary
                             $query = "SELECT [ValueKey], [NewValue] FROM dbo.DeterministicValues"
@@ -1658,8 +1681,16 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                 Write-Message -Level Verbose -Message "No values to export as a dictionary"
                             }
                         } catch {
-                            Stop-Function -Message "Something went wrong writing the dictionary to the $DictionaryExportPath" -Target $DictionaryExportPath -Continue -ErrorRecord $_
+                            if ($dictionaryFailure) {
+                                $dictionaryFailure += " Could not export earlier mappings to '$DictionaryExportPath'."
+                            } else {
+                                Stop-Function -Message "Something went wrong writing the dictionary to the $DictionaryExportPath" -Target $DictionaryExportPath -Continue -ErrorRecord $_
+                            }
                         }
+                    }
+                    if ($dictionaryFailure) {
+                        Stop-Function -Message $dictionaryFailure -Target $tableobject
+                        return
                     }
                 } # End foreach database
             } finally {

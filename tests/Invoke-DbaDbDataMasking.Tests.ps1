@@ -2333,6 +2333,12 @@ INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
                 $wideColumn.MaxValue = 100
                 $wideColumn.Deterministic = $true
             }
+            # The replacement can be longer than the key in both the pending and exported dictionaries.
+            $wideCodeColumn = $wideConfig.Tables[0].Columns | Where-Object Name -eq "Code"
+            $wideCodeColumn.SubType = "String"
+            $wideCodeColumn.MinValue = 950
+            $wideCodeColumn.MaxValue = 950
+            $wideCodeColumn.CharacterString = "XY"
             $wideConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $wideFile.FullName
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
 
@@ -2357,12 +2363,68 @@ INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
                 return
             }
             $wideWarnings.Count | Should -Be 1
-            $wideWarnings[0] | Should -BeLike "*Could not save a deterministic value for ?Code?*WideCode*SQL Server error*"
+            # A check violation (547) keeps the key out of SQL Server's error text even in a transcript.
+            $wideWarnings[0] | Should -BeLike "*Could not save a deterministic value for ?Code?*WideCode*SQL Server error 547*"
             $wideWarnings[0] | Should -Not -BeLike "*AAAAAAAAAA*"
             $wideResults.Count | Should -Be 0
             $wideRows.Code | Should -BeExactly @(("B" * 900), ("A" * 901))
             $wideCopy.Code | Should -BeExactly ("B" * 900)
             Get-ChildItem -Path $widePath -Filter "*.Dictionary.csv" | Should -BeNullOrEmpty
+        }
+
+        Context "When the failing table comes after a masked table" {
+            BeforeDiscovery {
+                $failureModes = @(
+                    @{ Mode = "warning"; ThrowOnError = $false }
+                    @{ Mode = "exception"; ThrowOnError = $true }
+                )
+            }
+
+            BeforeAll {
+                if (-not $supportsWideIndex) {
+                    return
+                }
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+                $splatEarlierMask = $splatWideMask.Clone()
+                $splatEarlierMask.FilePath = Join-Path $widePath "earlier.json"
+                $earlierConfig = Get-Content -Path $wideFile.FullName -Raw | ConvertFrom-Json
+                $earlierConfig.Tables = @($earlierConfig.Tables | Sort-Object Name -Descending)
+                $earlierConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $splatEarlierMask.FilePath
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+
+            BeforeEach {
+                if ($supportsWideIndex) {
+                    $splatEarlierQuery = $splatWideQuery.Clone()
+                    $splatEarlierQuery.Query = "UPDATE dbo.WideCopy SET Code = 'earlier'"
+                    $null = Invoke-DbaQuery @splatEarlierQuery -EnableException
+                }
+            }
+
+            It "Exports only the earlier table's mapping in <Mode> mode" -ForEach $failureModes {
+                if (-not $supportsWideIndex) {
+                    Set-ItResult -Skipped -Because "Nonclustered keys over 900 bytes require SQL Server 2016 or later"
+                    return
+                }
+                $splatEarlierMask.DictionaryExportPath = Join-Path $widePath $Mode
+                if ($ThrowOnError) {
+                    { Invoke-DbaDbDataMasking @splatEarlierMask -EnableException } | Should -Throw "*Could not save a deterministic value*WideCode*SQL Server error*"
+                } else {
+                    $earlierResults = @(Invoke-DbaDbDataMasking @splatEarlierMask)
+                    ($WarnVar -join " ") | Should -BeLike "*Could not save a deterministic value*WideCode*SQL Server error*"
+                    ($earlierResults | Where-Object Table -eq "WideCopy").Status | Should -Be "Successful"
+                }
+                $splatEarlierQuery.Query = "SELECT Code FROM dbo.WideCode ORDER BY Id"
+                @(Invoke-DbaQuery @splatEarlierQuery).Code | Should -BeExactly @(("B" * 900), ("A" * 901))
+                $splatEarlierQuery.Query = "SELECT Code FROM dbo.WideCopy"
+                $earlierValue = (Invoke-DbaQuery @splatEarlierQuery).Code
+                $earlierValue | Should -Match "^[0-9]{1,3}$"
+                $earlierFile = Get-ChildItem -Path $splatEarlierMask.DictionaryExportPath -Filter "*.Dictionary.csv"
+                $earlierDictionary = @(Import-Csv -Path $earlierFile.FullName)
+                $earlierDictionary.Count | Should -Be 1
+                $earlierDictionary[0].ValueKey | Should -BeExactly "earlier"
+                $earlierDictionary[0].NewValue | Should -BeExactly $earlierValue
+            }
         }
 
         Context "When only the 900-character key remains" {
@@ -2371,7 +2433,7 @@ INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
                     return
                 }
                 $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
-                $splatWideQuery.Query = "DELETE FROM dbo.WideCode WHERE Id = 2"
+                $splatWideQuery.Query = "DELETE FROM dbo.WideCode WHERE LEN(Code) = 901; UPDATE dbo.WideCopy SET Code = REPLICATE('B', 900)"
                 $null = Invoke-DbaQuery @splatWideQuery
                 $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
 
@@ -2390,7 +2452,7 @@ INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
                 $fittingWarnings | Should -BeNullOrEmpty
                 ($fittingResults | Where-Object Table -in "WideCode", "WideCopy").Status | Should -Be @("Successful", "Successful")
                 $fittingRows.Count | Should -Be 2
-                $fittingRows[0].Code | Should -Match "^[0-9]{1,3}$"
+                $fittingRows[0].Code | Should -MatchExactly "^[XY]{950}$"
                 $fittingRows[1].Code | Should -BeExactly $fittingRows[0].Code
                 $wideDictionary.Count | Should -Be 1
                 $wideDictionary[0].ValueKey | Should -BeExactly ("B" * 900)
@@ -2708,23 +2770,29 @@ INSERT INTO dbo.Locker (Tenant, Code) VALUES (1, 'AB'), (2, 'AB ');
             )
             Set-Content -Path $lockerCsv -Value $oversizeDictionary
             if ($ThrowOnError) {
-                { Invoke-DbaDbDataMasking @splatLockerMask -EnableException } | Should -Throw "*Could not import dictionary file*"
+                { Invoke-DbaDbDataMasking @splatLockerMask -EnableException } | Should -Throw "*Could not import dictionary file*SQL Server error 547*"
             } else {
                 $lockerResults = @(Invoke-DbaDbDataMasking @splatLockerMask)
+                $lockerWarnings = @($WarnVar)
                 $lockerResults.Count | Should -Be 0
-                $WarnVar.Count | Should -Be 1
-                $WarnVar[0] | Should -BeLike "*Could not import dictionary file*"
-                $WarnVar[0] | Should -Not -BeLike "*LLLLLLLLLL*"
+                $lockerWarnings.Count | Should -Be 1
+                $lockerWarnings[0] | Should -BeLike "*Could not import dictionary file*SQL Server error 547*"
+                $lockerWarnings[0] | Should -Not -BeLike "*LLLLLLLLLL*"
             }
             @(Invoke-DbaQuery @splatLockerQuery).Code | Should -BeExactly @("AB", "AB ")
         }
 
         It "Stops before masking when a supplied dictionary is missing" {
             $splatMissing = $splatLockerMask.Clone()
-            $splatMissing.DictionaryFilePath = Join-Path $lockerPath "missing.csv"
+            Set-Content -Path $lockerCsv -Value @("ValueKey,NewValue", "AB,XY")
+            $splatMissing.DictionaryFilePath = @(
+                $lockerCsv,
+                (Join-Path $lockerPath "missing.csv")
+            )
             $missingResults = @(Invoke-DbaDbDataMasking @splatMissing)
+            $missingWarnings = @($WarnVar)
             $missingResults.Count | Should -Be 0
-            ($WarnVar -join " ") | Should -BeLike "*Could not import dictionary file*missing.csv*"
+            ($missingWarnings -join " ") | Should -BeLike "*Could not import dictionary file*missing.csv*"
             @(Invoke-DbaQuery @splatLockerQuery).Code | Should -BeExactly @("AB", "AB ")
         }
     }
