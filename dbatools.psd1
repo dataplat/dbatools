@@ -327,6 +327,7 @@
         'Get-DbaLastGoodCheckDb',
         'Get-DbaLatchStatistic',
         'Get-DbaLinkedServer',
+        'Get-DbaLocalDbInstance',
         'Get-DbaLocaleSetting',
         'Get-DbaLogin',
         'Get-DbaMaintenanceSolutionLog',

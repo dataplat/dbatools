@@ -1043,6 +1043,7 @@ $script:xplat = @(
         'Get-DbaUptime',
         'Get-DbaMemoryUsage',
         'Clear-DbaConnectionPool',
+        'Get-DbaLocalDbInstance',
         'Get-DbaLocaleSetting',
         'Get-DbaFilestream',
         'Enable-DbaFilestream',

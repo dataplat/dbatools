@@ -345,7 +345,10 @@ $TestsRunGroups = @{
         'Write-DbaDbTableData'
     )
     # do not run on appveyor
-    "appveyor_disabled" = @()
+    "appveyor_disabled" = @(
+        # integration-tests-localdb.yml runs this on a Windows runner with LocalDB.
+        "Get-DbaLocalDbInstance"
+    )
     # do not run everywhere
     "disabled"          = @()
 }
