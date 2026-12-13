@@ -388,9 +388,22 @@ function Start-DbaMigration {
                         $sourceServer = Connect-DbaInstance -SqlInstance $Source.FullName -SqlCredential $SourceSqlCredential
                     } else {
                         Write-Message -Level Verbose -Message "Opening dedicated admin connection for password retrieval."
-                        $sourceServerDac = Connect-DbaInstance -SqlInstance $Source -SqlCredential $SourceSqlCredential -DedicatedAdminConnection -WarningAction SilentlyContinue
+                        $sourceServerDac = $null
+                        $dacError = $null
+                        try {
+                            $sourceServerDac = Connect-DbaInstance -SqlInstance $Source -SqlCredential $SourceSqlCredential -DedicatedAdminConnection -WarningAction SilentlyContinue
+                        } catch {
+                            $dacError = $_
+                        }
+                        # Connect-DbaInstance throws when it cannot connect, unless DisableException is set as a default parameter value.
                         if (-not $sourceServerDac) {
-                            Stop-Function -Message "Could not establish dedicated admin connection to $Source. Use -ExcludePassword to skip password migration." -Category ConnectionError -Target $Source
+                            $splatDacFailure = @{
+                                Message     = (Get-DacFailureMessage -SqlInstance $Source)
+                                Category    = "ConnectionError"
+                                ErrorRecord = $dacError
+                                Target      = $Source
+                            }
+                            Stop-Function @splatDacFailure
                             return
                         }
                         $dacOpened = $true

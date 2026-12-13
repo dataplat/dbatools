@@ -744,4 +744,66 @@ WHERE e.is_admin_endpoint = 1
             $dacSessions | Should -Be 0
         }
     }
+
+    Context "When the dedicated admin connection cannot be opened" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # SQL Server allows only one dedicated admin connection per instance, so the command cannot open its own while
+            # the test holds it. A blocked DAC port or remote admin connections switched off fail on the same line.
+            $heldDac = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy1 -DedicatedAdminConnection
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            # Only the credentials are synced, so the dedicated admin connection is opened for Copy-DbaCredential alone.
+            $splatHeldDacSync = @{
+                Primary   = $TestConfig.InstanceCopy1
+                Secondary = $TestConfig.InstanceCopy2
+                Exclude   = @(
+                    "AgentAlert",
+                    "AgentCategory",
+                    "AgentJob",
+                    "AgentOperator",
+                    "AgentProxy",
+                    "AgentSchedule",
+                    "CustomErrors",
+                    "DatabaseMail",
+                    "DatabaseOwner",
+                    "LinkedServers",
+                    "LoginPermissions",
+                    "Logins",
+                    "SpConfigure",
+                    "SystemTriggers"
+                )
+            }
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $null = $heldDac | Disconnect-DbaInstance
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Warns that the passwords need the dedicated admin connection and goes on" {
+            # The failed connection used to end the command with the error of Connect-DbaInstance.
+            $heldDacResult = Sync-DbaAvailabilityGroup @splatHeldDacSync -WarningAction SilentlyContinue
+            $heldDacResult | Should -BeNullOrEmpty
+            # One warning of the command itself, one of Copy-DbaCredential, which tries to open its own. The warning variable also
+            # holds the warnings of Connect-DbaInstance, which both commands keep off the console.
+            @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to *Use -ExcludePassword to skip the passwords.*" }) | Should -HaveCount 2
+            @($WarnVar | Where-Object { "$PSItem" -like "*The commands that copy passwords will try to open their own.*" }) | Should -HaveCount 1
+        }
+
+        It "Stops with its own error under EnableException" {
+            # With EnableException the failure stays terminating, so that a script cannot miss the passwords that were not copied.
+            # The error comes from the command itself, no longer straight from Connect-DbaInstance.
+            $heldDacError = $null
+            try {
+                $null = Sync-DbaAvailabilityGroup @splatHeldDacSync -EnableException
+            } catch {
+                $heldDacError = $PSItem
+            }
+            $heldDacError | Should -Not -BeNullOrEmpty
+            $heldDacError.FullyQualifiedErrorId | Should -BeLike "dbatools_Sync-DbaAvailabilityGroup*"
+        }
+    }
 }

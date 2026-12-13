@@ -356,7 +356,18 @@ function Copy-DbaLinkedServer {
                         $sourceServer = $Source.InputObject
                     } else {
                         Write-Message -Level Verbose -Message "Opening dedicated admin connection for password retrieval."
-                        $sourceServer = Connect-DbaInstance -SqlInstance $Source -SqlCredential $SourceSqlCredential -DedicatedAdminConnection -WarningAction SilentlyContinue
+                        try {
+                            $sourceServer = Connect-DbaInstance -SqlInstance $Source -SqlCredential $SourceSqlCredential -DedicatedAdminConnection -WarningAction SilentlyContinue
+                        } catch {
+                            $splatDacFailure = @{
+                                Message     = (Get-DacFailureMessage -SqlInstance $Source)
+                                Category    = "ConnectionError"
+                                ErrorRecord = $_
+                                Target      = $Source
+                            }
+                            Stop-Function @splatDacFailure
+                            return
+                        }
                         $dacOpened = $true
                     }
                 } else {

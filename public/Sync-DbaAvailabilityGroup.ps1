@@ -358,11 +358,31 @@ function Sync-DbaAvailabilityGroup {
                 # We open the DAC as late as possible and close it as early as possible, because SQL Server only allows one DAC per instance.
                 if ($dacNeeded -and -not $serverDac) {
                     Write-Message -Level Verbose -Message "Opening dedicated admin connection for password retrieval."
-                    $serverDac = Connect-DbaInstance -SqlInstance $server -SqlCredential $PrimarySqlCredential -DedicatedAdminConnection -WarningAction SilentlyContinue
+                    $dacError = $null
+                    try {
+                        $serverDac = Connect-DbaInstance -SqlInstance $server -SqlCredential $PrimarySqlCredential -DedicatedAdminConnection -WarningAction SilentlyContinue
+                    } catch {
+                        $dacError = $_
+                    }
+                    # Connect-DbaInstance throws when it cannot connect, unless DisableException is set as a default parameter value.
                     if ($serverDac) {
                         $dacOpened = $true
+                    } elseif ($EnableException) {
+                        $splatDacFailure = @{
+                            Message     = (Get-DacFailureMessage -SqlInstance $server.DomainInstanceName)
+                            Category    = "ConnectionError"
+                            ErrorRecord = $dacError
+                            Target      = $server
+                        }
+                        Stop-Function @splatDacFailure
+                        return
                     } else {
-                        Write-Message -Level Warning -Message "Could not establish dedicated admin connection to $server, so the commands that copy passwords will try to open their own. Use -ExcludePassword to skip the passwords."
+                        $splatDacWarning = @{
+                            Level       = "Warning"
+                            Message     = "$(Get-DacFailureMessage -SqlInstance $server.DomainInstanceName) The commands that copy passwords will try to open their own."
+                            ErrorRecord = $dacError
+                        }
+                        Write-Message @splatDacWarning
                     }
                 }
 

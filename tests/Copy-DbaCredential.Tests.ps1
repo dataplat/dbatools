@@ -282,4 +282,28 @@ Describe $CommandName -Tag IntegrationTests {
             }
         }
     }
+
+    Context "When the dedicated admin connection cannot be opened" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # SQL Server allows only one dedicated admin connection per instance, so the command cannot open its own while
+            # the test holds it. A blocked DAC port or remote admin connections switched off fail on the same line.
+            $heldDac = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy1 -DedicatedAdminConnection
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $null = $heldDac | Disconnect-DbaInstance
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Warns that the passwords need the dedicated admin connection" {
+            $dacResult = Copy-DbaCredential -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 -WarningAction SilentlyContinue
+            $dacResult | Should -BeNullOrEmpty
+            # The warning variable also holds the warning of Connect-DbaInstance, which the command keeps off the console.
+            @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to $($TestConfig.InstanceCopy1), which is needed to decrypt the passwords.*Use -ExcludePassword to skip the passwords.*" }) | Should -HaveCount 1
+        }
+    }
 }

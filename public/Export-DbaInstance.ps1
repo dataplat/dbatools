@@ -296,7 +296,18 @@ function Export-DbaInstance {
                             $server = $instance.InputObject
                         } else {
                             Write-Message -Level Verbose -Message "Opening dedicated admin connection for password retrieval."
-                            $server = Connect-DbaInstance -SqlInstance $instance -SqlCredential $SqlCredential -MinimumVersion 10 -DedicatedAdminConnection -WarningAction SilentlyContinue
+                            try {
+                                $server = Connect-DbaInstance -SqlInstance $instance -SqlCredential $SqlCredential -MinimumVersion 10 -DedicatedAdminConnection -WarningAction SilentlyContinue
+                            } catch {
+                                $splatDacFailure = @{
+                                    Message     = (Get-DacFailureMessage -SqlInstance $instance)
+                                    Category    = "ConnectionError"
+                                    ErrorRecord = $_
+                                    Target      = $instance
+                                    Continue    = $true
+                                }
+                                Stop-Function @splatDacFailure
+                            }
                             $dacOpened = $true
                         }
                     } else {

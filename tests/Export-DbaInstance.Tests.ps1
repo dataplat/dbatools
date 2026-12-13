@@ -816,6 +816,59 @@ EXEC sp_dropmessage $exportedCustomErrorId, 'all'
         $replayedCustomError.Language | Should -Contain $frenchLanguage
     }
 
+    Context "When the dedicated admin connection cannot be opened" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # SQL Server allows only one dedicated admin connection per instance, so the command cannot open its own while
+            # the test holds it. A blocked DAC port or remote admin connections switched off fail on the same line.
+            $heldDac = Connect-DbaInstance -SqlInstance $testServer -DedicatedAdminConnection
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            # Only the credentials, so the dedicated admin connection is the only one the export needs.
+            $splatExportCredentials = @{
+                SqlInstance = $testServer
+                Path        = $exportDir
+                Exclude     = @(
+                    "AgentServer",
+                    "Audits",
+                    "AvailabilityGroups",
+                    "BackupDevices",
+                    "CentralManagementServer",
+                    "CustomErrors",
+                    "DatabaseMail",
+                    "Databases",
+                    "Endpoints",
+                    "ExtendedEvents",
+                    "LinkedServers",
+                    "Logins",
+                    "PolicyManagement",
+                    "ReplicationSettings",
+                    "ResourceGovernor",
+                    "ServerAuditSpecifications",
+                    "ServerRoles",
+                    "SpConfigure",
+                    "SysDbUserObjects",
+                    "SystemTriggers",
+                    "OleDbProvider"
+                )
+            }
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $null = $heldDac | Disconnect-DbaInstance
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Warns that the passwords need the dedicated admin connection" {
+            $results = Export-DbaInstance @splatExportCredentials -WarningAction SilentlyContinue
+            $results | Should -BeNullOrEmpty
+            # The warning variable also holds the warning of Connect-DbaInstance, which the command keeps off the console.
+            @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to $testServer, which is needed to decrypt the passwords.*Use -ExcludePassword to skip the passwords.*" }) | Should -HaveCount 1
+        }
+    }
+
     # placeholder for a future test with availability groups
     # It "Export availability groups" {
     # }
