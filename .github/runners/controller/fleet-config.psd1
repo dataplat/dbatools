@@ -13,6 +13,10 @@
     COMMUNITY_COUNT         = 5
     COMMUNITY_GRACE_MINUTES = 20
 
+    # Space-separated lanes sized only from released ci-azure jobs. Empty keeps
+    # every lane on the existing policy. This setting belongs to the Function.
+    DEMAND_POOLS            = ""
+
     # Each maintainer gets an independent lane.
     BOOST_USERS             = "potatoqualitee andreasjordan niphlod"
     BOOST_COUNT             = 10

@@ -11,8 +11,8 @@
       - Key Vault dbatools-fleet-kv (RBAC mode) holding the GitHub App private key and
         the webhook secret -- the two values the controller cannot run without
       - Function App dbatools-fleet-controller on Flex Consumption (FC1, PowerShell 7.6)
-        with a system-assigned identity, capped at one instance so reconcile passes
-        serialize the way the old runner-fleet concurrency group did
+        with a system-assigned identity and a dedicated lease container
+        for serializing reconcile passes across overlapping hosts
       - Role assignments for that identity: dbatools-ci-operator on the RG (the same
         least-privilege role the OIDC app and the janitor already hold) and Key Vault
         Secrets User on the vault
@@ -32,8 +32,8 @@
     Installation ID of that App on dataplat/dbatools. Supply on the second run.
 
 .PARAMETER DryRun
-    Value for the controller's DRY_RUN app setting. Defaults to true: the controller
-    computes and logs every decision but performs no Azure or GitHub mutation.
+    Preserve DRY_RUN on an existing controller unless explicitly supplied.
+    New apps default to true and log decisions without changing the fleet.
 
 .NOTES
     Author: the dbatools team + Claude
@@ -111,6 +111,15 @@ if ($LASTEXITCODE -ne 0) {
     throw "could not create queue $QueueName on $StorageAccount"
 }
 
+# An empty container is the lock. The identity has no need for data access
+# to the Function host containers, app package or queues.
+$lockScope = "$rgScope/providers/Microsoft.Storage/storageAccounts/$StorageAccount/blobServices/default/containers/fleet-reconcile"
+$lockUri = "https://management.azure.com$lockScope" + "?api-version=2023-05-01"
+$null = az rest --method put --uri $lockUri --body "{}" --only-show-errors
+if ($LASTEXITCODE -ne 0) {
+    throw "could not provision the fleet-reconcile lock container"
+}
+
 Write-Host "== Log Analytics workspace $WorkspaceName" -ForegroundColor Cyan
 $splatWorkspaceArgs = @(
     "monitor", "log-analytics", "workspace", "create",
@@ -177,8 +186,7 @@ if (-not $vaultExists) {
 Write-Host "== Function App $FunctionAppName (Flex Consumption, PowerShell 7.6)" -ForegroundColor Cyan
 $functionExists = az functionapp show --name $FunctionAppName --resource-group $ResourceGroup --subscription $SubscriptionId --only-show-errors 2>$null
 if (-not $functionExists) {
-    # maximum-instance-count 1 is the serialization guarantee. It replaces the
-    # runner-fleet concurrency group, so two reconcile passes can never race.
+    # Limit routine scale-out. A lease also covers overlapping host replacements.
     $splatFunctionArgs = @(
         "functionapp", "create",
         "--name", $FunctionAppName,
@@ -214,6 +222,13 @@ Write-Host "   identity principalId = $principalId"
 Write-Host "== role assignments" -ForegroundColor Cyan
 $vaultScope = "$rgScope/providers/Microsoft.KeyVault/vaults/$KeyVaultName"
 $assignments = @(
+    @{
+        Principal = $principalId
+        Type      = "ServicePrincipal"
+        Role      = "ba92f5b4-2d11-453d-a403-e96b0029c9fe"
+        Scope     = $lockScope
+        Label     = "controller identity: Storage Blob Data Contributor on fleet-reconcile only"
+    },
     @{
         Principal = $principalId
         Type      = "ServicePrincipal"
@@ -311,7 +326,7 @@ $settings = @(
     "VMSS=$VmssName",
     "SUBSCRIPTION_ID=$SubscriptionId",
     "FLEET_QUEUE=$QueueName",
-    "DRY_RUN=$DryRun",
+    "FLEET_LOCK_ACCOUNT=$StorageAccount",
     "APPLICATIONINSIGHTS_CONNECTION_STRING=$insightsConnection",
     # A reconcile pass runs for minutes. The HTTP webhook must still answer inside
     # GitHub's 10 second delivery timeout while one is running, so worker concurrency
@@ -336,6 +351,13 @@ if ($existingJson) {
     foreach ($existing in ($existingJson | ConvertFrom-Json)) {
         $existingSettings[[string]$existing.name] = [string]$existing.value
     }
+}
+
+if ($functionExists -and -not $existingJson) {
+    throw "Unable to verify current controller settings"
+}
+if ($PSBoundParameters.ContainsKey("DryRun") -or -not $existingSettings.ContainsKey("DRY_RUN")) {
+    $settings += "DRY_RUN=$DryRun"
 }
 
 if ($GitHubAppId) {

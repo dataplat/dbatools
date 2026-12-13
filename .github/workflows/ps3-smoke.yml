@@ -38,39 +38,19 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Boot legacy VM, run smoke, tear down
+      - name: Boot legacy VM and run smoke
+        timeout-minutes: 30
         run: |
           set -euo pipefail
           VM="ps3smoke-${{ github.run_number }}"
           # no tr|head pipeline here: with pipefail the SIGPIPE would kill the step
           PASS="Db$(openssl rand -hex 10)!5k"
 
-          # an NRP transient (NetworkingInternalOperationError) has leaked a VM before,
-          # and the || true made it invisible: retry each delete, then surface anything
-          # left behind as a warning annotation instead of failing the smoke verdict
-          retry() {
-            for attempt in 1 2 3; do
-              "$@" && return 0
-              echo "delete attempt $attempt failed, retrying in 30s: $*"
-              sleep 30
-            done
-            return 1
-          }
-
-          cleanup() {
-            echo "== cleanup"
-            retry az vm delete -g "$RG" -n "$VM" --yes || true
-            retry az network nic delete -g "$RG" -n "${VM}VMNic" || true
-            retry az network public-ip delete -g "$RG" -n "${VM}PublicIP" || true
-            leaked=$(az resource list -g "$RG" --query "[?contains(name, '$VM')].name" -o tsv 2>/dev/null | paste -sd, - || true)
-            if [ -n "$leaked" ]; then
-              echo "::warning::ps3-smoke cleanup leaked $leaked in $RG -- delete manually"
-            fi
-          }
-          trap cleanup EXIT
-
+          # Tag at creation so a timeout during provisioning still leaves ownership evidence.
+          expiry=$(date -u -d '+2 hours' +%FT%TZ)
           echo "== creating $VM from the legacy 2012 image (ephemeral OS disk)"
           az vm create -g "$RG" -n "$VM" \
+            --tags "smokeRunId=$GITHUB_RUN_ID" "smokeRunNumber=$GITHUB_RUN_NUMBER" "smokeExpiresAt=$expiry" \
             --image "$LEGACY_IMAGE" \
             --size Standard_D4ds_v5 \
             --admin-username dbatools --admin-password "$PASS" \
@@ -78,6 +58,22 @@ jobs:
             --ephemeral-os-disk true --ephemeral-os-disk-placement ResourceDisk \
             --os-disk-caching ReadOnly \
             --output none
+
+          # Check the generated NIC and IP too. Their creation time can be absent in ARM.
+          verify_tags() {
+            local name=$1
+            shift
+            if ! az "$@" show -g "$RG" -n "$name" --query tags -o json |
+              jq -e --arg run "$GITHUB_RUN_ID" --arg number "$GITHUB_RUN_NUMBER" --arg expiry "$expiry" '
+                .smokeRunId == $run and .smokeRunNumber == $number and .smokeExpiresAt == $expiry
+              ' >/dev/null; then
+              echo "::error::Could not verify smoke ownership tags on $name"
+              exit 1
+            fi
+          }
+          verify_tags "$VM" vm
+          verify_tags "${VM}VMNic" network nic
+          verify_tags "${VM}PublicIP" network public-ip
 
           echo "== fetching smoke script"
           curl -fsSL "$RAW_BASE/tests/ps3-smoke.ps1" -o /tmp/ps3-smoke.ps1
@@ -101,5 +97,82 @@ jobs:
             echo "smoke green"
           else
             echo "::error::ps3-smoke failed -- see summary"
+            exit 1
+          fi
+
+      - name: Renew Azure login for cleanup
+        if: always()
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Delete and verify smoke resources
+        if: always()
+        # Deletes stop by minute 17 and the inventory by minute 19, so the check always
+        # reports. After at most 30 minutes of smoke, this still ends inside the job's 55.
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          VM="ps3smoke-${{ github.run_number }}"
+
+          # Retry transient Azure deletion failures and verify the exact resources.
+          # an NRP transient (NetworkingInternalOperationError) has leaked a VM before,
+          # and the || true made it invisible: retry each delete, then surface anything
+          # left behind as an error that fails the run
+          # A smoke step stopped by its timeout leaves its Run Command going in Azure for
+          # up to 90 minutes, and that may hold up the VM delete. So retry until a deadline
+          # rather than a fixed count, and bound every call by the time left. Force deletion
+          # skips the graceful shutdown, which a throwaway VM does not need.
+          now() { date +%s; }
+          deadline=$(($(now) + 14 * 60))
+          retry() {
+            local attempt=1 left output
+            while :; do
+              left=$((deadline - $(now)))
+              # past the deadline, each delete still gets one short attempt
+              if [ "$left" -lt 60 ]; then
+                left=60
+              fi
+              if output=$(timeout "$left" "$@" 2>&1); then
+                return 0
+              fi
+              printf '%s\n' "$output"
+              # never created, or deleted by an attempt that timed out on our side
+              if grep -qE '^Code: (Resource)?NotFound$' <<< "$output"; then
+                return 0
+              fi
+              if [ $(($(now) + 30)) -ge "$deadline" ]; then
+                echo "delete attempt $attempt failed, giving up: $*"
+                return 1
+              fi
+              echo "delete attempt $attempt failed, retrying in 30s: $*"
+              attempt=$((attempt + 1))
+              sleep 30
+            done
+          }
+
+          retry az vm delete -g "$RG" -n "$VM" --yes --force-deletion true || true
+          retry az network nic delete -g "$RG" -n "${VM}VMNic" || true
+          retry az network public-ip delete -g "$RG" -n "${VM}PublicIP" || true
+
+          # Azure can change name casing. Match whole names and report the original spelling.
+          # With -e, an empty array joined to "" succeeds, but missing or non-array input fails.
+          if ! leaked=$(
+            timeout 120 az resource list -g "$RG" -o json |
+              jq -er --args '
+                ($ARGS.positional | map(ascii_downcase)) as $expected
+                | arrays
+                | map(.name | select(ascii_downcase | IN($expected[])))
+                | join("\n")
+              ' "$VM" "${VM}VMNic" "${VM}PublicIP"
+          ); then
+            echo "::error::Could not verify ps3-smoke cleanup in $RG"
+            exit 1
+          fi
+          if [ -n "$leaked" ]; then
+            echo "::error::ps3-smoke cleanup left resources in $RG"
+            printf '%s\n' "$leaked"
             exit 1
           fi

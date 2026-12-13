@@ -432,7 +432,8 @@ Describe $CommandName -Tag IntegrationTests {
             $file = Export-DbaLogin -SqlInstance $TestConfig.InstanceSingle -BatchSeparator '' -ObjectLevel -WarningAction SilentlyContinue
             $results = Get-Content -Path $file -Raw
             $allfiles += $file.FullName
-            $results | Should -Not -Match 'GO'
+            # The server name in the export header can contain GO.
+            $results | Should -Not -Match "(?m)^[ \t]*GO[ \t]*\r?$"
             $results | Should -Match "GRANT SELECT ON OBJECT::\[sys\]\.\[tables\] TO \[$user2\] WITH GRANT OPTION"
             $results | Should -Match "CREATE USER \[$user2\] FOR LOGIN \[$login2\]"
             $results | Should -Match "IF NOT EXISTS"
