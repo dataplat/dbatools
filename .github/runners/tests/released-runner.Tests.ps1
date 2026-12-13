@@ -796,9 +796,11 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
         }
     }
 
-    It "replays the release and completion of the same real PR matrix" {
+    # Small PRs can now be a single job. Exercise pagination and two
+    # distinct assignments with a full development matrix instead.
+    It "replays the release and completion of the same real development matrix" {
         InModuleScope FleetCore {
-            $listing = Invoke-GhJson -Path "repos/dataplat/dbatools/actions/workflows/ci-azure.yml/runs?event=pull_request&status=success&per_page=5" -Operation "read successful CI runs"
+            $listing = Invoke-GhJson -Path "repos/dataplat/dbatools/actions/workflows/ci-azure.yml/runs?event=push&status=success&per_page=10" -Operation "read successful CI runs"
             $matrix = @()
             foreach ($run in $listing.workflow_runs) {
                 $path = "repos/dataplat/dbatools/actions/runs/$($run.id)/attempts/1/jobs"

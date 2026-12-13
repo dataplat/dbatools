@@ -31,6 +31,30 @@ Keep the legacy manual scaler off while the Function owns the fleet.
 | Azure auth | The Function uses managed identity for Azure operations. Legacy GitHub-hosted management workflows use OIDC. |
 | Runner registration | The controller uses its GitHub App installation to mint short-lived registration tokens. |
 
+## Selecting tests before allocating runners
+
+After GitHub grants any required approval, the hosted `authorize` job in
+`ci-azure.yml` checks for superseded builds before planning the matrix. Development pushes and manual
+dispatches keep their ten parallel jobs and existing commit-message controls.
+GitHub still marks a superseded development build successful without releasing
+any self-hosted jobs.
+
+For a pull request, the hosted job and each Windows worker check out the same
+GitHub merge commit. The planner compares it with its first parent. It
+includes changed tests, tests for changed commands and their transitive callers,
+and the general dbatools tests. Editing a test alone does not select callers of
+the command it tests. The PR title does not narrow coverage. A shared file,
+deletion, unknown source or unavailable diff falls back to the full suite.
+Dynamic invocation can escape static caller discovery.
+
+Only nonempty scenarios request VMs. SINGLE uses one worker per five selected
+files, rounded up and capped at five workers. The other scenarios use one VM
+each. The PowerShell 7 SSPI check runs once when its file is selected.
+Every PR job receives its own stable list of filenames. Both prep and Pester
+consume that list, including on a failed-job retry. Invalid or missing files
+fail the job. The planner never picks a pool. Routing still uses the actor
+or dispatch input and existing pool labels.
+
 ## Allocation policies
 
 By default, qualifying maintainer activity or a live build requests ten VMs.
