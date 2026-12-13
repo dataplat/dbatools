@@ -23,6 +23,7 @@ Describe $CommandName {
         foreach ($folder in @("tests", "public", "private")) {
             Copy-Item -Path "$root/$folder" -Destination $repo -Recurse
         }
+        $null = New-Item -Path "$repo/.claude/hooks" -ItemType Directory -Force
         $fleet = Join-Path $repo ".github/runners"
         $null = New-Item -Path $fleet -ItemType Directory -Force
         foreach ($item in @("controller", "tests", "image-scripts", "runner-policy.ps1", "janitor-runbook.ps1", "azure-test-matrix.ps1", "bootstrap-runner.ps1")) {
@@ -180,6 +181,24 @@ Describe $CommandName {
         $matrix = Get-PlanForChange -Paths $paths
         $matrix.include.Count | Should -Be 1
         $matrix.include[0].files | Should -Be "dbatools.Tests.ps1"
+    }
+
+    It "runs only the general module check for a Claude hook and its documentation" {
+        $paths = @(
+            ".claude/hooks/stop-codex-review.sh"
+            ".claude/hooks/README.md"
+        )
+        $matrix = Get-PlanForChange -Paths $paths
+        $matrix.include.Count | Should -Be 1
+        $matrix.include[0].scenario | Should -Be "default"
+        $matrix.include[0].files | Should -Be "dbatools.Tests.ps1"
+    }
+
+    It "keeps the affected test alongside the general check when Claude settings also change" {
+        $matrix = Get-PlanForChange -Paths @(".claude/settings.json", "tests/Get-DbaComputerCertificate.Tests.ps1")
+        $matrix.include.scenario | Should -Be @("SINGLE", "default")
+        $matrix.include[0].files | Should -Be "Get-DbaComputerCertificate.Tests.ps1"
+        $matrix.include[1].files | Should -Be "dbatools.Tests.ps1"
     }
 
     It "keeps only the general module check for the policy and janitor" {
