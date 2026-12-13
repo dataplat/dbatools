@@ -57,6 +57,46 @@ if (-not (Test-Path -Path $controllerRoot)) {
     throw "No controller directory beside this script at $controllerRoot"
 }
 
+# Check before changing DRY_RUN or publishing a package that requires the
+# lease. An app setting alone does not establish access to the container.
+$splatLockArgs = @(
+    "functionapp", "config", "appsettings", "list",
+    "--subscription", $SubscriptionId, "--resource-group", $ResourceGroup,
+    "--name", $FunctionAppName, "--only-show-errors", "--output", "tsv",
+    "--query", "[?name=='FLEET_LOCK_ACCOUNT'].value | [0]"
+)
+$lockAccount = az @splatLockArgs
+if ($LASTEXITCODE -ne 0 -or -not $lockAccount -or $lockAccount -cnotmatch "^[a-z0-9]{3,24}$") {
+    throw "Provision FLEET_LOCK_ACCOUNT with controller-infra.ps1 before deployment."
+}
+$lockScope = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Storage/storageAccounts/$lockAccount/blobServices/default/containers/fleet-reconcile"
+$lockUri = "https://management.azure.com$lockScope" + "?api-version=2023-05-01"
+$container = az rest --method get --uri $lockUri --query id --output tsv --only-show-errors
+if ($LASTEXITCODE -ne 0 -or $container -ne $lockScope) {
+    throw "Cannot verify the fleet-reconcile container. Deployment stopped."
+}
+$splatIdentity = @(
+    "functionapp", "identity", "show", "--subscription", $SubscriptionId,
+    "--resource-group", $ResourceGroup, "--name", $FunctionAppName,
+    "--query", "principalId", "--output", "tsv", "--only-show-errors"
+)
+$principal = az @splatIdentity
+if ($LASTEXITCODE -ne 0 -or -not $principal) {
+    throw "Cannot verify the Function identity. Deployment stopped."
+}
+$splatGrants = @(
+    "role", "assignment", "list", "--subscription", $SubscriptionId,
+    "--scope", $lockScope, "--query", "[].{principal:principalId,role:roleDefinitionId,scope:scope}",
+    "--output", "json", "--only-show-errors"
+)
+$grants = az @splatGrants
+$roleId = "ba92f5b4-2d11-453d-a403-e96b0029c9fe"
+if ($LASTEXITCODE -ne 0 -or -not ($grants | ConvertFrom-Json | Where-Object {
+            $PSItem.principal -eq $principal -and $PSItem.scope -eq $lockScope -and $PSItem.role -like "*/$roleId"
+        })) {
+    throw "Cannot verify the controller's container-scoped lease role. Deployment stopped."
+}
+
 # Unique per run rather than a fixed name in the shared temp directory. A predictable path
 # that this script then deletes -Recurse -Force is one a concurrent deploy clobbers halfway
 # through, and one anyone on the box can pre-create as a link pointing somewhere else.

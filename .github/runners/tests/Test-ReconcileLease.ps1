@@ -27,3 +27,25 @@ if (-not (Invoke-FleetLeaseRequest -Lease $other -Action acquire)) {
 }
 $null = Invoke-FleetLeaseRequest -Lease $other -Action release
 Write-Host "Verified exclusive acquisition, renewal and handoff."
+
+# Simulate a lost lease. The old owner must stop and its cleanup must not
+# release the replacement owner's lease.
+$lease = Enter-FleetLease -Uri $uri
+try {
+    $null = Invoke-FleetLeaseRequest -Lease $lease -Action release
+    if (-not (Invoke-FleetLeaseRequest -Lease $other -Action acquire)) {
+        throw "The replacement host did not acquire the lease."
+    }
+    $until = [Environment]::TickCount64 + 30000
+    while ($lease.Deadline -gt 0 -and [Environment]::TickCount64 -lt $until) {
+        Start-Sleep -Seconds 1
+    }
+    if ($lease.Deadline -ne 0 -or $lease.Status -notin 409, 412) {
+        throw "The prior owner did not stop after losing its lease."
+    }
+} finally {
+    Exit-FleetLease -Lease $lease
+}
+$null = Invoke-FleetLeaseRequest -Lease $other -Action renew
+$null = Invoke-FleetLeaseRequest -Lease $other -Action release
+Write-Host "Verified a stale owner cannot release the replacement lease."

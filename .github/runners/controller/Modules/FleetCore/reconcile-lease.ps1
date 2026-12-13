@@ -33,14 +33,16 @@ function Invoke-FleetLeaseRequest {
     # Measure from before the request. Stop sending writes ten seconds early
     # even if the renewal thread stalls or the host was suspended.
     $deadline = [Environment]::TickCount64 + 50000
+    $Lease.Status = 0
     $response = Invoke-WebRequest @splatRequest
+    $Lease.Status = [int]$response.StatusCode
     if ($Action -eq "acquire" -and $response.StatusCode -eq 409 -and
         $response.Headers["x-ms-error-code"] -contains "LeaseAlreadyPresent") {
         return $false
     }
     if ($response.StatusCode -notin 200, 201 -or
         ($Action -ne "release" -and $response.Headers["x-ms-lease-id"] -notcontains $Lease.Id)) {
-        throw "Fleet lease $Action failed with HTTP $($response.StatusCode)"
+        throw "Fleet lease $Action failed with HTTP $($Lease.Status)"
     }
     if ($Action -ne "release") {
         $Lease.Deadline = $deadline
@@ -56,10 +58,10 @@ function Enter-FleetLease {
             Authorization = $Authorization
             Id            = [guid]::NewGuid().ToString()
             Deadline      = 0
-            Stop          = [System.Threading.ManualResetEventSlim]::new()
+            Stop          = New-Object -TypeName System.Threading.ManualResetEventSlim
         })
-    # Wait briefly for a finishing pass. Preserve the queue message on
-    # prolonged contention, especially a direct push hint.
+    # A busy lease is retried by the queue until the nudge goes stale.
+    # A fresh nudge or timer tick re-reads current demand.
     $until = [Environment]::TickCount64 + 30000
     while (-not (Invoke-FleetLeaseRequest -Lease $lease -Action acquire)) {
         if ([Environment]::TickCount64 -ge $until) {
@@ -68,25 +70,58 @@ function Enter-FleetLease {
         Start-Sleep -Seconds 3
     }
 
-    # RunCommand polling alone can last 20 minutes. The renewal lifetime is
-    # capped by the function timeout even if the invoking runspace disappears.
-    $request = ${function:Invoke-FleetLeaseRequest}.ToString()
-    $lease.Job = Start-ThreadJob -ArgumentList $lease, $request -ErrorAction Stop -ScriptBlock {
-        param($Lease, $Request)
-        ${function:Invoke-FleetLeaseRequest} = $Request
-        $until = [Environment]::TickCount64 + 1800000
-        try {
-            while (-not $Lease.Stop.Wait(15000)) {
-                if ([Environment]::TickCount64 -ge [math]::Min([long]$Lease.Deadline, [long]$until)) {
-                    break
+    Write-Host "Acquired fleet lease"
+    # RunCommand polling can last 20 minutes. Use a separate runspace so
+    # renewal never depends on a thread-job module or the polling cadence.
+    try {
+        $lease.Worker = [powershell]::Create()
+        $renew = {
+            param($Lease, $Path)
+            . $Path
+            Update-FleetLease -Lease $Lease
+        }
+        $null = $lease.Worker.AddScript($renew.ToString()).AddArgument($lease).AddArgument($PSCommandPath)
+        $lease.Handle = $lease.Worker.BeginInvoke()
+        $lease
+    } catch {
+        Exit-FleetLease -Lease $lease
+        throw
+    }
+}
+
+function Update-FleetLease {
+    param($Lease)
+
+    $until = [Environment]::TickCount64 + 1800000
+    $delay = 15000
+    try {
+        while (-not $Lease.Stop.Wait($delay)) {
+            if ([Environment]::TickCount64 -ge [math]::Min([long]$Lease.Deadline, [long]$until)) {
+                break
+            }
+            try {
+                if ($Lease.Status -eq 401 -and $Lease.Authorization) {
+                    $Lease.Authorization = Get-FleetStorageAuthorization
+                    if ([Environment]::TickCount64 -ge $Lease.Deadline) {
+                        break
+                    }
                 }
                 $null = Invoke-FleetLeaseRequest -Lease $Lease -Action renew
+                $delay = 15000
+            } catch {
+                $Lease.LastFailure = "Fleet lease renewal failed (HTTP $($Lease.Status), $($PSItem.Exception.GetType().Name))"
+                # A conflict, failed precondition or mismatched ID means we
+                # cannot assume ownership. Retry transient errors only within
+                # the deadline confirmed by the last successful request.
+                if ($Lease.Status -in 200, 201, 409, 412) {
+                    break
+                }
+                $delay = 5000
             }
-        } finally {
-            $Lease.Deadline = 0
         }
+    } finally {
+        $Lease.Deadline = 0
     }
-    $lease
 }
 
 function Exit-FleetLease {
@@ -94,27 +129,47 @@ function Exit-FleetLease {
 
     $Lease.Stop.Set()
     try {
-        $null = Wait-Job -Job $Lease.Job -Timeout 15
-        Remove-Job -Job $Lease.Job -Force
-        $null = Invoke-FleetLeaseRequest -Lease $Lease -Action release
+        if ($Lease.Handle) {
+            $null = $Lease.Worker.EndInvoke($Lease.Handle)
+        }
     } catch {
-        Write-Warning "Unable to release fleet lease. The finite lease will expire automatically."
+        Write-Warning "Fleet renewal worker failed: $($PSItem.Exception.GetType().Name)"
     } finally {
+        if ($Lease.Worker) {
+            $Lease.Worker.Dispose()
+        }
         $Lease.Stop.Dispose()
+    }
+    if ($Lease.LastFailure) {
+        Write-Warning $Lease.LastFailure
+    }
+    try {
+        $null = Invoke-FleetLeaseRequest -Lease $Lease -Action release
+        Write-Host "Released fleet lease"
+    } catch {
+        Write-Warning "Unable to release fleet lease (HTTP $($Lease.Status)). The finite lease will expire automatically."
     }
 }
 
-function New-FleetReconcileLease {
+function Get-FleetStorageAuthorization {
     if ($env:FLEET_LOCK_ACCOUNT -cnotmatch "^[a-z0-9]{3,24}$" -or -not $env:IDENTITY_ENDPOINT -or -not $env:IDENTITY_HEADER) {
         throw "Live reconciliation requires FLEET_LOCK_ACCOUNT and a managed identity"
     }
     $splatToken = @{
-        Uri        = "$($env:IDENTITY_ENDPOINT)?resource=https://storage.azure.com/&api-version=2019-08-01"
-        Headers    = @{ "X-IDENTITY-HEADER" = $env:IDENTITY_HEADER }
-        TimeoutSec = 10
+        Uri         = "$($env:IDENTITY_ENDPOINT)?resource=https://storage.azure.com/&api-version=2019-08-01"
+        Headers     = @{ "X-IDENTITY-HEADER" = $env:IDENTITY_HEADER }
+        TimeoutSec  = 10
         ErrorAction = "Stop"
     }
     $token = Invoke-RestMethod @splatToken
+    if (-not $token.access_token) {
+        throw "Managed identity returned no storage token"
+    }
+    "Bearer $($token.access_token)"
+}
+
+function New-FleetReconcileLease {
+    $authorization = Get-FleetStorageAuthorization
     $uri = "https://$($env:FLEET_LOCK_ACCOUNT).blob.core.windows.net/fleet-reconcile?restype=container&comp=lease"
-    Enter-FleetLease -Uri $uri -Authorization "Bearer $($token.access_token)"
+    Enter-FleetLease -Uri $uri -Authorization $authorization
 }
