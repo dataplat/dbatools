@@ -2285,8 +2285,12 @@ VALUES ('08:00:00', 'short note'), ('08:00:00', REPLICATE('long note ', 95)), ('
             }
             $shiftWarning.Count | Should -Be 1
             $shiftWarning[0] | Should -BeLike "*Could not save a deterministic value for ?Note?*"
+            # This used to need a filter for the table.
             # The import of the dictionary writes to the output as well, so the result of the table is picked by its name
-            @($shiftResults | Where-Object Table -eq "Shift").Status | Should -Be "Failed"
+            # The import result must now stay out of the pipeline.
+            $shiftResults.Count | Should -Be 1
+            $shiftResults[0].Table | Should -Be "Shift"
+            $shiftResults[0].Status | Should -Be "Failed"
         }
     }
 
@@ -2306,7 +2310,7 @@ VALUES ('08:00:00', 'short note'), ('08:00:00', REPLICATE('long note ', 95)), ('
                 Query       = @"
 CREATE TABLE dbo.WideCode (Id INT IDENTITY PRIMARY KEY, Code VARCHAR(1000) NOT NULL UNIQUE NONCLUSTERED);
 CREATE TABLE dbo.WideCopy (Id INT IDENTITY PRIMARY KEY, Code VARCHAR(1000) NOT NULL);
-INSERT INTO dbo.WideCode (Code) VALUES (REPLICATE('A', 950)), (REPLICATE('B', 900));
+INSERT INTO dbo.WideCode (Code) VALUES (REPLICATE('B', 900)), (REPLICATE('A', 901));
 INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
 "@
             }
@@ -2321,6 +2325,7 @@ INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
             $wideFile = New-DbaDbMaskingConfig @splatWideConfig
             $wideConfig = Get-Content -Path $wideFile.FullName -Raw | ConvertFrom-Json
             $wideConfig.Tables = @($wideConfig.Tables | Sort-Object Name)
+            $wideConfig.Tables[0].FilterQuery = "SELECT Id, Code FROM dbo.WideCode ORDER BY Id"
             foreach ($wideColumn in $wideConfig.Tables.Columns) {
                 $wideColumn.MaskingType = "Random"
                 $wideColumn.SubType = "Number"
@@ -2328,6 +2333,12 @@ INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
                 $wideColumn.MaxValue = 100
                 $wideColumn.Deterministic = $true
             }
+            # The replacement can be longer than the key in both the pending and exported dictionaries.
+            $wideCodeColumn = $wideConfig.Tables[0].Columns | Where-Object Name -eq "Code"
+            $wideCodeColumn.SubType = "String"
+            $wideCodeColumn.MinValue = 950
+            $wideCodeColumn.MaxValue = 950
+            $wideCodeColumn.CharacterString = "XY"
             $wideConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $wideFile.FullName
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
 
@@ -2346,23 +2357,107 @@ INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
             $wideCopy = Invoke-DbaQuery @splatWideQuery
         }
 
-        It "Masks both rows, warns once and reuses the 900-character key in the next table" {
+        It "Stops before updating either table when the second key is too long and keeps it out of the warning" {
             if (-not $supportsWideIndex) {
                 Set-ItResult -Skipped -Because "Nonclustered keys over 900 bytes require SQL Server 2016 or later"
                 return
             }
             $wideWarnings.Count | Should -Be 1
-            $wideWarnings[0] | Should -BeLike "*Could not save a deterministic value for ?Code?*"
-            ($wideResults | Where-Object Table -eq "WideCode").Status | Should -Be "Failed"
-            ($wideResults | Where-Object Table -eq "WideCopy").Status | Should -Be "Successful"
-            $wideRows.Count | Should -Be 2
-            $wideRows[0].Code | Should -Match "^[0-9]{1,3}$"
-            $wideRows[1].Code | Should -Match "^[0-9]{1,3}$"
-            $wideCopy.Code | Should -BeExactly $wideRows[1].Code
-            $wideDictionary = @(Import-Csv -Path (Get-ChildItem -Path $widePath -Filter "*.Dictionary.csv").FullName)
-            $wideDictionary.Count | Should -Be 1
-            $wideDictionary[0].ValueKey | Should -BeExactly ("B" * 900)
-            $wideDictionary[0].NewValue | Should -BeExactly $wideRows[1].Code
+            # A check violation (547) keeps the key out of SQL Server's error text even in a transcript.
+            $wideWarnings[0] | Should -BeLike "*Could not save a deterministic value for ?Code?*WideCode*SQL Server error 547*"
+            $wideWarnings[0] | Should -Not -BeLike "*AAAAAAAAAA*"
+            $wideResults.Count | Should -Be 0
+            $wideRows.Code | Should -BeExactly @(("B" * 900), ("A" * 901))
+            $wideCopy.Code | Should -BeExactly ("B" * 900)
+            Get-ChildItem -Path $widePath -Filter "*.Dictionary.csv" | Should -BeNullOrEmpty
+        }
+
+        Context "When the failing table comes after a masked table" {
+            BeforeDiscovery {
+                $failureModes = @(
+                    @{ Mode = "warning"; ThrowOnError = $false }
+                    @{ Mode = "exception"; ThrowOnError = $true }
+                )
+            }
+
+            BeforeAll {
+                if (-not $supportsWideIndex) {
+                    return
+                }
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+                $splatEarlierMask = $splatWideMask.Clone()
+                $splatEarlierMask.FilePath = Join-Path $widePath "earlier.json"
+                $earlierConfig = Get-Content -Path $wideFile.FullName -Raw | ConvertFrom-Json
+                $earlierConfig.Tables = @($earlierConfig.Tables | Sort-Object Name -Descending)
+                $earlierConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $splatEarlierMask.FilePath
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+
+            BeforeEach {
+                if ($supportsWideIndex) {
+                    $splatEarlierQuery = $splatWideQuery.Clone()
+                    $splatEarlierQuery.Query = "UPDATE dbo.WideCopy SET Code = 'earlier'"
+                    $null = Invoke-DbaQuery @splatEarlierQuery -EnableException
+                }
+            }
+
+            It "Exports only the earlier table's mapping in <Mode> mode" -ForEach $failureModes {
+                if (-not $supportsWideIndex) {
+                    Set-ItResult -Skipped -Because "Nonclustered keys over 900 bytes require SQL Server 2016 or later"
+                    return
+                }
+                $splatEarlierMask.DictionaryExportPath = Join-Path $widePath $Mode
+                if ($ThrowOnError) {
+                    { Invoke-DbaDbDataMasking @splatEarlierMask -EnableException } | Should -Throw "*Could not save a deterministic value*WideCode*SQL Server error*"
+                } else {
+                    $earlierResults = @(Invoke-DbaDbDataMasking @splatEarlierMask)
+                    ($WarnVar -join " ") | Should -BeLike "*Could not save a deterministic value*WideCode*SQL Server error*"
+                    ($earlierResults | Where-Object Table -eq "WideCopy").Status | Should -Be "Successful"
+                }
+                $splatEarlierQuery.Query = "SELECT Code FROM dbo.WideCode ORDER BY Id"
+                @(Invoke-DbaQuery @splatEarlierQuery).Code | Should -BeExactly @(("B" * 900), ("A" * 901))
+                $splatEarlierQuery.Query = "SELECT Code FROM dbo.WideCopy"
+                $earlierValue = (Invoke-DbaQuery @splatEarlierQuery).Code
+                $earlierValue | Should -Match "^[0-9]{1,3}$"
+                $earlierFile = Get-ChildItem -Path $splatEarlierMask.DictionaryExportPath -Filter "*.Dictionary.csv"
+                $earlierDictionary = @(Import-Csv -Path $earlierFile.FullName)
+                $earlierDictionary.Count | Should -Be 1
+                $earlierDictionary[0].ValueKey | Should -BeExactly "earlier"
+                $earlierDictionary[0].NewValue | Should -BeExactly $earlierValue
+            }
+        }
+
+        Context "When only the 900-character key remains" {
+            BeforeAll {
+                if (-not $supportsWideIndex) {
+                    return
+                }
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+                $splatWideQuery.Query = "DELETE FROM dbo.WideCode WHERE LEN(Code) = 901; UPDATE dbo.WideCopy SET Code = REPLICATE('B', 900)"
+                $null = Invoke-DbaQuery @splatWideQuery
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+                $fittingResults = @(Invoke-DbaDbDataMasking @splatWideMask)
+                $fittingWarnings = $WarnVar
+                $splatWideQuery.Query = "SELECT Code FROM dbo.WideCode UNION ALL SELECT Code FROM dbo.WideCopy"
+                $fittingRows = @(Invoke-DbaQuery @splatWideQuery)
+                $wideDictionary = @(Import-Csv -Path (Get-ChildItem -Path $widePath -Filter "*.Dictionary.csv").FullName)
+            }
+
+            It "Reuses and exports the 900-character key across tables" {
+                if (-not $supportsWideIndex) {
+                    Set-ItResult -Skipped -Because "Nonclustered keys over 900 bytes require SQL Server 2016 or later"
+                    return
+                }
+                $fittingWarnings | Should -BeNullOrEmpty
+                ($fittingResults | Where-Object Table -in "WideCode", "WideCopy").Status | Should -Be @("Successful", "Successful")
+                $fittingRows.Count | Should -Be 2
+                $fittingRows[0].Code | Should -MatchExactly "^[XY]{950}$"
+                $fittingRows[1].Code | Should -BeExactly $fittingRows[0].Code
+                $wideDictionary.Count | Should -Be 1
+                $wideDictionary[0].ValueKey | Should -BeExactly ("B" * 900)
+                $wideDictionary[0].NewValue | Should -BeExactly $fittingRows[0].Code
+            }
         }
     }
 
@@ -2591,6 +2686,395 @@ VALUES ('00123', 123, 456), ('00456', 456, 123), ('0.40', 0.4, 12), ('1.2e+001',
                 $mixedRow.IndexedValue | Should -BeLessOrEqual 300
             }
             $mixedRows.PlainValue | Should -Be $mixedRows[1, 0, 3, 2].IndexedValue
+        }
+    }
+
+    Context "When importing deterministic mappings for a unique index" {
+        BeforeDiscovery {
+            $importModes = @(
+                @{ Mode = "warning"; ThrowOnError = $false }
+                @{ Mode = "exception"; ThrowOnError = $true }
+            )
+        }
+
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $lockerPath = Join-Path $tempPath "locker"
+            $null = New-Item -Path $lockerPath -ItemType Directory
+            $splatLockerQuery = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = @"
+CREATE TABLE dbo.Locker (
+    Id INT IDENTITY PRIMARY KEY,
+    Tenant INT NOT NULL,
+    Code VARCHAR(5) NOT NULL,
+    CONSTRAINT UQ_Locker_Tenant_Code UNIQUE (Tenant, Code)
+);
+INSERT INTO dbo.Locker (Tenant, Code) VALUES (1, 'AB'), (2, 'AB ');
+"@
+            }
+            $null = Invoke-DbaQuery @splatLockerQuery
+            $splatLockerConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "Locker"
+                Column      = "Code"
+                Path        = $lockerPath
+            }
+            $lockerFile = New-DbaDbMaskingConfig @splatLockerConfig
+            $lockerConfig = Get-Content -Path $lockerFile.FullName -Raw | ConvertFrom-Json
+            $lockerColumn = $lockerConfig.Tables[0].Columns | Where-Object Name -eq "Code"
+            $lockerColumn.MaskingType = "Random"
+            $lockerColumn.SubType = "Shuffle"
+            $lockerColumn.Deterministic = $true
+            $lockerConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $lockerFile.FullName
+            $lockerCsv = Join-Path $lockerPath "locker.csv"
+            $splatLockerMask = @{
+                SqlInstance        = $TestConfig.InstanceSingle
+                Database           = $dbName
+                FilePath           = $lockerFile.FullName
+                DictionaryFilePath = $lockerCsv
+                WarningAction      = "SilentlyContinue"
+            }
+            $splatLockerQuery.Query = "SELECT Code FROM dbo.Locker ORDER BY Id"
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        BeforeEach {
+            $splatResetLocker = $splatLockerQuery.Clone()
+            $splatResetLocker.Query = "UPDATE dbo.Locker SET Code = CASE WHEN Tenant = 1 THEN 'AB' ELSE 'AB ' END"
+            $null = Invoke-DbaQuery @splatResetLocker -EnableException
+        }
+
+        It "Uses the supplied mapping alongside a 900-character legacy key in <Mode> mode" -ForEach $importModes {
+            # Losing the file to a narrower key would shuffle AB to BA instead of using XY.
+            $legacyDictionary = @(
+                "ValueKey,NewValue",
+                "AB,XY",
+                "$("L" * 900),$("Z" * 4000)"
+            )
+            Set-Content -Path $lockerCsv -Value $legacyDictionary
+            $lockerResults = @(Invoke-DbaDbDataMasking @splatLockerMask -EnableException:$ThrowOnError)
+            $WarnVar | Should -BeNullOrEmpty
+            $lockerResults.Count | Should -Be 1
+            $lockerResults[0].Status | Should -Be "Successful"
+            @(Invoke-DbaQuery @splatLockerQuery).Code | Should -BeExactly @("XY", "XY")
+        }
+
+        It "Leaves both tenants unchanged when a 901-character key rolls back the file in <Mode> mode" -ForEach $importModes {
+            $oversizeDictionary = @(
+                "ValueKey,NewValue",
+                "AB,XY",
+                "$("L" * 901),ZZ"
+            )
+            Set-Content -Path $lockerCsv -Value $oversizeDictionary
+            if ($ThrowOnError) {
+                { Invoke-DbaDbDataMasking @splatLockerMask -EnableException } | Should -Throw "*Could not import dictionary file*SQL Server error 547*"
+            } else {
+                $lockerResults = @(Invoke-DbaDbDataMasking @splatLockerMask)
+                $lockerWarnings = @($WarnVar)
+                $lockerResults.Count | Should -Be 0
+                $lockerWarnings.Count | Should -Be 1
+                $lockerWarnings[0] | Should -BeLike "*Could not import dictionary file*SQL Server error 547*"
+                $lockerWarnings[0] | Should -Not -BeLike "*LLLLLLLLLL*"
+            }
+            @(Invoke-DbaQuery @splatLockerQuery).Code | Should -BeExactly @("AB", "AB ")
+        }
+
+        It "Stops before masking when a supplied dictionary is missing" {
+            $splatMissing = $splatLockerMask.Clone()
+            Set-Content -Path $lockerCsv -Value @("ValueKey,NewValue", "AB,XY")
+            $splatMissing.DictionaryFilePath = @(
+                $lockerCsv,
+                (Join-Path $lockerPath "missing.csv")
+            )
+            $missingResults = @(Invoke-DbaDbDataMasking @splatMissing)
+            $missingWarnings = @($WarnVar)
+            $missingResults.Count | Should -Be 0
+            ($missingWarnings -join " ") | Should -BeLike "*Could not import dictionary file*missing.csv*"
+            @(Invoke-DbaQuery @splatLockerQuery).Code | Should -BeExactly @("AB", "AB ")
+        }
+    }
+
+    Context "When two tenants share the bit of a deterministic column of a unique index" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $bitPath = "$tempPath\bit"
+            $null = New-Item -Path $bitPath -ItemType Directory
+
+            # The look up wrote the true bit as varchar, True, and the insert for the column, 1. The second tenant did
+            # not find the key of the first one, its insert was refused, and the table was not masked.
+            # Banner and Ribbon get a dictionary whose key 1 has no new value, which comes in as NULL: Banner through
+            # the preparation of its unique index, Ribbon through the masking of the rows. A NULL counted as no key, and
+            # the row tried to add the key again.
+            $bitSql = @"
+CREATE TABLE dbo.Pennant
+(
+    Id     INT IDENTITY PRIMARY KEY,
+    Tenant INT NOT NULL,
+    Flag   BIT NULL,
+    CONSTRAINT UQ_Pennant_Tenant_Flag UNIQUE (Tenant, Flag)
+);
+INSERT INTO dbo.Pennant (Tenant, Flag)
+VALUES (1, 1), (2, 1);
+CREATE TABLE dbo.Banner
+(
+    Id     INT IDENTITY PRIMARY KEY,
+    Tenant INT NOT NULL,
+    Flag   BIT NULL,
+    CONSTRAINT UQ_Banner_Tenant_Flag UNIQUE (Tenant, Flag)
+);
+INSERT INTO dbo.Banner (Tenant, Flag)
+VALUES (1, 1), (2, 1);
+CREATE TABLE dbo.Ribbon
+(
+    Id   INT IDENTITY PRIMARY KEY,
+    Flag BIT NULL
+);
+INSERT INTO dbo.Ribbon (Flag)
+VALUES (1), (1);
+"@
+            $splatBitSetup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = $bitSql
+            }
+            $null = Invoke-DbaQuery @splatBitSetup
+
+            $splatBitConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "Pennant"
+                Column      = "Flag"
+                Path        = $bitPath
+            }
+            $bitConfigFile = New-DbaDbMaskingConfig @splatBitConfig
+            $bitConfig = Get-Content -Path $bitConfigFile.FullName -Raw | ConvertFrom-Json
+            $bitColumn = $bitConfig.Tables[0].Columns | Where-Object Name -eq "Flag"
+            $bitColumn.MaskingType = "Random"
+            $bitColumn.SubType = "Bool"
+            $bitColumn.Deterministic = $true
+            $bitConfigPath = "$bitPath\pennant.json"
+            $bitConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $bitConfigPath
+
+            $splatNullKeyConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "Banner", "Ribbon"
+                Column      = "Flag"
+                Path        = $bitPath
+            }
+            $nullKeyConfigFile = New-DbaDbMaskingConfig @splatNullKeyConfig
+            $nullKeyConfig = Get-Content -Path $nullKeyConfigFile.FullName -Raw | ConvertFrom-Json
+            foreach ($nullKeyColumn in ($nullKeyConfig.Tables.Columns | Where-Object Name -eq "Flag")) {
+                $nullKeyColumn.MaskingType = "Random"
+                $nullKeyColumn.SubType = "Bool"
+                $nullKeyColumn.Deterministic = $true
+            }
+            $nullKeyConfigPath = "$bitPath\nullkey.json"
+            $nullKeyConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $nullKeyConfigPath
+            $nullKeyDictionaryPath = "$bitPath\nullkey.csv"
+            $nullKeyDictionary = @(
+                "ValueKey,NewValue",
+                "1,"
+            )
+            Set-Content -Path $nullKeyDictionaryPath -Value $nullKeyDictionary
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $bitExportPath = "$bitPath\export"
+            $splatBitMasking = @{
+                SqlInstance          = $TestConfig.InstanceSingle
+                Database             = $dbName
+                FilePath             = $bitConfigPath
+                DictionaryExportPath = $bitExportPath
+            }
+            $bitResults = @(Invoke-DbaDbDataMasking @splatBitMasking)
+            $bitWarning = $WarnVar
+            $bitExportFile = Get-ChildItem -Path $bitExportPath -Filter "*.Dictionary.csv"
+            $bitExport = @(Import-Csv -Path $bitExportFile.FullName)
+            $splatBitData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT Id, Tenant, Flag FROM dbo.Pennant ORDER BY Id"
+            }
+            $bitData = @(Invoke-DbaQuery @splatBitData)
+
+            $splatNullKeyMasking = @{
+                SqlInstance        = $TestConfig.InstanceSingle
+                Database           = $dbName
+                FilePath           = $nullKeyConfigPath
+                DictionaryFilePath = $nullKeyDictionaryPath
+            }
+            $nullKeyResults = @(Invoke-DbaDbDataMasking @splatNullKeyMasking)
+            $nullKeyWarning = $WarnVar
+            $splatNullKeyData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT 'Banner' AS TableName, Id, Flag FROM dbo.Banner UNION ALL SELECT 'Ribbon', Id, Flag FROM dbo.Ribbon ORDER BY TableName, Id"
+            }
+            $nullKeyData = @(Invoke-DbaQuery @splatNullKeyData)
+        }
+
+        It "Masks the table without a warning" {
+            $bitWarning | Should -BeNullOrEmpty
+            @($bitResults | Where-Object Table -eq "Pennant").Status | Should -Be "Successful"
+        }
+
+        It "Gives both tenants the same new value" {
+            # A generated false must survive as a bit just like a generated true.
+            $bitData.Count | Should -Be 2
+            $bitData[0].Flag | Should -BeOfType [bool]
+            $bitData[1].Flag | Should -Be $bitData[0].Flag
+        }
+
+        It "Adds the key to the dictionary once, as the insert writes a bit" {
+            $bitExport.Count | Should -Be 1
+            $bitExport[0].ValueKey | Should -BeExactly "1"
+        }
+
+        It "Takes a key without a new value for a key, with and without a unique index" {
+            $nullKeyWarning | Should -BeNullOrEmpty
+            $nullKeyResults.Count | Should -Be 2
+            $nullKeyResults.Status | Should -Be @("Successful", "Successful")
+        }
+
+        It "Gives every row of such a key NULL as its new value" {
+            $nullKeyData.Count | Should -Be 4
+            foreach ($nullKeyRow in $nullKeyData) {
+                $nullKeyRow.Flag | Should -BeOfType [System.DBNull]
+            }
+        }
+    }
+
+    Context "When a deterministic column holds letters that the code page of tempdb does not have" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $cyrillicPath = "$tempPath\cyrillic"
+            $null = New-Item -Path $cyrillicPath -ItemType Directory
+
+            $cyrillicDbName = "dbatoolsci_masker_cyrillic_$(Get-Random)"
+            $splatCyrillicDb = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Name        = $cyrillicDbName
+                Collation   = "Cyrillic_General_CI_AS"
+            }
+            $null = New-DbaDatabase @splatCyrillicDb
+
+            # Two Cyrillic names of four letters in columns that are not Unicode, the first one twice. NCHAR builds
+            # them, so that this file stays ASCII for Windows PowerShell. Courier goes through the preparation of its
+            # unique index, under two tenants, and Guest through the masking of the rows. The dictionary was VARCHAR in
+            # a tempdb with a Latin code page: both names were the key ????, and the next row with a name got ???? as
+            # its new value.
+            $cyrillicSql = @"
+DECLARE @ivan NVARCHAR(10) = NCHAR(1048) + NCHAR(1074) + NCHAR(1072) + NCHAR(1085);
+DECLARE @petr NVARCHAR(10) = NCHAR(1055) + NCHAR(1077) + NCHAR(1090) + NCHAR(1088);
+CREATE TABLE dbo.Courier
+(
+    Id     INT IDENTITY PRIMARY KEY,
+    Tenant INT NOT NULL,
+    Name   VARCHAR(10) NOT NULL,
+    CONSTRAINT UQ_Courier_Tenant_Name UNIQUE (Tenant, Name)
+);
+INSERT INTO dbo.Courier (Tenant, Name)
+VALUES (1, @ivan), (2, @ivan), (1, @petr);
+CREATE TABLE dbo.Guest
+(
+    Id   INT IDENTITY PRIMARY KEY,
+    Name VARCHAR(10) NOT NULL
+);
+INSERT INTO dbo.Guest (Name)
+VALUES (@ivan), (@ivan), (@petr);
+"@
+            $splatCyrillicSetup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $cyrillicDbName
+                Query       = $cyrillicSql
+            }
+            $null = Invoke-DbaQuery @splatCyrillicSetup
+
+            $splatCyrillicConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $cyrillicDbName
+                Table       = "Courier", "Guest"
+                Column      = "Name"
+                Path        = $cyrillicPath
+            }
+            $cyrillicConfigFile = New-DbaDbMaskingConfig @splatCyrillicConfig
+            $cyrillicConfig = Get-Content -Path $cyrillicConfigFile.FullName -Raw | ConvertFrom-Json
+            foreach ($cyrillicColumn in ($cyrillicConfig.Tables.Columns | Where-Object Name -eq "Name")) {
+                $cyrillicColumn.MaskingType = "Random"
+                $cyrillicColumn.SubType = "Shuffle"
+                $cyrillicColumn.Deterministic = $true
+            }
+            $cyrillicConfigPath = "$cyrillicPath\cyrillic.json"
+            $cyrillicConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $cyrillicConfigPath
+
+            $cyrillicDataQuery = @"
+SELECT 'Courier' AS TableName, Id, CONVERT(NVARCHAR(10), Name) AS Name FROM dbo.Courier
+UNION ALL
+SELECT 'Guest', Id, CONVERT(NVARCHAR(10), Name) FROM dbo.Guest
+ORDER BY TableName, Id
+"@
+            $splatCyrillicData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $cyrillicDbName
+                Query       = $cyrillicDataQuery
+            }
+            $cyrillicDataBefore = @(Invoke-DbaQuery @splatCyrillicData)
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatCyrillicMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $cyrillicDbName
+                FilePath    = $cyrillicConfigPath
+            }
+            $cyrillicResults = @(Invoke-DbaDbDataMasking @splatCyrillicMasking)
+            $cyrillicWarning = $WarnVar
+            $cyrillicData = @(Invoke-DbaQuery @splatCyrillicData)
+            $ivanName = -join [char[]](1048, 1074, 1072, 1085)
+            $petrName = -join [char[]](1055, 1077, 1090, 1088)
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $splatCyrillicRemove = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $cyrillicDbName
+            }
+            $null = Remove-DbaDatabase @splatCyrillicRemove -ErrorAction SilentlyContinue
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Masks both tables without a warning" {
+            $cyrillicWarning | Should -BeNullOrEmpty
+            $cyrillicResults.Count | Should -Be 2
+            $cyrillicResults.Status | Should -Be @("Successful", "Successful")
+        }
+
+        It "Keeps the letters of every name and writes no question marks" {
+            $cyrillicData.Count | Should -Be $cyrillicDataBefore.Count
+            for ($i = 0; $i -lt $cyrillicData.Count; $i++) {
+                $cyrillicData[$i].Name.Contains("?") | Should -BeFalse
+                $lettersAfter = ($cyrillicData[$i].Name.ToCharArray() | Sort-Object) -join ""
+                $lettersBefore = ($cyrillicDataBefore[$i].Name.ToCharArray() | Sort-Object) -join ""
+                $lettersAfter | Should -BeExactly $lettersBefore
+            }
+        }
+
+        It "Gives every row with the same name the same new name, in both tables" {
+            $ivanRows = @(for ($i = 0; $i -lt $cyrillicDataBefore.Count; $i++) { if ($cyrillicDataBefore[$i].Name -ceq $ivanName) { $cyrillicData[$i].Name } })
+            $ivanRows.Count | Should -Be 4
+            @($ivanRows | Select-Object -Unique).Count | Should -Be 1
+            $ivanRows[0] | Should -Not -BeExactly $ivanName
+        }
+
+        It "Gives two names that share a length two new names" {
+            $petrRows = @(for ($i = 0; $i -lt $cyrillicDataBefore.Count; $i++) { if ($cyrillicDataBefore[$i].Name -ceq $petrName) { $cyrillicData[$i].Name } })
+            $petrRows.Count | Should -Be 2
+            @($petrRows | Select-Object -Unique).Count | Should -Be 1
+            $lettersOfPetr = ($petrName.ToCharArray() | Sort-Object) -join ""
+            (($petrRows[0].ToCharArray() | Sort-Object) -join "") | Should -BeExactly $lettersOfPetr
         }
     }
 
