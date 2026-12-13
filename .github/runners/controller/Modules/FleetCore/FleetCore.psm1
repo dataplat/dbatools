@@ -54,6 +54,7 @@ function Resolve-FleetFile {
 }
 
 . (Resolve-FleetFile -Name "runner-policy.ps1")
+. "$PSScriptRoot/reconcile-lease.ps1"
 
 function New-TransientFleetException {
     [CmdletBinding()]
@@ -103,7 +104,8 @@ function Get-FleetConfig {
 function Initialize-FleetContext {
     [CmdletBinding()]
     param(
-        [string]$ConfigPath
+        [string]$ConfigPath,
+        [switch]$Reconcile
     )
 
     $config = Get-FleetConfig -ConfigPath $ConfigPath
@@ -169,6 +171,9 @@ function Initialize-FleetContext {
         ArmTokenExpiry          = [DateTimeOffset]::MinValue
         GitHubToken             = $null
     }
+    if ($Reconcile -and -not $script:Fleet.DryRun) {
+        $script:Fleet.Lease = New-FleetReconcileLease
+    }
     $script:Fleet
 }
 
@@ -197,6 +202,9 @@ function Invoke-WithRetry {
     )
 
     foreach ($attempt in 1..3) {
+        if ($script:Fleet.Lease -and [Environment]::TickCount64 -ge $script:Fleet.Lease.Deadline) {
+            throw "Fleet lease lost. Aborting reconciliation before $Operation."
+        }
         try {
             return & $Action
         } catch {
@@ -1060,6 +1068,19 @@ function Get-ReleasedCiJob {
     }
 }
 
+function Get-RemainingFleetVm {
+    param($State)
+
+    # ARM can still list a VM after this pass has submitted its deletion.
+    # Exclude it from pool decisions, but leave the original inventory intact
+    # for physical headroom and the VMSS empty-fleet check.
+    foreach ($vm in $State.Vms) {
+        if (-not ($script:Fleet.DeletedVms -and $script:Fleet.DeletedVms.Contains($vm.name))) {
+            $vm
+        }
+    }
+}
+
 function Get-FleetPoolPlan {
     param($Desired, $State, [object[]]$Jobs, [hashtable]$ServedVms)
 
@@ -1078,9 +1099,10 @@ function Get-FleetPoolPlan {
     }
     $spent = @{}
     $uncertain = @()
+    $remaining = @(Get-RemainingFleetVm -State $State)
     foreach ($lane in $script:Fleet.DemandPools) {
         $limit = if ($lane -eq "community") { $script:Fleet.CommunityCount } else { $script:Fleet.MaintainerCount }
-        $members = @($State.Vms | Where-Object { (Get-VmPool -Vm $PSItem) -eq $lane })
+        $members = @($remaining | Where-Object { (Get-VmPool -Vm $PSItem) -eq $lane })
         $busy = @($State.Runners | Where-Object { $PSItem.busy -and (Get-RunnerPool -Runner $PSItem) -eq $lane })
         $splatReleased = @{
             Jobs            = $Jobs
@@ -1122,6 +1144,35 @@ function Get-FleetPoolPlan {
     }
 }
 
+function Repair-BusyRunnerPool {
+    param($State)
+
+    # A tag can disappear between the initial migration and a later inventory.
+    # Only repair a missing tag from one busy runner with one configured pool.
+    # Keep the assignment hold until Azure itself reports the repaired tag.
+    foreach ($vm in Get-RemainingFleetVm -State $State) {
+        if ($vm.tags.runnerPool) {
+            continue
+        }
+        $runners = @($State.Runners | Where-Object name -EQ $vm.name)
+        if ($runners.Count -ne 1 -or -not $runners[0].busy) {
+            continue
+        }
+        $labels = @($runners[0].labels.name | Where-Object { $PSItem -like "$($script:Fleet.PoolLabelPrefix)*" })
+        if ($labels.Count -ne 1) {
+            continue
+        }
+        $pool = Get-RunnerPool -Runner $runners[0]
+        if ($pool -in $script:Fleet.DemandPools) {
+            try {
+                Set-VmPool -Vm $vm -Pool $pool
+            } catch [TransientFleetException] {
+                Write-Warning "Could not restore the pool tag on $($vm.name). Holding $pool until the next inventory."
+            }
+        }
+    }
+}
+
 function Read-FleetPoolPlan {
     param($Desired, $State)
 
@@ -1137,6 +1188,7 @@ function Read-FleetPoolPlan {
         Jobs      = @(Get-ReleasedCiJob)
         ServedVms = $script:Fleet.ServedVms
     }
+    Repair-BusyRunnerPool -State $State
     Get-FleetPoolPlan @splatPlan
 }
 
@@ -1506,7 +1558,8 @@ function Get-UnallocatedVmPlan {
     $missing = 0
     $canDrain = -not ($State.Runners | Where-Object busy)
     $available = New-Object -TypeName "System.Collections.Generic.Queue[object]"
-    foreach ($vm in $State.Vms | Sort-Object created) {
+    $remaining = @(Get-RemainingFleetVm -State $State)
+    foreach ($vm in $remaining | Sort-Object created) {
         $runner = Get-RunnerForVm -State $State -VmName $vm.name
         $pool = Get-VmPool -Vm $vm
         if (-not $pool -and -not $runner) {
@@ -1524,7 +1577,7 @@ function Get-UnallocatedVmPlan {
         if ($pool -in $Plan.UncertainPools) {
             continue
         }
-        $current = @($State.Vms | Where-Object {
+        $current = @($remaining | Where-Object {
                 (Get-VmPool -Vm $PSItem) -eq $pool -and -not ($Plan.Spent -and $Plan.Spent[$PSItem.name])
             }).Count
         $deficit = $Plan.Desired[$pool] - $current
@@ -1695,11 +1748,12 @@ function Get-FleetGrowthStep {
 function Get-FleetTrimCandidate {
     param($State, $Plan)
 
+    $remaining = @(Get-RemainingFleetVm -State $State)
     foreach ($pool in $Plan.Desired.Keys) {
         if ($pool -in $Plan.UncertainPools) {
             continue
         }
-        $members = @($State.Vms | Where-Object { (Get-VmPool -Vm $PSItem) -eq $pool })
+        $members = @($remaining | Where-Object { (Get-VmPool -Vm $PSItem) -eq $pool })
         $excess = $members.Count - $Plan.Desired[$pool]
         if ($excess -le 0) {
             continue
@@ -1836,7 +1890,7 @@ function Invoke-VmRunCommand {
 function Get-PoolRegistration {
     param($State, $Desired)
 
-    foreach ($vm in $State.Vms) {
+    foreach ($vm in Get-RemainingFleetVm -State $State) {
         $pool = Get-VmPool -Vm $vm
         $runner = Get-RunnerForVm -State $State -VmName $vm.name
         if (-not $pool -or $Desired[$pool] -le 0 -or ($runner -and $runner.status -ne "offline")) {
@@ -1887,7 +1941,9 @@ function Register-PoolVms {
     $armToken = Get-ArmToken
     $bootstrapLines = @(Get-Content -Path $script:Fleet.BootstrapPath)
     $runCommandDefinition = ${function:Invoke-VmRunCommand}.ToString()
+    $lease = $script:Fleet.Lease
     $results = $tasks | ForEach-Object -Parallel {
+        $activeLease = $using:lease
         ${function:Invoke-VmRunCommand} = $using:runCommandDefinition
         # Bind the task to its own name before the try. Inside catch, $PSItem is the
         # ErrorRecord, not the pipeline item, so reading $PSItem.VmName there yields
@@ -1909,6 +1965,9 @@ function Register-PoolVms {
         $result = $null
         foreach ($attempt in 1..3) {
             try {
+                if ($activeLease -and [Environment]::TickCount64 -ge $activeLease.Deadline) {
+                    throw "Fleet lease lost before registration"
+                }
                 $outputText = Invoke-VmRunCommand @splatRunCommand
                 $result = [pscustomobject]@{ VmName = $task.VmName; Vm = $task.Vm; Succeeded = $true; Output = $outputText }
                 break
@@ -2119,7 +2178,7 @@ function Invoke-FleetReconcile {
         [string]$DirectTriggerRef = ""
     )
 
-    $null = Initialize-FleetContext
+    $null = Initialize-FleetContext -Reconcile
     if ($script:Fleet.DryRun) {
         Write-Host "DRY_RUN is on: decisions are logged, nothing is mutated"
     }
@@ -2150,6 +2209,11 @@ function Invoke-FleetReconcile {
             $vmPool = Get-VmPool -Vm $vm
             $runnerPool = Get-RunnerPool -Runner $runner
             if (-not $vmPool -and $runnerPool) {
+                # Read-FleetPoolPlan repairs busy demand runners after checking
+                # label ambiguity and holds their pool if the tag write fails.
+                if ($runner.busy -and $runnerPool -in $script:Fleet.DemandPools) {
+                    continue
+                }
                 Set-VmPool -Vm $vm -Pool $runnerPool
             } elseif ($runner -and -not $runnerPool -and -not $runner.busy) {
                 Remove-FleetVm -State $state -Vm $vm -Reason "legacy runner lacks a pool label"
@@ -2323,6 +2387,10 @@ function Invoke-FleetReconcile {
             } catch {
                 Write-Warning $PSItem.Exception.Message
             }
+        }
+        if ($script:Fleet.Lease) {
+            Exit-FleetLease -Lease $script:Fleet.Lease
+            $script:Fleet.Lease = $null
         }
     }
 }

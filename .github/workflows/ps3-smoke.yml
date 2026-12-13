@@ -46,8 +46,11 @@ jobs:
           # no tr|head pipeline here: with pipefail the SIGPIPE would kill the step
           PASS="Db$(openssl rand -hex 10)!5k"
 
+          # Tag at creation so a timeout during provisioning still leaves ownership evidence.
+          expiry=$(date -u -d '+2 hours' +%FT%TZ)
           echo "== creating $VM from the legacy 2012 image (ephemeral OS disk)"
           az vm create -g "$RG" -n "$VM" \
+            --tags "smokeRunId=$GITHUB_RUN_ID" "smokeRunNumber=$GITHUB_RUN_NUMBER" "smokeExpiresAt=$expiry" \
             --image "$LEGACY_IMAGE" \
             --size Standard_D4ds_v5 \
             --admin-username dbatools --admin-password "$PASS" \
@@ -55,6 +58,22 @@ jobs:
             --ephemeral-os-disk true --ephemeral-os-disk-placement ResourceDisk \
             --os-disk-caching ReadOnly \
             --output none
+
+          # Check the generated NIC and IP too. Their creation time can be absent in ARM.
+          verify_tags() {
+            local name=$1
+            shift
+            if ! az "$@" show -g "$RG" -n "$name" --query tags -o json |
+              jq -e --arg run "$GITHUB_RUN_ID" --arg number "$GITHUB_RUN_NUMBER" --arg expiry "$expiry" '
+                .smokeRunId == $run and .smokeRunNumber == $number and .smokeExpiresAt == $expiry
+              ' >/dev/null; then
+              echo "::error::Could not verify smoke ownership tags on $name"
+              exit 1
+            fi
+          }
+          verify_tags "$VM" vm
+          verify_tags "${VM}VMNic" network nic
+          verify_tags "${VM}PublicIP" network public-ip
 
           echo "== fetching smoke script"
           curl -fsSL "$RAW_BASE/tests/ps3-smoke.ps1" -o /tmp/ps3-smoke.ps1

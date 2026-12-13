@@ -161,6 +161,26 @@ To restore the previous policy, remove the pool from the setting after it drains
 Remove the setting entirely to restore all default policies. A Function app
 settings change can restart the worker. Use the saved package for a code rollback.
 
+### Reconciliation across hosts
+
+Two hosts have run the same queue concurrently
+even at one configured instance and one message per batch. A live pass takes
+a 60-second lease on the empty `fleet-reconcile` container before reading
+demand. It renews every 15 seconds and releases on exit. If another host holds
+the lease for 30 seconds the invocation fails so the queue can retry its hint.
+If renewal fails, the pass stops issuing new operations. Requests already
+accepted by Azure can still finish. Deletions submitted in this pass also
+stay out of allocation, trimming and registration while Azure catches up.
+They still count against physical headroom.
+
+Before deploying this controller, provision the private container under the
+existing storage account, scope Storage Blob Data Contributor to that container
+for the Function identity, and set `FLEET_LOCK_ACCOUNT` to the account name.
+`controller-infra.ps1` includes those steps. Preserve the current dry-run
+setting and existing app configuration. A live pass fails closed if it cannot
+acquire the lease. Dry runs do not take a lease. For local verification, run
+`tests/Test-ReconcileLease.ps1` against Azurite as described in its header.
+
 ## Security model (public repo + self-hosted)
 
 1. The workflow retains its existing contributor approval and authorization gates.
@@ -233,9 +253,15 @@ pwsh .github/runners/infra.ps1 -ImageId <gallery image id>
   creation, and 45m to register plus 20m completion grace plus a 90m job timeout is ~2.6h
   of legitimate life, so a tighter cap would kill busy VMs.
   If GitHub is unreachable, conservative age caps apply to all capacity.
-  ps3smoke VMs past 2h and orphaned CI NICs/public IPs older than a 15-minute
-  provisioning grace period
-  die in every mode. Its managed identity holds
+  Smoke VMs have a two-hour limit. The smoke workflow tags the VM, NIC and
+  public IP with `smokeRunId`, `smokeRunNumber` and `smokeExpiresAt` (UTC).
+  A known VM creation time takes precedence over tags. Without one, the
+  janitor accepts a valid expiry at most two hours ahead. Only matching,
+  expired smoke tags can substitute for missing creation times on unattached
+  smoke networking. The janitor preserves networking with unexpired or
+  inconsistent tags for inspection, even with a known creation time.
+  Known creation times retain the 15-minute provisioning grace period.
+  The managed identity holds
   only the `dbatools-ci-operator` role on RG `dbatools-ci` -- no storage, no
   other resource groups. There is no all-day baseline; the switch caps runaway cost.
 

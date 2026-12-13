@@ -103,6 +103,7 @@ try {
         "SpendReport/run.ps1",
         "Modules/GitHubAppAuth/GitHubAppAuth.psm1",
         "Modules/FleetCore/FleetCore.psm1",
+        "Modules/FleetCore/reconcile-lease.ps1",
         "Modules/FleetCore/fleet-config.psd1",
         "Modules/FleetCore/runner-policy.ps1",
         "Modules/FleetCore/bootstrap-runner.ps1"
