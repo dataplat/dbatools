@@ -672,6 +672,15 @@ Describe $CommandName -Tag IntegrationTests {
 
 
     Context "Test recovery via parameter" {
+        It "Only returns the statement with -OutputScriptOnly" {
+            $databaseName = "rectest"
+
+            $scriptResult = Restore-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Recover -DatabaseName $databaseName -OutputScriptOnly
+
+            $scriptResult | Should -Be "RESTORE DATABASE [$databaseName] WITH RECOVERY"
+            (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $databaseName).Status | Should -Be "Restoring"
+        }
+
         It "Should have restored everything successfully" {
             $databaseName = "rectest"
 
@@ -722,6 +731,48 @@ Describe $CommandName -Tag IntegrationTests {
 
             $check = Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $databaseName
             "Normal" -in $check.status | Should -Be $true
+        }
+    }
+
+    Context "Test recovery of a database with a closing bracket in its name" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $bracketDbName = "dbatoolsci_rec]$(Get-Random)"
+            $splatBracketRestore = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                Path                  = "$($TestConfig.appveyorlabrepo)\singlerestore\singlerestore.bak"
+                DatabaseName          = $bracketDbName
+                DestinationFilePrefix = "dbatoolsci_recbracket"
+                NoRecovery            = $true
+                WithReplace           = $true
+            }
+            $null = Restore-DbaDatabase @splatBracketRestore
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $bracketDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Doubles the closing bracket in the statement of -OutputScriptOnly" {
+            $bracketScript = Restore-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Recover -DatabaseName $bracketDbName -OutputScriptOnly
+
+            $bracketScript | Should -Be "RESTORE DATABASE [$($bracketDbName.Replace("]", "]]"))] WITH RECOVERY"
+            (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $bracketDbName).Status | Should -Be "Restoring"
+        }
+
+        It "Recovers the database" {
+            $bracketResults = Restore-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Recover -DatabaseName $bracketDbName
+
+            $WarnVar | Should -BeNullOrEmpty
+            $bracketResults.RestoreComplete | Should -BeTrue
+            (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $bracketDbName).Status | Should -Be "Normal"
         }
     }
 
@@ -894,6 +945,347 @@ use master
             $null = Get-DbaDbBackupHistory -SqlInstance $TestConfig.InstanceSingle -Database PageRestore -last | Restore-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -PageRestore (Get-DbaSuspectPage -SqlInstance $TestConfig.InstanceSingle -Database PageRestore) -TrustDbBackupHistory -DatabaseName PageRestore -PageRestoreTailFolder $backupPath
             $sqlResults3 = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "select * from PageRestore.dbo.testpage where filler like 'f%'"
             ($null -eq $sqlResults3) | Should -Be $false
+        }
+    }
+
+    Context "Page level restores from the backup history in the pipeline" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $pageDbName = "dbatoolsci_pagerestore_$(Get-Random)"
+            $pageBackupPath = "$backupPath\$pageDbName"
+            $null = New-Item -Path $pageBackupPath -ItemType Directory
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $pageDbName -RecoveryModel Full
+            $setupQuery = @"
+CREATE TABLE dbo.Customers (Id int IDENTITY PRIMARY KEY, Name nvarchar(100) NOT NULL);
+INSERT dbo.Customers (Name) SELECT TOP (1000) REPLICATE(N'x', 100) FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b;
+"@
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Query $setupQuery
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Type Full -Path $pageBackupPath -FilePath "full.bak"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Query "INSERT dbo.Customers (Name) VALUES (N'after the full backup');"
+            $firstLogBackup = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Type Log -Path $pageBackupPath -FilePath "first.trn"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Query "INSERT dbo.Customers (Name) VALUES (N'after the first log backup');"
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Type Log -Path $pageBackupPath -FilePath "second.trn"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Query "INSERT dbo.Customers (Name) VALUES (N'after the second log backup');"
+            # A third log backup, so that two log backups follow the gap the test below makes: with only one, Test-DbaLsnChain
+            # does not check the chain on Windows PowerShell 5.1.
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Type Log -Path $pageBackupPath -FilePath "third.trn"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Query "INSERT dbo.Customers (Name) VALUES (N'after the third log backup');"
+
+            # Invoke-DbaDbCorruption is private. It gets a connected server, which keeps $TestConfig out of the module scope.
+            $corruptionServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            InModuleScope dbatools -Parameters @{ Server = $corruptionServer; DatabaseName = $pageDbName } {
+                $null = Invoke-DbaDbCorruption -SqlInstance $Server -Database $DatabaseName -Table "Customers" -Confirm:$false -EnableException
+            }
+            try {
+                # The read fails on the bad checksum, which records the page in msdb.dbo.suspect_pages.
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Query "SELECT COUNT(*) FROM dbo.Customers"
+            } catch {
+                $null = 1
+            }
+            $suspectPage = Get-DbaSuspectPage -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName
+
+            # A second database with backups of its own, built like the first one, so that its pages have the same numbers.
+            $otherDbName = "dbatoolsci_pagerestore_other_$(Get-Random)"
+            $otherBackupPath = "$backupPath\$otherDbName"
+            $null = New-Item -Path $otherBackupPath -ItemType Directory
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $otherDbName -RecoveryModel Full
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $otherDbName -Query $setupQuery
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $otherDbName -Type Full -Path $otherBackupPath -FilePath "full.bak"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database msdb -Query "DELETE FROM dbo.suspect_pages WHERE database_id = DB_ID(N'$pageDbName')"
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName, $otherDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Has a suspect page to restore" {
+            @($suspectPage) | Should -HaveCount 1
+        }
+
+        It "Stops before the tail-log backup when the backups cannot be verified" {
+            # Without the first log backup the log chain has a gap, so the verification fails. The tail-log backup
+            # WITH NORECOVERY, its restore and the recovery have to stay undone. -DatabaseName keeps the name of the
+            # database right also where the piped history would bind to it, so only the stop is tested here.
+            $filesBefore = @((Get-ChildItem -Path $pageBackupPath -File).Name)
+            $historyWithGap = Get-DbaDbBackupHistory -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Last | Where-Object { $PSItem.Path -notcontains $firstLogBackup.BackupPath }
+            $splatPageRestoreWithGap = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                DatabaseName          = $pageDbName
+                PageRestore           = $suspectPage
+                PageRestoreTailFolder = $pageBackupPath
+                TrustDbBackupHistory  = $true
+                WarningAction         = "SilentlyContinue"
+            }
+            $restoreResult = $historyWithGap | Restore-DbaDatabase @splatPageRestoreWithGap
+
+            $restoreResult | Should -BeNullOrEmpty
+            @($WarnVar | Where-Object { "$PSItem" -like "*$pageDbName unable to be restored*" }) | Should -HaveCount 1
+            @(Get-ChildItem -Path $pageBackupPath -File | Where-Object Name -notin $filesBefore) | Should -BeNullOrEmpty
+        }
+
+        It "Refuses -OutputScriptOnly before it takes a tail-log backup" {
+            # The tail-log backup WITH NORECOVERY and the recovery used to run for real, also in a dry run.
+            $filesBefore = @((Get-ChildItem -Path $pageBackupPath -File).Name)
+            $splatScriptOnly = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                PageRestore           = $suspectPage
+                PageRestoreTailFolder = $pageBackupPath
+                TrustDbBackupHistory  = $true
+                OutputScriptOnly      = $true
+                WarningAction         = "SilentlyContinue"
+            }
+            $scriptResult = Get-DbaDbBackupHistory -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Last | Restore-DbaDatabase @splatScriptOnly
+
+            $scriptResult | Should -BeNullOrEmpty
+            @($WarnVar | Where-Object { "$PSItem" -like "*cannot be scripted with -OutputScriptOnly*" }) | Should -HaveCount 1
+            @(Get-ChildItem -Path $pageBackupPath -File | Where-Object Name -notin $filesBefore) | Should -BeNullOrEmpty
+            (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName).Status | Should -Be "Normal"
+        }
+
+        It "Refuses the pages of another database before it takes a tail-log backup" {
+            # The restore takes only the file and page numbers, so the backups of the other database used to replace its
+            # pages of the same numbers.
+            $filesBefore = @((Get-ChildItem -Path $otherBackupPath -File).Name)
+            $splatForeignPages = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                PageRestore           = $suspectPage
+                PageRestoreTailFolder = $otherBackupPath
+                TrustDbBackupHistory  = $true
+                WarningAction         = "SilentlyContinue"
+            }
+            $foreignResult = Get-DbaDbBackupHistory -SqlInstance $TestConfig.InstanceSingle -Database $otherDbName -Last | Restore-DbaDatabase @splatForeignPages
+
+            $foreignResult | Should -BeNullOrEmpty
+            @($WarnVar | Where-Object { "$PSItem" -like "*belong to $pageDbName, but the backups are of $otherDbName*" }) | Should -HaveCount 1
+            @(Get-ChildItem -Path $otherBackupPath -File | Where-Object Name -notin $filesBefore) | Should -BeNullOrEmpty
+            (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $otherDbName).Status | Should -Be "Normal"
+        }
+
+        It "Refuses the pages of a database of the same name on another instance before it takes a tail-log backup" {
+            # The suspect pages of a database of the same name on a staging instance, piped with the backups of this one.
+            # The database name matches, only the instance does not.
+            $stagingPages = @($suspectPage | Select-Object -Property *)
+            foreach ($stagingPage in $stagingPages) {
+                $stagingPage.SqlInstance = "dbatoolsci-staging\STAGING"
+            }
+            $filesBefore = @((Get-ChildItem -Path $pageBackupPath -File).Name)
+            $splatStagingPages = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                PageRestore           = $stagingPages
+                PageRestoreTailFolder = $pageBackupPath
+                TrustDbBackupHistory  = $true
+                WarningAction         = "SilentlyContinue"
+            }
+            $stagingResult = Get-DbaDbBackupHistory -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Last | Restore-DbaDatabase @splatStagingPages
+
+            $stagingResult | Should -BeNullOrEmpty
+            @($WarnVar | Where-Object { "$PSItem" -like "*were listed on dbatoolsci-staging\STAGING, but the restore goes to*" }) | Should -HaveCount 1
+            @(Get-ChildItem -Path $pageBackupPath -File | Where-Object Name -notin $filesBefore) | Should -BeNullOrEmpty
+            (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName).Status | Should -Be "Normal"
+        }
+
+        Context "Backup history that an earlier test verified, with a backup file gone since" {
+            BeforeAll {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                $verifiedHistory = Get-DbaDbBackupHistory -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Last | Test-DbaBackupInformation -SqlInstance $TestConfig.InstanceSingle -WithReplace
+                $lastLogFile = "$pageBackupPath\third.trn"
+                $movedLogFile = "$pageBackupPath\third.trn.moved"
+                Rename-Item -Path $lastLogFile -NewName "third.trn.moved"
+                # The instance can still see a file of the share for a few seconds after it is gone.
+                $waitCount = 0
+                while ((Test-DbaPath -SqlInstance $TestConfig.InstanceSingle -Path $lastLogFile) -and $waitCount -lt 30) {
+                    Start-Sleep -Seconds 1
+                    $waitCount++
+                }
+
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+
+            AfterAll {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                Rename-Item -Path $movedLogFile -NewName "third.trn"
+                $waitCount = 0
+                while (-not (Test-DbaPath -SqlInstance $TestConfig.InstanceSingle -Path $lastLogFile) -and $waitCount -lt 30) {
+                    Start-Sleep -Seconds 1
+                    $waitCount++
+                }
+
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+
+            It "Has verified history whose last log backup the instance cannot read" {
+                @($verifiedHistory | Where-Object IsVerified -eq $true) | Should -HaveCount @($verifiedHistory).Count
+                Test-DbaPath -SqlInstance $TestConfig.InstanceSingle -Path $lastLogFile | Should -BeFalse
+            }
+
+            It "Stops before the tail-log backup, because the verification of this restore fails" {
+                $filesBefore = @((Get-ChildItem -Path $pageBackupPath -File).Name)
+                $splatStaleHistory = @{
+                    SqlInstance           = $TestConfig.InstanceSingle
+                    PageRestore           = $suspectPage
+                    PageRestoreTailFolder = $pageBackupPath
+                    TrustDbBackupHistory  = $true
+                    WarningAction         = "SilentlyContinue"
+                }
+                $staleResult = $verifiedHistory | Restore-DbaDatabase @splatStaleHistory
+
+                $staleResult | Should -BeNullOrEmpty
+                @($WarnVar | Where-Object { "$PSItem" -like "*$pageDbName unable to be restored*" }) | Should -HaveCount 1
+                @(Get-ChildItem -Path $pageBackupPath -File | Where-Object Name -notin $filesBefore) | Should -BeNullOrEmpty
+                (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName).Status | Should -Be "Normal"
+            }
+        }
+
+        Context "Backup history of a single full backup whose file is gone" {
+            BeforeAll {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                # A history of one backup: Windows PowerShell 5.1 has no Count of a single object.
+                $fullOnlyHistory = Get-DbaDbBackupHistory -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -LastFull
+                $fullFile = "$pageBackupPath\full.bak"
+                $movedFullFile = "$pageBackupPath\full.bak.moved"
+                Rename-Item -Path $fullFile -NewName "full.bak.moved"
+                # The instance can still see a file of the share for a few seconds after it is gone.
+                $waitCount = 0
+                while ((Test-DbaPath -SqlInstance $TestConfig.InstanceSingle -Path $fullFile) -and $waitCount -lt 30) {
+                    Start-Sleep -Seconds 1
+                    $waitCount++
+                }
+
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+
+            AfterAll {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                Rename-Item -Path $movedFullFile -NewName "full.bak"
+                $waitCount = 0
+                while (-not (Test-DbaPath -SqlInstance $TestConfig.InstanceSingle -Path $fullFile) -and $waitCount -lt 30) {
+                    Start-Sleep -Seconds 1
+                    $waitCount++
+                }
+
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+
+            It "Has the history of one backup whose file the instance cannot read" {
+                @($fullOnlyHistory) | Should -HaveCount 1
+                Test-DbaPath -SqlInstance $TestConfig.InstanceSingle -Path $fullFile | Should -BeFalse
+            }
+
+            It "Stops before the tail-log backup, because the verification of the one backup fails" {
+                $filesBefore = @((Get-ChildItem -Path $pageBackupPath -File).Name)
+                $splatFullOnly = @{
+                    SqlInstance           = $TestConfig.InstanceSingle
+                    PageRestore           = $suspectPage
+                    PageRestoreTailFolder = $pageBackupPath
+                    TrustDbBackupHistory  = $true
+                    WarningAction         = "SilentlyContinue"
+                }
+                $fullOnlyResult = $fullOnlyHistory | Restore-DbaDatabase @splatFullOnly
+
+                $fullOnlyResult | Should -BeNullOrEmpty
+                @($WarnVar | Where-Object { "$PSItem" -like "*$pageDbName unable to be restored*" }) | Should -HaveCount 1
+                @(Get-ChildItem -Path $pageBackupPath -File | Where-Object Name -notin $filesBefore) | Should -BeNullOrEmpty
+                (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName).Status | Should -Be "Normal"
+            }
+        }
+
+        It "Restores the pages from the backup history in the pipeline, as the example of the help does" {
+            # Without -DatabaseName: the piped backup history binds to -DatabaseName as well.
+            $splatPageRestore = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                PageRestore           = $suspectPage
+                PageRestoreTailFolder = $pageBackupPath
+                TrustDbBackupHistory  = $true
+            }
+            $null = Get-DbaDbBackupHistory -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Last | Restore-DbaDatabase @splatPageRestore
+
+            $WarnVar | Should -BeNullOrEmpty
+            (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Query "SELECT COUNT(*) AS RowsLeft FROM dbo.Customers").RowsLeft | Should -Be 1004
+            @(Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName -Query "DBCC CHECKDB WITH NO_INFOMSGS, TABLERESULTS") | Should -HaveCount 0
+        }
+    }
+
+    Context "Page level restores from a backup folder passed as a parameter" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $folderDbName = "dbatoolsci_pagerestore_folder_$(Get-Random)"
+            $folderBackupPath = "$backupPath\$folderDbName"
+            $folderTailPath = "$backupPath\$folderDbName-tail"
+            $null = New-Item -Path $folderBackupPath, $folderTailPath -ItemType Directory
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $folderDbName -RecoveryModel Full
+            $folderSetupQuery = @"
+CREATE TABLE dbo.Customers (Id int IDENTITY PRIMARY KEY, Name nvarchar(100) NOT NULL);
+INSERT dbo.Customers (Name) SELECT TOP (1000) REPLICATE(N'x', 100) FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b;
+"@
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $folderDbName -Query $folderSetupQuery
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $folderDbName -Type Full -Path $folderBackupPath -FilePath "full.bak"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $folderDbName -Query "INSERT dbo.Customers (Name) VALUES (N'after the full backup');"
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $folderDbName -Type Log -Path $folderBackupPath -FilePath "first.trn"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $folderDbName -Query "INSERT dbo.Customers (Name) VALUES (N'after the log backup');"
+
+            # A database that the restore must not touch, with a log chain of its own. Without -DatabaseName the tail-log
+            # backup WITH NORECOVERY used to be taken of every database that can take one.
+            $bystanderDbName = "dbatoolsci_pagerestore_bystander_$(Get-Random)"
+            $bystanderBackupPath = "$backupPath\$bystanderDbName"
+            $null = New-Item -Path $bystanderBackupPath -ItemType Directory
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $bystanderDbName -RecoveryModel Full
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $bystanderDbName -Type Full -Path $bystanderBackupPath -FilePath "full.bak"
+
+            # Invoke-DbaDbCorruption is private. It gets a connected server, which keeps $TestConfig out of the module scope.
+            $folderCorruptionServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            InModuleScope dbatools -Parameters @{ Server = $folderCorruptionServer; DatabaseName = $folderDbName } {
+                $null = Invoke-DbaDbCorruption -SqlInstance $Server -Database $DatabaseName -Table "Customers" -Confirm:$false -EnableException
+            }
+            try {
+                # The read fails on the bad checksum, which records the page in msdb.dbo.suspect_pages.
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $folderDbName -Query "SELECT COUNT(*) FROM dbo.Customers"
+            } catch {
+                $null = 1
+            }
+            $folderSuspectPage = Get-DbaSuspectPage -SqlInstance $TestConfig.InstanceSingle -Database $folderDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database msdb -Query "DELETE FROM dbo.suspect_pages WHERE database_id = DB_ID(N'$folderDbName')"
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $folderDbName, $bystanderDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Has a suspect page to restore" {
+            @($folderSuspectPage) | Should -HaveCount 1
+        }
+
+        It "Restores the pages of the database in the folder and leaves the other databases online" {
+            $splatFolderRestore = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                Path                  = $folderBackupPath
+                PageRestore           = $folderSuspectPage
+                PageRestoreTailFolder = $folderTailPath
+            }
+            $null = Restore-DbaDatabase @splatFolderRestore
+
+            $WarnVar | Should -BeNullOrEmpty
+            (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $bystanderDbName).Status | Should -Be "Normal"
+            @(Get-ChildItem -Path $folderTailPath -File | Where-Object Name -notlike "$folderDbName*") | Should -BeNullOrEmpty
+            (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $folderDbName -Query "SELECT COUNT(*) AS RowsLeft FROM dbo.Customers").RowsLeft | Should -Be 1002
+            @(Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $folderDbName -Query "DBCC CHECKDB WITH NO_INFOMSGS, TABLERESULTS") | Should -HaveCount 0
         }
     }
 

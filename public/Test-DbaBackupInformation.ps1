@@ -76,7 +76,7 @@ function Test-DbaBackupInformation {
         Returns one validated backup history object per input backup, with all original properties preserved and an added IsVerified property.
 
         Properties:
-        - IsVerified (boolean) - Boolean indicating whether the backup history passed all validation tests. Set to $True for backups that passed all validation checks (LSN chain integrity, file accessibility, database conflicts, and path availability). Set to $False or left unchanged for backups with validation errors.
+        - IsVerified (boolean) - Boolean indicating whether the backup history passed all validation tests. Set to $True for backups that passed all validation checks (LSN chain integrity, file accessibility, database conflicts, and path availability). Set to $False for backups with validation errors, also when an earlier test had set it to $True.
 
         All original properties from the input backup history objects remain accessible (BackupName, Database, Type, Path, etc.). The function acts as a pass-through validator that marks backups with a verification status for filtering restoration candidates.
 
@@ -124,6 +124,10 @@ function Test-DbaBackupInformation {
                     Value       = $false
                 }
                 Add-Member @splatVerifiedMember
+            } else {
+                # History that an earlier test verified comes back with IsVerified = $true. A backup file that cannot be
+                # read any more would then pass this test, so only this test may set the flag.
+                $bh.IsVerified = $false
             }
             $InternalHistory += $bh
         }
