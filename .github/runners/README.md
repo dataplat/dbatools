@@ -166,9 +166,14 @@ existing policies. This setting does not change the legacy CLI or the janitor.
   when those records disagree. Preserve unallocated machines until a reliable
   inventory and job snapshot identify them as surplus. A run can change status
   during the scan. If a workflow page fails validation, discard all four status
-  listings and retry once after one second, starting with pending runs. A second
-  failure or an incomplete job or runner page stops the pass. The next event or
-  safety timer retries with fresh state.
+  listings. Repeat the full scan after one second and, if necessary, again
+  after three more seconds. Three failed scans or an incomplete job or runner
+  page stop the pass. The next event or safety timer retries with fresh state.
+* When Azure lists no VMs but still reports a positive scale set capacity,
+  wait three seconds before increasing it. Verify the inventory is still
+  empty with no online runners. If nominal capacity fell to zero, request
+  only the quota-limited increase. Keep the original target for unchanged
+  drift and defer on other changes.
 * Check `MAX_RUNNERS` against the combined targets for selected and legacy pools.
   Before cleanup, count each pool’s busy, idle and starting machines. Credit
   an unassigned VM to at most one deficit. A surplus in a different pool
