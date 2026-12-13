@@ -193,8 +193,8 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             # fails on the full or closed pipe, and would never reach the second batch, with or without the command
             # stopping it.
             # Both batches name the table of this context, which no other replay names. By that name the test finds its own
-            # replay file and its own sqlcmd, and never touches those of another replay that runs at the same time, in
-            # this process or in another one of the same user.
+            # replay file and its own sqlcmd, and never removes or stops those of another replay that runs at the same time,
+            # in this process or in another one of the same user.
             $stopEvents = @(
                 [PSCustomObject]@{
                     Name       = "sql_batch_completed"
@@ -208,7 +208,12 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             $stopTempPath = ([System.IO.Path]::GetTempPath()).TrimEnd("\")
             $firstLine = $stopEvents | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle | Select-Object -First 1
             $stopWarn = $WarnVar
-            $stopFilesLeft = @(Get-ChildItem -Path $stopTempPath -Filter "dbatools-replay-*.sql" | Where-Object { Select-String -LiteralPath $PSItem.FullName -Pattern $stopTable -SimpleMatch -Quiet })
+            $splatOwnStopFile = @{
+                Pattern     = $stopTable
+                SimpleMatch = $true
+                Quiet       = $true
+            }
+            $stopFilesLeft = @(Get-ChildItem -Path $stopTempPath -Filter "dbatools-replay-*.sql" | Where-Object { Select-String -LiteralPath $PSItem.FullName @splatOwnStopFile })
             # By now the second batch would have written its row.
             Start-Sleep -Seconds 8
             # The sqlcmd of this replay is the client of the session whose last batch names the table; SQL Server knows the
@@ -308,7 +313,7 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             # The replay file holds the captured statements, so it is removed also when the replay fails, here because the
             # instance does not exist and -EnableException turns the failure into an exception.
             # The batch names a column that no other replay names. By that name the test finds its own replay file, and
-            # never touches the file of another replay that runs at the same time, in this process or in another one.
+            # never removes the file of another replay that runs at the same time, in this process or in another one.
             $cleanupColumn = "dbatoolsci_replay_cleanup_$(Get-Random)"
             $tempPath = ([System.IO.Path]::GetTempPath()).TrimEnd("\")
             $batch = [PSCustomObject]@{
@@ -321,7 +326,12 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             } catch {
                 $replayError = $PSItem
             }
-            $replayFilesLeft = @(Get-ChildItem -Path $tempPath -Filter "dbatools-replay-*.sql" | Where-Object { Select-String -LiteralPath $PSItem.FullName -Pattern $cleanupColumn -SimpleMatch -Quiet })
+            $splatOwnReplayFile = @{
+                Pattern     = $cleanupColumn
+                SimpleMatch = $true
+                Quiet       = $true
+            }
+            $replayFilesLeft = @(Get-ChildItem -Path $tempPath -Filter "dbatools-replay-*.sql" | Where-Object { Select-String -LiteralPath $PSItem.FullName @splatOwnReplayFile })
         }
 
         AfterAll {
