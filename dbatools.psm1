@@ -680,6 +680,7 @@ $script:xplat = @(
         'Remove-DbaXESession',
         'New-DbaXESession',
         'Get-DbaXEStore',
+        'Invoke-DbaXEReplay',
         'Get-DbaDbOrphanUser',
         'Get-DbaOpenTransaction',
         'Get-DbaDbLogShipError',
