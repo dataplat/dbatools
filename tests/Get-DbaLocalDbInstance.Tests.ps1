@@ -16,6 +16,12 @@ Describe $CommandName -Tag UnitTests {
             )
             Compare-Object -ReferenceObject $expectedParameters -DifferenceObject $hasParameters | Should -BeNullOrEmpty
         }
+
+        It "rejects empty filters before listing any instances" {
+            { Get-DbaLocalDbInstance -Name $null } | Should -Throw -ExceptionType ([System.Management.Automation.ParameterBindingException])
+            { Get-DbaLocalDbInstance -Name "" } | Should -Throw -ExceptionType ([System.Management.Automation.ParameterBindingException])
+            { Get-DbaLocalDbInstance -Name @() } | Should -Throw -ExceptionType ([System.Management.Automation.ParameterBindingException])
+        }
     }
 }
 
@@ -107,6 +113,12 @@ Describe $CommandName -Tag IntegrationTests {
 
         It "reports the alias on the owner's instance" {
             (Get-DbaLocalDbInstance -Name $testName).SharedName | Should -Be $shareName
+        }
+
+        It "preserves the shared namespace when selecting an alias directly" {
+            $aliasReport = @(Get-DbaLocalDbInstance -Name ".\$shareName")
+            $aliasReport.Count | Should -Be 1
+            $aliasReport[0].SqlInstance | Should -Be "(localdb)\.\$shareName"
         }
     }
 

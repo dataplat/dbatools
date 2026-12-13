@@ -64,6 +64,7 @@ function Get-DbaLocalDbInstance {
     [CmdletBinding()]
     param (
         [Alias("InstanceName")]
+        [ValidateNotNullOrEmpty()]
         [string[]]$Name,
         [switch]$EnableException
     )
@@ -109,6 +110,12 @@ function Get-DbaLocalDbInstance {
                 }
             }
 
+            # Windows PowerShell cannot parse a one-sided if followed by another hashtable entry.
+            $lastStartTime = $null
+            if ($info.LastStartUtc -gt 0) {
+                $lastStartTime = [datetime]::FromFileTime($info.LastStartUtc)
+            }
+
             # Connect-DbaInstance accepts discovery reports by value, including the (localdb) prefix.
             $report = New-Object Dataplat.Dbatools.Discovery.DbaInstanceReport -Property @{
                 MachineName  = $env:COMPUTERNAME
@@ -124,7 +131,7 @@ function Get-DbaLocalDbInstance {
                 Owner         = $owner
                 SharedName    = $info.SharedName
                 AutoCreated   = $info.IsAutomatic
-                LastStartTime = if ($info.LastStartUtc -gt 0) { [datetime]::FromFileTime($info.LastStartUtc) }
+                LastStartTime = $lastStartTime
                 NamedPipe     = $info.Connection
             }
             $report | Select-DefaultView -Property SqlInstance, State, Version, Owner, SharedName -TypeName LocalDbInstance
