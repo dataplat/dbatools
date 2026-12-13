@@ -99,11 +99,11 @@ The diff must show only new entries and the moved `LastUpdated`. Each entry look
 
 `LastUpdated` moves to the newest release date added, as the hand-made updates do. It must not be in the future, and `Get-DbaBuild.Tests.ps1` fails for everybody once it is older than 45 days.
 
-**Newer than development.** `Update-DbaBuildReference` and `Get-DbaBuild -Update` replace their copy only with an index whose `LastUpdated` is newer. So every change to the index, whoever makes it, must leave `LastUpdated` newer than on `development`, or nobody gets the change. The script does not see to that in three cases: a correction that adds no build, new builds that are not newer than the current `LastUpdated`, and a `LastUpdated` with a time of day, which the script writes back as midnight. Check it after every `-Apply` or hand edit, with `$index` set to the file you changed - `$prIndex` or `$fixIndex` for a pull request of somebody else:
+**Newer than development.** `Update-DbaBuildReference` and `Get-DbaBuild -Update` replace their copy only with an index whose `LastUpdated` is newer. So every change to the index, whoever makes it, must leave `LastUpdated` newer than on `development`, or nobody gets the change. The script does not see to that in three cases: a correction that adds no build, new builds that are not newer than the current `LastUpdated`, and a `LastUpdated` with a time of day, which the script writes back as midnight. Check it after every `-Apply` or hand edit; the second line names the file you changed. The check also reports a `LastUpdated` in the future or older than 45 days:
 
 ```powershell
 $ErrorActionPreference = "Stop"
-$index = "bin/dbatools-buildref-index.json"
+$index = "bin/dbatools-buildref-index.json"    # $prIndex or $fixIndex for a pull request of somebody else
 git fetch origin development
 if ($LASTEXITCODE) { throw "git fetch failed - the check needs the current development" }
 $developmentIndex = git show origin/development:bin/dbatools-buildref-index.json | Out-String
@@ -113,7 +113,7 @@ $new = Get-Date -Date (Get-Content -Path $index -Raw | ConvertFrom-Json).LastUpd
 $wanted = $current.AddMinutes(1)
 $yesterday = (Get-Date).Date.AddDays(-1)
 if ($wanted -lt $yesterday) { $wanted = $yesterday }
-if ($new -le $current -or $new -gt (Get-Date)) { "Set LastUpdated to $($wanted.ToString("yyyy-MM-ddTHH:mm:ss"))" }
+if ($new -le $current -or $new -gt (Get-Date) -or $new -lt (Get-Date).AddDays(-45)) { "Set LastUpdated to $($wanted.ToString("yyyy-MM-ddTHH:mm:ss"))" }
 ```
 
 When it prints a value, set `LastUpdated` to it by hand: the value of `development` plus one minute, or yesterday at midnight when that is later. That is newer than `development`, recent enough for the 45 days, and in the past for every runner. Never the time of day - "LastUpdated is not in the future" in `Get-DbaBuild.Tests.ps1` compares it with the local clock of whoever runs the test, so 14:30 written in Europe fails on a runner in UTC for an hour. A later `-Apply` moves it on to the next release date as usual.
