@@ -84,16 +84,19 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       run-ci: ${{ steps.policy.outputs.run-ci }}
     steps:
-      - name: Apply push CI policy
+      - name: Check whether this run needs Azure workers
         id: policy
         env:
           CI_ACTOR: ${{ inputs.pool_user || github.actor }}
           CI_EVENT: ${{ github.event_name }}
           CI_POOL_USER: ${{ inputs.pool_user }}
+          CI_PR: ${{ github.event.pull_request.number }}
+          CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
           CI_MESSAGE: ${{ github.event.head_commit.message || github.event.pull_request.title || inputs.message }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -114,6 +117,28 @@ jobs:
             if [[ "$message_lower" != *"[do ci]"* ]]; then
               run_ci=false
               echo "::notice::Unmarked potato push is not authorized to acquire Azure runners."
+            fi
+          fi
+          # A PR can merge while waiting behind another build. Only skip the
+          # same PR revision when its full development push is already scheduled.
+          # Keep deliberate reruns and run normally on incomplete evidence.
+          if [ "$CI_EVENT" = "pull_request" ] && [ "$GITHUB_RUN_ATTEMPT" = "1" ]; then
+            if ! merged_sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$CI_PR" \
+              --jq 'select(.merged == true and .head.sha == env.CI_PR_HEAD and .base.ref == "development") | .merge_commit_sha // empty'); then
+              echo "::warning::Could not verify the merge. Keeping the PR run."
+            elif [[ "$merged_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              if ! push_run=$(CI_MERGE_SHA="$merged_sha" gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci-azure.yml/runs" \
+                -f event=push -f branch=development -f head_sha="$merged_sha" \
+                --jq '.workflow_runs[] | select(.event == "push" and .head_branch == "development" and .head_sha == env.CI_MERGE_SHA)
+                  | select(.status == "pending" or .status == "queued" or .status == "in_progress")
+                  | select(.actor.login and .actor.login != "dependabot[bot]")
+                  | select(.head_commit.message and (.head_commit.message | test("\\(do "; "i") | not))
+                  | .html_url // empty'); then
+                echo "::warning::Could not verify development coverage. Keeping the PR run."
+              elif [ -n "$push_run" ]; then
+                run_ci=false
+                echo "::notice::PR merged while waiting. Development run scheduled for this merge: $push_run"
+              fi
             fi
           fi
           # Merges that pile up behind a busy lane would each run the full suite, although

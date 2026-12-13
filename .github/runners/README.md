@@ -108,9 +108,23 @@ existing policies. This setting does not change the legacy CLI or the janitor.
   removal and reading inventory for the next stage. Reclaim nominal capacity
   downward only on a verified empty fleet.
 
+### Rollout and rollback
+
+Merging code does not deploy the Function. Before a pilot, verify the deployed
+source and preserve the current package and settings for rollback. Deploy via
+`deploy-controller.ps1` with the opt-in list empty. Keep a single capacity writer.
+When a pool has drained and scaling has settled, opt it in via the Function app
+setting. Compare the `released pool=` decisions, job start delays, matrix finish
+times and billed hours on machines that never served a job. Check cold retries
+separately. Watch the other pools for queue delays.
+
+To restore the previous policy, remove the pool from the setting after it drains.
+Remove the setting entirely to restore all default policies. A Function app
+settings change can restart the worker. Use the saved package for a code rollback.
+
 ### Reconciliation across hosts
 
-During a host replacement, two hosts have run the same queue concurrently
+Two hosts have run the same queue concurrently
 even at one configured instance and one message per batch. A live pass takes
 a 60-second lease on the empty `fleet-reconcile` container before reading
 demand. It renews every 15 seconds and releases on exit. If another host holds
@@ -127,20 +141,6 @@ for the Function identity, and set `FLEET_LOCK_ACCOUNT` to the account name.
 setting and existing app configuration. A live pass fails closed if it cannot
 acquire the lease. Dry runs do not take a lease. For local verification, run
 `tests/Test-ReconcileLease.ps1` against Azurite as described in its header.
-
-### Rollout and rollback
-
-Merging code does not deploy the Function. Before a pilot, verify the deployed
-source and preserve the current package and settings for rollback. Deploy via
-`deploy-controller.ps1` with the opt-in list empty. Keep a single capacity writer.
-When a pool has drained and scaling has settled, opt it in via the Function app
-setting. Compare the `released pool=` decisions, job start delays, matrix finish
-times and billed hours on machines that never served a job. Check cold retries
-separately. Watch the other pools for queue delays.
-
-To restore the previous policy, remove the pool from the setting after it drains.
-Remove the setting entirely to restore all default policies. A Function app
-settings change can restart the worker. Use the saved package for a code rollback.
 
 ## Security model (public repo + self-hosted)
 
