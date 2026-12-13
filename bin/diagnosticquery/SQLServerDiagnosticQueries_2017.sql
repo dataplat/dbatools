@@ -1,7 +1,7 @@
 
 -- SQL Server 2017 Diagnostic Information Queries
 -- Glenn Berry 
--- Last Modified: November 16, 2026
+-- Last Modified: December 8, 2026
 -- https://glennsqlperformance.com/
 -- https://sqlserverperformance.wordpress.com/
 -- YouTube: https://bit.ly/2PkoAM1 
@@ -116,6 +116,7 @@ SELECT @@SERVERNAME AS [Server Name], @@VERSION AS [SQL Server and OS Version In
 -- 14.0.3550.4		CU31 + GDR							9/8/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2017/general-distribution-release/5122774
 -- 14.0.3560.2		CU31 + GDR						   10/13/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2017/cumulative-update/kb5128496-cu31-gdr-october-2026	
 -- 14.0.3570.2		CU31 + GDR					       11/10/2026	    https://support.microsoft.com/en-us/servicing/sql/sql-server-2017/cumulative-update/kb5132746-cu31-gdr-november-2026
+-- 14.0.3580.5		CU31 + GDR						   12/8/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2017/cumulative-update/kb5136062-cu31-gdr-december-2026
 
 
 -- SQL Server 2017 Azure Connect Pack builds
