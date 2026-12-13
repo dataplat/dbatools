@@ -77,10 +77,11 @@ existing policies. This setting does not change the legacy CLI or the janitor.
   grace. It may pay a cold-start delay on the next release.
 * Match assignments against busy runners. Hold a pool at its observed size
   when those records disagree. Preserve unallocated machines until a reliable
-  inventory and job snapshot identify them as surplus. If a workflow status
-  listing fails validation during the released-job scan, discard it and retry
-  once from page one after a second. A second failure or an incomplete job or
-  runner page stops the pass. The next event or safety timer retries with fresh state.
+  inventory and job snapshot identify them as surplus. A run can change status
+  during the scan. If a workflow page fails validation, discard all four status
+  listings and retry once after one second, starting with pending runs. A second
+  failure or an incomplete job or runner page stops the pass. The next event or
+  safety timer retries with fresh state.
 * Check `MAX_RUNNERS` against the combined targets for selected and legacy pools.
   Before cleanup, count each pool’s busy, idle and starting machines. Credit
   an unassigned VM to at most one deficit. A surplus in a different pool
@@ -172,10 +173,14 @@ pwsh .github/runners/infra.ps1 -ImageId <gallery image id>
 - Budget `dbatools-ci-budget` covers the resource group with monthly spend alerts.
 - Reconcile removes stale offline and never-registered instances. Inspect
   `FLEETSTAT` for VM age, boot and first observed online time. Observations
-  are sampled by the controller and can lag actual startup. FleetCore reports
-  `servedJob=Unknown` when the VM lacks a registration timestamp. Check GitHub
-  job assignments for the runner name during that VM's lifetime before
-  attributing unused compute.
+  are sampled by the controller and can lag actual startup.
+- FleetCore reports `servedJob=True` for a completed assignment matched to the
+  VM's lifetime during the pass. It also infers usage when a tagged runner has
+  disappeared. It reports `False` for a tagged, online, idle runner it successfully
+  deregistered. Other cases are `Unknown`. A spent bootstrap probe alone can
+  mean setup failed. The legacy CLI still reports `False` when the registration
+  timestamp is missing. Treat legacy `False` with `bootMin=unknown` as unknown.
+  Cross-check GitHub assignments against the VM lifetime before counting waste.
 - Reconcile reaps orphaned NICs and instance public IPs every pass (snapshot at the start,
   delete only what was orphaned then and still is), so IP-hours track VM-hours instead of
   outliving them.

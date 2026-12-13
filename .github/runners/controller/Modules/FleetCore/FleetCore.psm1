@@ -163,6 +163,7 @@ function Initialize-FleetContext {
         DryRun                  = $dryRunSetting -eq "true"
         DeletedVms              = New-Object -TypeName "System.Collections.Generic.HashSet[string]" -ArgumentList ([System.StringComparer]::OrdinalIgnoreCase)
         PendingDeletes          = New-Object -TypeName System.Collections.Queue
+        ServedVms               = @{}
         ArmToken                = $null
         ArmTokenExpiry          = [DateTimeOffset]::MinValue
         GitHubToken             = $null
@@ -831,8 +832,14 @@ function Write-FleetVmRemoval {
     }
     # The registration tag can be absent even after a successful job.
     # Keep missing evidence distinct from a runner still registered at removal.
-    $servedJob = if ($Vm.tags -and $Vm.tags.registeredAt) {
-        -not $Runner
+    # A completed assignment from this lifetime survives later inventory reads.
+    # A dry run never confirms deregistration, and offline records can be stale.
+    $servedJob = if ($Vm.created -and $script:Fleet.ServedVms -and $script:Fleet.ServedVms[$Vm.name] -eq $Vm.created) {
+        $true
+    } elseif ($Vm.tags.registeredAt -and -not $Runner) {
+        $true
+    } elseif ($Vm.tags.registeredAt -and $Runner.status -eq "online" -and $Runner.busy -eq $false -and $script:Fleet.DryRun -eq $false) {
+        $false
     } else {
         "Unknown"
     }
@@ -946,6 +953,7 @@ function Get-FleetGitHubItem {
     # A missing page must never look like an empty queue. Refuse moving or
     # truncated listings, including GitHub's 1,000-result filtered search limit.
     $separator = if ($Path.Contains("?")) { "&" } else { "?" }
+    # The page reader uses this invocation's path and query separator.
     $splatListing = @{
         Collection = $Collection
         PageSize   = $PageSize
@@ -961,50 +969,68 @@ function Get-FleetGitHubItem {
 function Read-FleetGitHubListing {
     param($Collection, $PageSize, [scriptblock]$ReadPage)
 
-    foreach ($attempt in 1..2) {
-        $listing = @{
-            Collection = $Collection
-            PageSize   = $PageSize
-            Total      = $null
-            Items      = [ordered]@{}
+    $listing = @{
+        Collection = $Collection
+        PageSize   = $PageSize
+        Total      = $null
+        Items      = [ordered]@{}
+    }
+    $page = 1
+    do {
+        # Transport failures already have their own retry budget.
+        $response = & $ReadPage $page
+        try {
+            Add-FleetGitHubPage -Listing $listing -Response $response
+        } catch [TransientFleetException] {
+            if ($Collection -eq "workflow_runs") {
+                $PSItem.Exception.Data["WorkflowPage"] = "page=$page listed=$($listing.Items.Count) reported=$($response.total_count)"
+            }
+            throw
         }
-        for ($page = 1; ; $page++) {
-            # Transport failures already have their own retry budget.
-            $response = & $ReadPage $page
-            try {
-                Add-FleetGitHubPage -Listing $listing -Response $response
-            } catch [TransientFleetException] {
-                if ($Collection -ne "workflow_runs" -or $attempt -eq 2) {
-                    throw
+        $page++
+    } while ($listing.Items.Count -lt $listing.Total)
+    $listing.Items.Values
+}
+
+function Get-ReleasedCiRun {
+    param([scriptblock]$ReadStatus)
+
+    # Query by status so that retries of old runs outside the most recent 100
+    # builds are visible. A run can change status between reads.
+    foreach ($attempt in 1..2) {
+        $runs = @{}
+        try {
+            foreach ($status in @("pending", "waiting", "queued", "in_progress")) {
+                foreach ($run in & $ReadStatus $status) {
+                    if (-not $run.run_attempt) {
+                        throw (New-TransientFleetException -Message "Missing attempt for run $($run.id)")
+                    }
+                    $runs[[string]$run.id] = $run
                 }
-                # Status counts can change while GitHub builds the response.
-                # Discard every page, including any items added before the error.
-                Write-Warning "$($PSItem.Exception.Message). Retrying workflow runs from page one."
-                Start-Sleep -Seconds 1
-                break
             }
-            if ($listing.Items.Count -eq $listing.Total) {
-                return $listing.Items.Values
+            return $runs.Values
+        } catch [TransientFleetException] {
+            $pageDetail = $PSItem.Exception.Data["WorkflowPage"]
+            if (-not $pageDetail -or $attempt -eq 2) {
+                throw
             }
+            # Status counts can change while GitHub builds the response.
+            # Discard every page, including any items added before the error.
+            # A run could now be queued under a status we read earlier.
+            Write-Warning "$($PSItem.Exception.Message) status=$status $pageDetail. Retrying all workflow statuses."
+            Start-Sleep -Seconds 1
         }
     }
 }
 
 function Get-ReleasedCiJob {
-    # Query by status so that retries of old runs outside the most recent 100
-    # builds are visible. A run can change status between reads.
-    $runs = @{}
     $base = "repos/$($script:Fleet.Repo)/actions"
-    foreach ($status in @("pending", "waiting", "queued", "in_progress")) {
-        $path = "$base/workflows/$($script:Fleet.CiWorkflow)/runs?status=$status"
-        foreach ($run in Get-FleetGitHubItem -Path $path -Collection "workflow_runs") {
-            if (-not $run.run_attempt) {
-                throw (New-TransientFleetException -Message "Missing attempt for run $($run.id)")
-            }
-            $runs[[string]$run.id] = $run
-        }
+    $runs = Get-ReleasedCiRun -ReadStatus {
+        param($Status)
+        $path = "$base/workflows/$($script:Fleet.CiWorkflow)/runs?status=$Status"
+        Get-FleetGitHubItem -Path $path -Collection "workflow_runs"
     }
-    foreach ($run in $runs.Values) {
+    foreach ($run in $runs) {
         $jobPath = "$base/runs/$($run.id)/attempts/$($run.run_attempt)/jobs"
         foreach ($job in Get-FleetGitHubItem -Path $jobPath -Collection "jobs") {
             if ($job.run_id -ne $run.id -or $job.run_attempt -ne $run.run_attempt) {
@@ -1016,7 +1042,7 @@ function Get-ReleasedCiJob {
 }
 
 function Get-FleetPoolPlan {
-    param($Desired, $State, [object[]]$Jobs)
+    param($Desired, $State, [object[]]$Jobs, [hashtable]$ServedVms)
 
     $targets = [ordered]@{}
     foreach ($pool in $Desired.Keys) {
@@ -1054,9 +1080,15 @@ function Get-FleetPoolPlan {
             foreach ($member in $members) {
                 $served = $completed[$member.name]
                 if ($served -and $member.created -and $served.labels -contains "$($script:Fleet.PoolLabelPrefix)$lane" -and
-                    [DateTimeOffset]$served.started_at -ge [DateTimeOffset]$member.created -and
-                    -not (Get-RunnerForVm -State $State -VmName $member.name)) {
-                    $spent[$member.name] = $true
+                    [DateTimeOffset]$served.started_at -ge [DateTimeOffset]$member.created) {
+                    # Usage evidence is for telemetry only. A matching runner
+                    # still prevents the planner from replacing this machine.
+                    if ($null -ne $ServedVms) {
+                        $ServedVms[$member.name] = $member.created
+                    }
+                    if (-not (Get-RunnerForVm -State $State -VmName $member.name)) {
+                        $spent[$member.name] = $true
+                    }
                 }
             }
         }
@@ -1081,9 +1113,10 @@ function Read-FleetPoolPlan {
         }
     }
     $splatPlan = @{
-        Desired = $Desired
-        State   = $State
-        Jobs    = @(Get-ReleasedCiJob)
+        Desired   = $Desired
+        State     = $State
+        Jobs      = @(Get-ReleasedCiJob)
+        ServedVms = $script:Fleet.ServedVms
     }
     Get-FleetPoolPlan @splatPlan
 }
@@ -1797,7 +1830,12 @@ function Register-PoolVms {
         }
         if ($result.Output -match "SPENT-VM") {
             $vm = @($State.Vms | Where-Object name -EQ $result.VmName | Select-Object -First 1)[0]
-            Remove-FleetVm -State $State -Vm $vm -Reason "ephemeral runner already served a job"
+            $splatSpent = @{
+                State  = $State
+                Vm     = $vm
+                Reason = "ephemeral runner already served a job or failed bootstrap"
+            }
+            Remove-FleetVm @splatSpent
         }
     }
     Wait-FleetVmRemoval

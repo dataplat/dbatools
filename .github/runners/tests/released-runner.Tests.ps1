@@ -735,6 +735,15 @@ Describe "Azure operation completion" -Tag UnitTests {
 }
 
 Describe "Fleet removal telemetry" -Tag UnitTests {
+    BeforeEach {
+        InModuleScope FleetCore {
+            $script:Fleet = @{
+                DryRun    = $false
+                ServedVms = @{}
+            }
+        }
+    }
+
     It "distinguishes missing registration evidence from a registered runner" {
         InModuleScope FleetCore {
             $splatReport = @{
@@ -749,12 +758,29 @@ Describe "Fleet removal telemetry" -Tag UnitTests {
             $report = Write-FleetVmRemoval @splatReport 6>&1
             "$report" | Should -Match "servedJob=Unknown reason=pool potatoqualitee"
 
+            $idleRunner = @{
+                name   = "vm-1"
+                status = "online"
+                busy   = $false
+            }
+            $splatReport.Runner = $idleRunner
+            $report = Write-FleetVmRemoval @splatReport 6>&1
+            "$report" | Should -Match "servedJob=Unknown "
+
+            $splatReport.Runner = $null
             $splatReport.Vm.tags.registeredAt = [DateTimeOffset]::UtcNow.AddMinutes(-10).ToString("o")
             $report = Write-FleetVmRemoval @splatReport 6>&1
             "$report" | Should -Match "servedJob=True "
-            $splatReport.Runner = @{ name = "vm-1" }
+            $splatReport.Runner = $idleRunner
             $report = Write-FleetVmRemoval @splatReport 6>&1
             "$report" | Should -Match "servedJob=False "
+            $script:Fleet.DryRun = $true
+            $report = Write-FleetVmRemoval @splatReport 6>&1
+            "$report" | Should -Match "servedJob=Unknown "
+            $script:Fleet.DryRun = $false
+            $splatReport.Runner.status = "offline"
+            $report = Write-FleetVmRemoval @splatReport 6>&1
+            "$report" | Should -Match "servedJob=Unknown "
         }
     }
 }
@@ -773,6 +799,32 @@ Describe "GitHub inventory page validation" -Tag UnitTests {
                 runners     = @(@{ id = 1 })
             }
             Add-FleetGitHubPage -Listing $script:listing -Response $first
+        }
+    }
+
+    It "leaves transport errors outside the workflow listing retry" {
+        InModuleScope FleetCore {
+            $requests = New-Object -TypeName System.Collections.Queue
+            $requests.Enqueue("pending")
+            $read = {
+                param($Status)
+                $null = $requests.Dequeue()
+                throw (New-TransientFleetException -Message "transport exhausted")
+            }
+            { Get-ReleasedCiRun -ReadStatus $read } | Should -Throw "*transport exhausted*"
+        }
+    }
+
+    It "stops at the first incomplete runner page" {
+        InModuleScope FleetCore {
+            $pages = New-Object -TypeName System.Collections.Queue
+            $pages.Enqueue(@{ runners = @(); total_count = 1 })
+            $splatPage = @{
+                Collection = "runners"
+                PageSize   = 100
+                ReadPage   = { $pages.Dequeue() }
+            }
+            { Read-FleetGitHubListing @splatPage } | Should -Throw "*Incomplete runners listing*"
         }
     }
 
@@ -821,36 +873,54 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
         }
     }
 
-    It "discards a short workflow listing and starts over with the complete GitHub response" {
+    It "rescans earlier statuses after a short final listing and discards the first sweep" {
         InModuleScope FleetCore {
             # Ask GitHub itself for a short page. Bound the search to recent
             # successful pushes so the result fits below the API search limit.
             $path = "repos/dataplat/dbatools/actions/workflows/ci-azure.yml/runs?event=push&status=success"
             $recent = Invoke-GhJson -Path "$path&per_page=2" -Operation "read recent CI pushes"
             @($recent.workflow_runs).Count | Should -Be 2
-            $since = ([DateTimeOffset]$recent.workflow_runs[1].created_at).ToString("yyyy-MM-dd")
+            $since = ([DateTimeOffset]$recent.workflow_runs[1].created_at).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ")
             $query = "$path&created=%3E%3D$since"
-            $sizes = New-Object -TypeName System.Collections.Queue
-            $sizes.Enqueue(1)
-            $sizes.Enqueue(100)
-            $splatRead = @{
+            $splatShort = @{
                 Collection = "workflow_runs"
                 PageSize   = 100
                 ReadPage   = {
                     param($Page)
-                    Invoke-GhJson -Path "$query&per_page=$($sizes.Dequeue())&page=$Page" -Operation "read CI pushes"
+                    Invoke-GhJson -Path "$query&per_page=1&page=$Page" -Operation "read CI pushes"
                 }
             }
-            $runs = @(Read-FleetGitHubListing @splatRead)
-            @($runs).Count | Should -BeGreaterOrEqual 2
-            $runs.id | Should -Contain $recent.workflow_runs[0].id
-            $runs.id | Should -Contain $recent.workflow_runs[1].id
-            @($runs.id | Sort-Object -Unique).Count | Should -Be $runs.Count
 
-            $sizes.Enqueue(1)
-            $sizes.Enqueue(1)
-            { Read-FleetGitHubListing @splatRead } | Should -Throw "*Incomplete workflow_runs listing*"
-            $sizes.Count | Should -Be 0
+            # Replay a run moving into queued after we passed that status.
+            # The older run seen only on the abandoned sweep must disappear.
+            $statuses = New-Object -TypeName System.Collections.Queue
+            $readStatus = {
+                param($Status)
+                $statuses.Enqueue($Status)
+                if ($Status -eq "queued") {
+                    if ($statuses.Count -lt 4) {
+                        $recent.workflow_runs[1]
+                    } else {
+                        $recent.workflow_runs[0]
+                    }
+                } elseif ($Status -eq "in_progress" -and $statuses.Count -eq 4) {
+                    Read-FleetGitHubListing @splatShort
+                }
+            }
+            $runs = @(Get-ReleasedCiRun -ReadStatus $readStatus)
+            @($runs).Count | Should -Be 1
+            $runs[0].id | Should -Be $recent.workflow_runs[0].id
+            $sweep = @("pending", "waiting", "queued", "in_progress")
+            $statuses.ToArray() | Should -Be ($sweep + $sweep)
+
+            $statuses.Clear()
+            $alwaysShort = {
+                param($Status)
+                $statuses.Enqueue($Status)
+                Read-FleetGitHubListing @splatShort
+            }
+            { Get-ReleasedCiRun -ReadStatus $alwaysShort } | Should -Throw "*Incomplete workflow_runs listing*"
+            $statuses.ToArray() | Should -Be @("pending", "pending")
         }
     }
 
@@ -875,6 +945,18 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
             }
             $jobs.Count | Should -BeGreaterThan $splatPages.PageSize
             $matrix.Count | Should -BeGreaterThan 1
+            $pageRequests = New-Object -TypeName System.Collections.Queue
+            $shortJobs = @{
+                Collection = "jobs"
+                PageSize   = 100
+                ReadPage   = {
+                    param($Page)
+                    $pageRequests.Enqueue($Page)
+                    Invoke-GhJson -Path "${path}?per_page=1&page=$Page" -Operation "read one job"
+                }
+            }
+            { Read-FleetGitHubListing @shortJobs } | Should -Throw "*Incomplete jobs listing*"
+            $pageRequests.Count | Should -Be 1
             $pool = Get-CiRunLane -Run $run -Maintainers $script:Fleet.Maintainers
             $cap = if ($pool -eq "community") { 5 } else { 10 }
             $splatReplay = @{
@@ -895,7 +977,7 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
                 Vms     = @(
                     @{
                         name    = $served.runner_name
-                        created = ([DateTimeOffset]$served.started_at).AddMinutes(-1)
+                        created = ([DateTimeOffset]$served.started_at).AddMinutes(-1).ToString("o")
                         tags    = @{ runnerPool = $pool }
                     }
                 )
@@ -912,7 +994,23 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
             }
             $report = Write-FleetVmRemoval @splatRemoval 6>&1
             "$report" | Should -Match "servedJob=Unknown "
+            $script:Fleet.ServedVms = @{}
+            $splatReplay.ServedVms = $script:Fleet.ServedVms
+            $splatRemoval.Runner = @{ name = $served.runner_name; status = "offline"; busy = $false }
+            $splatReplay.State.Runners = @($splatRemoval.Runner)
+            $registered = Get-FleetPoolPlan @splatReplay
+            $registered.Spent.Count | Should -Be 0
+            $report = Write-FleetVmRemoval @splatRemoval 6>&1
+            "$report" | Should -Match "servedJob=True "
+            $splatRemoval.Runner = $null
+            $splatReplay.State.Runners = @()
             $waiting = Get-FleetPoolPlan @splatReplay
+            $report = Write-FleetVmRemoval @splatRemoval 6>&1
+            "$report" | Should -Match "servedJob=True "
+            $splatRemoval.Vm.created = ([DateTimeOffset]$served.started_at).AddMinutes(1).ToString("o")
+            $report = Write-FleetVmRemoval @splatRemoval 6>&1
+            "$report" | Should -Match "servedJob=Unknown "
+            $splatRemoval.Vm.created = ([DateTimeOffset]$served.started_at).AddMinutes(-1).ToString("o")
             $waiting.Desired[$pool] | Should -Be 1
             $allocation = Get-UnallocatedVmPlan -State $splatReplay.State -Plan $waiting
             $inventory = @{
