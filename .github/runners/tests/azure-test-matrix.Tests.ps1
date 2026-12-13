@@ -1,0 +1,266 @@
+#Requires -Module @{ ModuleName="Pester"; ModuleVersion="5.0" }
+param(
+    $ModuleName  = "dbatools",
+    $CommandName = "New-AzureTestMatrix",
+    $PSDefaultParameterValues = $TestConfig.Defaults
+)
+
+Describe $CommandName {
+    BeforeAll {
+        . "$PSScriptRoot/../azure-test-matrix.ps1"
+        $root = (Resolve-Path "$PSScriptRoot/../../..").Path
+        . "$root/tests/appveyor.common.ps1"
+        $originalPlan = $env:DBATOOLS_USE_TEST_PLAN
+        $originalFiles = $env:DBATOOLS_TEST_FILES
+
+        # Use a real local Git history, including on shallow CI checkouts.
+        # Only the diff varies. Discovery reads the repository's actual tests.
+        $repo = Join-Path $TestDrive "matrix"
+        git init -q $repo
+        git -C $repo config core.autocrlf false
+        git -C $repo config user.name "CI"
+        git -C $repo config user.email "ci@example.invalid"
+        foreach ($folder in @("tests", "public", "private")) {
+            Copy-Item -Path "$root/$folder" -Destination $repo -Recurse
+        }
+        git -C $repo add --all
+        git -C $repo commit -q -m "Baseline"
+        if ($LASTEXITCODE) {
+            throw "Could not commit test checkout."
+        }
+
+        function Get-PlanForChange {
+            param([string[]]$Paths)
+            $base = git -C $repo rev-parse HEAD
+            foreach ($path in $Paths) {
+                Add-Content -LiteralPath (Join-Path $repo $path) -Value " "
+            }
+            git -C $repo add --all
+            git -C $repo commit -q -m "Exercise changed files"
+            if ($LASTEXITCODE) {
+                throw "Could not commit test change."
+            }
+            $splatPlan = @{
+                ModuleBase = $repo
+                BaseSha    = $base
+                HeadSha    = git -C $repo rev-parse HEAD
+            }
+            $matrix = New-AzureTestMatrix @splatPlan
+            $matrix | ConvertTo-Json -Depth 5 -Compress | ConvertFrom-Json
+        }
+    }
+
+    AfterEach {
+        $env:DBATOOLS_USE_TEST_PLAN = $originalPlan
+        $env:DBATOOLS_TEST_FILES = $originalFiles
+    }
+
+    It "retains all ten parallel workers and the SSPI job for development and dispatch" {
+        $matrix = New-AzureTestMatrix -ModuleBase $repo
+        $matrix.include.Count | Should -Be 10
+        $matrix.include.part | Where-Object { $PSItem } | Should -Be @("1/5", "2/5", "3/5", "4/5", "5/5")
+        @($matrix.include | Where-Object sspi).Count | Should -Be 1
+        $matrix.include[0].sspi | Should -BeTrue
+        $matrix.include[0].files | Should -BeNullOrEmpty
+    }
+
+    It "runs full and scoped MULTI with a blank PR number and stale base in <shell>" -ForEach @(
+        @{ shell = "pwsh"; prNumber = "" }
+        if ($env:OS -eq "Windows_NT") {
+            @{ shell = "powershell.exe"; prNumber = " " }
+        }
+    ) {
+        $matrix = New-AzureTestMatrix -ModuleBase $repo
+        $row = $matrix.include | Where-Object scenario -EQ "MULTI"
+        git -C $repo update-ref refs/remotes/origin/development HEAD
+        if ($LASTEXITCODE) {
+            throw "Could not set the image's tracking ref."
+        }
+        $null = Get-PlanForChange -Paths "tests/dbatools.Tests.ps1"
+        git -C $repo diff --name-only origin/development...HEAD | Should -Be "tests/dbatools.Tests.ps1"
+
+        # Windows PowerShell can drop an empty environment variable. Use one
+        # space there so the old null-only guard would still trigger PR mode.
+        $worker = {
+            $ErrorActionPreference = "Stop"
+            if ($PSVersionTable.PSVersion -ge [version]"7.5") {
+                $env:APPVEYOR_PULL_REQUEST_NUMBER = ""
+            }
+            $expectedValue = if ($PSVersionTable.PSEdition -eq "Desktop") { " " } else { "" }
+            if ($null -eq $env:APPVEYOR_PULL_REQUEST_NUMBER -or $env:APPVEYOR_PULL_REQUEST_NUMBER -ne $expectedValue) {
+                throw "The worker did not receive the expected blank PR number."
+            }
+            . ./tests/appveyor.common.ps1
+            $env:APPVEYOR_REPO_COMMIT_MESSAGE_EXTENDED = $null
+            $env:APPVEYOR_REPO_COMMIT_MESSAGE = "Full-suite validation run"
+            (Get-TestsForBuildScenario -ModuleBase $PWD.Path -Silent).Name
+            $env:APPVEYOR_REPO_COMMIT_MESSAGE = "(do =Connect-DbaInstance)"
+            (Get-TestsForBuildScenario -ModuleBase $PWD.Path -Silent).Name | ForEach-Object { "scoped: $PSItem" }
+
+            # A real legacy PR should still pick up the one changed test.
+            $env:APPVEYOR_PULL_REQUEST_NUMBER = "42"
+            $env:SCENARIO = "default"
+            $env:APPVEYOR_REPO_COMMIT_MESSAGE = "Full-suite validation run"
+            (Get-TestsForBuildScenario -ModuleBase $PWD.Path -Silent).Name | ForEach-Object { "PR: $PSItem" }
+        }
+        $scriptPath = Join-Path $TestDrive "select-worker.ps1"
+        Set-Content -LiteralPath $scriptPath -Value $worker.ToString()
+        $start = New-Object -TypeName System.Diagnostics.ProcessStartInfo
+        $start.FileName = $shell
+        $start.WorkingDirectory = $repo
+        $start.UseShellExecute = $false
+        $start.RedirectStandardOutput = $true
+        $start.ArgumentList.Add("-NoProfile")
+        $start.ArgumentList.Add("-NonInteractive")
+        $start.ArgumentList.Add("-File")
+        $start.ArgumentList.Add($scriptPath)
+        $start.Environment["APPVEYOR_PULL_REQUEST_NUMBER"] = $prNumber
+        $start.Environment["APPVEYOR_REPO_BRANCH"] = "development"
+        $start.Environment["DBATOOLS_USE_TEST_PLAN"] = "false"
+        $start.Environment["SCENARIO"] = $row.scenario
+        $start.Environment["PART"] = ""
+        $process = [System.Diagnostics.Process]::Start($start)
+        try {
+            $output = $process.StandardOutput.ReadToEnd().Trim() -split "\r?\n"
+            $process.WaitForExit()
+            $process.ExitCode | Should -Be 0
+        } finally {
+            $process.Dispose()
+        }
+
+        . "$repo/tests/pester.groups.ps1"
+        $enabled = Get-ChildItem -File -Path "$repo/tests/*.Tests.ps1" | Where-Object {
+            $PSItem.Name.Split(".")[0] -notin ($TestsRunGroups.disabled + $TestsRunGroups.appveyor_disabled)
+        }
+        $expected = Get-TestsForScenario -Scenario MULTI -AllTests $enabled
+        $output | Where-Object { $PSItem -like "scoped:*" } | Should -Be "scoped: Connect-DbaInstance.Tests.ps1"
+        $output | Where-Object { $PSItem -like "PR:*" } | Should -Be "PR: dbatools.Tests.ps1"
+        $output | Where-Object { $PSItem -notmatch ":" } | Sort-Object | Should -Be @($expected.Name | Sort-Object)
+    }
+
+    It "covers the certificate commands, dependent restart tests and default tests exactly once" {
+        $paths = @(
+            "public/Add-DbaComputerCertificate.ps1"
+            "public/Backup-DbaComputerCertificate.ps1"
+            "public/Get-DbaComputerCertificate.ps1"
+            "public/New-DbaComputerCertificate.ps1"
+            "tests/Add-DbaComputerCertificate.Tests.ps1"
+            "tests/Backup-DbaComputerCertificate.Tests.ps1"
+        )
+        $matrix = Get-PlanForChange -Paths $paths
+        $matrix.include.scenario | Should -Be @("SINGLE", "RESTART", "default")
+        @($matrix.include | Where-Object sspi).Count | Should -Be 0
+        $expected = @{
+            SINGLE  = @("Add-DbaComputerCertificate", "Get-DbaComputerCertificate", "New-DbaComputerCertificate")
+            RESTART = @("Set-DbaNetworkCertificate", "Update-DbaServiceAccount")
+            default = @("Backup-DbaComputerCertificate", "dbatools", "Test-DbaComputerCertificateExpiration")
+        }
+
+        # Each worker only receives its own matrix entry, including on retry.
+        $env:DBATOOLS_USE_TEST_PLAN = "true"
+        foreach ($row in $matrix.include) {
+            $env:DBATOOLS_TEST_FILES = $row.files
+            $prep = @(Get-TestsForBuildScenario -ModuleBase $repo -Silent)
+            $pesterFiles = @(Get-TestsForBuildScenario -ModuleBase $repo)
+            $prep.FullName | Should -Be $pesterFiles.FullName
+            $prep.Name | Sort-Object | Should -Be @($expected[$row.scenario] | ForEach-Object { "$PSItem.Tests.ps1" })
+        }
+    }
+
+    It "plans one default worker for a change to the general test alone" {
+        $matrix = Get-PlanForChange -Paths "tests/dbatools.Tests.ps1"
+        $matrix.include.Count | Should -Be 1
+        $matrix.include[0].scenario | Should -Be "default"
+        $matrix.include[0].files | Should -Be "dbatools.Tests.ps1"
+    }
+
+    It "loads a retry's files in a fresh worker process, using Windows PowerShell on Windows" {
+        $env:DBATOOLS_USE_TEST_PLAN = "true"
+        $env:DBATOOLS_TEST_FILES = "Get-DbaComputerCertificate.Tests.ps1|New-DbaComputerCertificate.Tests.ps1"
+        $shell = if ($env:OS -eq "Windows_NT") { "powershell.exe" } else { "pwsh" }
+        $worker = {
+            $ErrorActionPreference = "Stop"
+            . ./tests/appveyor.common.ps1
+            $files = Get-TestsForBuildScenario -ModuleBase $PWD.Path
+            Get-ChildItem -File -Path $files | ForEach-Object Name
+        }
+        Push-Location $repo
+        try {
+            $actual = & $shell -NoProfile -NonInteractive -Command $worker.ToString()
+            $LASTEXITCODE | Should -Be 0
+            $actual | Should -Be @($env:DBATOOLS_TEST_FILES -split "\|")
+        } finally {
+            Pop-Location
+        }
+    }
+
+    It "uses full coverage on a mixed change to shared CI code without losing or repeating any file" {
+        $matrix = Get-PlanForChange -Paths @("tests/appveyor.common.ps1", "public/Get-DbaBuild.ps1")
+        $matrix.include.Count | Should -Be 10
+        @($matrix.include | Where-Object sspi).Count | Should -Be 1
+        $env:DBATOOLS_USE_TEST_PLAN = "true"
+        $actual = foreach ($row in $matrix.include) {
+            $env:DBATOOLS_TEST_FILES = $row.files
+            Get-TestsForBuildScenario -ModuleBase $repo
+        }
+        . "$repo/tests/pester.groups.ps1"
+        $enabled = Get-ChildItem -File -Path "$repo/tests/*.Tests.ps1" | Where-Object {
+            $PSItem.Name.Split(".")[0] -notin ($TestsRunGroups.disabled + $TestsRunGroups.appveyor_disabled)
+        }
+        $actual.Name | Sort-Object | Should -Be @($enabled.Name | Sort-Object)
+        foreach ($scenario in @("SINGLE", "MULTI", "COPY", "HADR", "RESTART")) {
+            $expected = Get-TestsForScenario -Scenario $scenario -AllTests $enabled
+            $rows = $matrix.include | Where-Object scenario -EQ $scenario
+            $rows.files -split "\|" | Sort-Object | Should -Be @($expected.Name | Sort-Object)
+        }
+    }
+
+    It "keeps a change to the Windows SSPI test scoped and runs its PowerShell 7 check once" {
+        $matrix = Get-PlanForChange -Paths "tests/Connect-DbaInstance.WindowsSspi.Tests.ps1"
+        $matrix.include.scenario | Should -Be @("SINGLE", "default")
+        $matrix.include[0].files | Should -Be "Connect-DbaInstance.WindowsSspi.Tests.ps1"
+        $matrix.include[0].sspi | Should -BeTrue
+        $matrix.include[1].sspi | Should -BeFalse
+    }
+
+    It "finds a private helper called with parentheses alongside an unrelated test" {
+        $matrix = Get-PlanForChange -Paths @("private/functions/ConvertTo-JsDate.ps1", "tests/dbatools.Tests.ps1")
+        $files = $matrix.include.files -split "\|"
+        $files | Should -Contain "ConvertTo-DbaTimeline.Tests.ps1"
+        $files | Should -Contain "dbatools.Tests.ps1"
+        $matrix.include.Count | Should -BeLessThan 10
+    }
+
+    It "does not let a known test mask an unmapped change" {
+        $matrix = Get-PlanForChange -Paths @("private/functions/Unmapped-Helper.ps1", "tests/dbatools.Tests.ps1")
+        $matrix.include.Count | Should -Be 10
+    }
+
+    It "returns full coverage and a successful native status if the base commit is unavailable" {
+        $splatMissing = @{
+            ModuleBase = $repo
+            BaseSha    = "0" * 40
+            HeadSha    = git -C $repo rev-parse HEAD
+        }
+        $matrix = New-AzureTestMatrix @splatMissing 2>$null
+        $LASTEXITCODE | Should -Be 0
+        $matrix.include.Count | Should -Be 10
+    }
+
+    It "rejects a stale head instead of running tests against a different checkout" {
+        $splatStale = @{
+            ModuleBase = $repo
+            BaseSha    = git -C $repo rev-parse HEAD
+            HeadSha    = git -C $repo rev-parse HEAD~1
+        }
+        { New-AzureTestMatrix @splatStale } | Should -Throw "*checked-out head*"
+    }
+
+    It "fails an empty, missing, duplicate or invalid file assignment" {
+        $env:DBATOOLS_USE_TEST_PLAN = "true"
+        foreach ($value in @("", "missing.Tests.ps1", "dbatools.Tests.ps1|dbatools.Tests.ps1", "../dbatools.Tests.ps1")) {
+            $env:DBATOOLS_TEST_FILES = $value
+            { Get-TestsForBuildScenario -ModuleBase $repo -Silent } | Should -Throw
+        }
+    }
+}
