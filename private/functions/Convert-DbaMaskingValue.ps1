@@ -69,7 +69,16 @@ function Convert-DbaMaskingValue {
     )
 
     begin {
-        if (-not $Nullable -and -not $Value) {
+        # A 0 and a false are values. They used to count as no value, as they do in an if: they were written as
+        # NULL, and refused for a column that takes no NULL. No value is nothing at all, a single NULL or a
+        # single empty text.
+        $valueList = @($Value)
+        $hasNoValue = $valueList.Count -eq 0
+        if ($valueList.Count -eq 1) {
+            $hasNoValue = $null -eq $valueList[0] -or $valueList[0] -is [System.DBNull] -or ($valueList[0] -is [string] -and $valueList[0].Length -eq 0)
+        }
+
+        if (-not $Nullable -and $hasNoValue) {
             # No -Continue on these guards: the begin block has no enclosing loop, so the continue
             # would escape the function and eat an iteration of whatever loop the caller runs in.
             # Invoke-DbaDbDataMasking calls this with EnableException, so there it throws instead.
@@ -102,10 +111,10 @@ function Convert-DbaMaskingValue {
             [string]$newValue = $null
             [string]$errorMessage = $null
 
-            if ($null -eq $item -or -not $item) {
+            if ($null -eq $item -or $item -is [System.DBNull] -or ($item -is [string] -and $item.Length -eq 0)) {
                 $originalValue = '$null'
                 $newValue = "NULL"
-            } elseif ($item -eq '') {
+            } elseif ($item -is [string] -and $item -eq "") {
                 $originalValue = ''
 
                 if ($Nullable) {
@@ -116,7 +125,10 @@ function Convert-DbaMaskingValue {
             } else {
                 switch ($DataType.ToLower()) {
                     { $_ -in 'bit', 'bool' } {
-                        if ($item -match "^[01]$") {
+                        if ($item -is [bool]) {
+                            # A false is not equal to the text "false" below: next to a false, every text counts as true
+                            $newValue = "$([int]$item)"
+                        } elseif ($item -match "^[01]$") {
                             $newValue = "$item"
                         } elseif ($item -eq "true") {
                             $newValue = "1"

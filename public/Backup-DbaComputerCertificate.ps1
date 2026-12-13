@@ -12,7 +12,7 @@ function Backup-DbaComputerCertificate {
 
     .PARAMETER Path
         Specifies the target directory where certificate files will be saved with auto-generated filenames.
-        Files are named using the pattern: ComputerName-Thumbprint.cer for easy identification during recovery.
+        Files are named ComputerName-Thumbprint.pfx for Pfx and Pkcs12, or ComputerName-Thumbprint.cer otherwise.
 
     .PARAMETER FilePath
         Specifies the exact file path and name for the exported certificate.
@@ -24,7 +24,11 @@ function Backup-DbaComputerCertificate {
 
     .PARAMETER SecurePassword
         Provides password protection for certificate exports, required when exporting private keys with Pfx format.
-        Essential for securing certificate backups that contain private keys used for SQL Server TLS encryption.
+        Pfx and Pkcs12 require a nonempty password and an exportable private key. The default Cert format only saves the public certificate.
+
+    .PARAMETER Credential
+        Credentials to reopen the source store over PowerShell remoting for Pfx or Pkcs12.
+        If Get-DbaComputerCertificate used alternate credentials, pass them here as well.
 
     .PARAMETER EnableException
         By default, when something goes wrong we try to catch it, interpret it and give you a friendly warning message.
@@ -67,6 +71,12 @@ function Backup-DbaComputerCertificate {
         PS C:\> Get-DbaComputerCertificate -Thumbprint 29C469578D6C6211076A09CEE5C5797EEA0C2713 | Backup-DbaComputerCertificate -FilePath C:\temp\29C469578D6C6211076A09CEE5C5797EEA0C2713.cer
 
         Backs up certificate with the thumbprint 29C469578D6C6211076A09CEE5C5797EEA0C2713 to the temp directory.
+
+    .EXAMPLE
+        PS C:\> $password = Read-Host "PFX password" -AsSecureString
+        PS C:\> Get-DbaComputerCertificate -ComputerName sql01 -Thumbprint $thumbprint | Backup-DbaComputerCertificate -Type Pfx -SecurePassword $password -Path C:\Backups
+
+        Exports the certificate and its private key on sql01 and writes the password-protected PFX on the computer running this command.
     #>
     [CmdletBinding()]
     param (
@@ -78,16 +88,45 @@ function Backup-DbaComputerCertificate {
         [string]$FilePath,
         [ValidateSet("Authenticode", "Cert", "Pfx", "Pkcs12", "Pkcs7", "SerializedCert")]
         [string]$Type = "Cert",
-        [switch]$EnableException
+        [switch]$EnableException,
+        [PSCredential]$Credential
     )
     process {
         foreach ($cert in $InputObject) {
-            if ((Test-Bound -Parameter FilePath -Not)) {
-                $FilePath = "$Path\$($cert.ComputerName)-$($cert.Thumbprint).cer"
+            $isPfx = $Type -in "Pfx", "Pkcs12"
+            $targetPath = $FilePath
+            if (-not $targetPath) {
+                $extension = if ($isPfx) { "pfx" } else { "cer" }
+                $targetPath = Join-Path $Path "$($cert.ComputerName)-$($cert.Thumbprint).$extension"
             }
-            $certfromraw = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($cert.RawData, $SecurePassword)
-            [io.file]::WriteAllBytes($FilePath, $certfromraw.Export($Type))
-            Get-ChildItem $FilePath
+            try {
+                if ($isPfx) {
+                    $splatExport = @{
+                        Certificate    = $cert
+                        SecurePassword = $SecurePassword
+                        Credential     = $Credential
+                    }
+                    $data = Export-ComputerCertificate @splatExport
+                } else {
+                    $publicCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList @(, $cert.RawData)
+                    try {
+                        $data = $publicCert.Export($Type)
+                    } finally {
+                        $publicCert.Reset()
+                    }
+                }
+                $file = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($targetPath)
+                [System.IO.File]::WriteAllBytes($file, $data)
+                Get-Item -LiteralPath $file -ErrorAction Stop
+            } catch {
+                $splatFailure = @{
+                    Message     = "Could not back up certificate $($cert.Thumbprint) to $targetPath"
+                    ErrorRecord = $PSItem
+                    Target      = $targetPath
+                    Continue    = $true
+                }
+                Stop-Function @splatFailure
+            }
         }
     }
 }

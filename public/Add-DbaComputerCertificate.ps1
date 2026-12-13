@@ -17,13 +17,20 @@ function Add-DbaComputerCertificate {
     .PARAMETER Credential
         Allows you to login to $ComputerName using alternative credentials.
 
+    .PARAMETER SourceCredential
+        Credentials to reopen the source store when copying an existing certificate from Get-DbaComputerCertificate.
+        If Get-DbaComputerCertificate used alternate credentials, pass them here as well. Credential applies to the destination.
+
     .PARAMETER SecurePassword
         The password for encrypted certificate files (.pfx files with private keys). Required when importing password-protected certificates.
-        Use this when installing SSL certificates or Service Broker certificates that were exported with password protection.
+        Also required when copying a private key from a Get-DbaComputerCertificate store entry. The PFX stays in memory.
 
     .PARAMETER Certificate
         A certificate object from the pipeline or PowerShell variable. Accepts X509Certificate2 objects from Get-ChildItem Cert:\ or other certificate commands.
-        Use this when you already have certificate objects loaded in memory rather than reading from disk files.
+        Also accepts Get-DbaComputerCertificate output. The command reopens the source store by thumbprint to export the private key,
+        then installs the same certificate on each destination. The source certificate and key stay in place.
+        A private key must be exportable. A certificate without a private key is copied as a public certificate.
+        When the destination is the source store, the command leaves the existing entry alone.
 
     .PARAMETER Path
         The local file path to the certificate file (.cer, .crt, .pfx, .p12). The file must be accessible from the machine running the command.
@@ -96,6 +103,9 @@ function Add-DbaComputerCertificate {
         - Issuer: The distinguished name of the certificate issuer (certification authority)
 
         Additional properties available on the X509Certificate2 object:
+        - ComputerName: Destination computer name
+        - Store: Destination store location
+        - Folder: Destination folder within the store
         - Archived: Boolean indicating if the certificate is marked as archived in the store
         - Extensions: Collection of X.509 extensions (key usage, extended key usage, etc.)
         - HasPrivateKey: Boolean indicating if the certificate in the store has a private key, also for remote computers
@@ -115,9 +125,10 @@ function Add-DbaComputerCertificate {
         Adds the local C:\temp\cert.cer to the remote server Server1 in LocalMachine\My (Personal).
 
     .EXAMPLE
-        PS C:\> Add-DbaComputerCertificate -Path C:\temp\cert.cer
+        PS C:\> $password = Read-Host "Transfer password" -AsSecureString
+        PS C:\> Get-DbaComputerCertificate -ComputerName sql01 -Thumbprint $thumbprint | Add-DbaComputerCertificate -ComputerName sql02, sql03 -SecurePassword $password
 
-        Adds the local C:\temp\cert.cer to the local computer's LocalMachine\My (Personal) certificate store.
+        Copies an installed certificate and its exportable private key from sql01 to sql02 and sql03 without creating a PFX file.
 
     .EXAMPLE
         PS C:\> Add-DbaComputerCertificate -Path C:\temp\cert.cer
@@ -144,40 +155,17 @@ function Add-DbaComputerCertificate {
         [Alias("Password")]
         [SecureString]$SecurePassword,
         [parameter(ValueFromPipeline)]
-        [System.Security.Cryptography.X509Certificates.X509Certificate2[]]$Certificate,
+        [object[]]$Certificate,
         [string]$Path,
         [string]$Store = "LocalMachine",
         [string]$Folder = "My",
         [ValidateSet("EphemeralKeySet", "Exportable", "PersistKeySet", "UserProtected", "NonExportable")]
         [string[]]$Flag = @("Exportable", "PersistKeySet"),
-        [switch]$EnableException
+        [switch]$EnableException,
+        [PSCredential]$SourceCredential
     )
     begin {
-        if ("NonExportable" -in $Flag) {
-            $flags = ($Flag | Where-Object { $PSItem -ne "Exportable" -and $PSItem -ne "NonExportable" } ) -join ","
-
-            # Ensure the correct store is used
-            if (-not $flags) {
-                if ($Store -eq "LocalMachine") {
-                    $flags = "MachineKeySet"
-                } else {
-                    $flags = "UserKeySet"
-                }
-            } else {
-                if ($Store -eq "LocalMachine") {
-                    $flags += ",MachineKeySet"
-                } else {
-                    $flags += ",UserKeySet"
-                }
-            }
-        } else {
-            $flags = $Flag -join ","
-        }
-
-        Write-Message -Level Verbose -Message "Flags: $flags"
-
         # Track if we're dealing with a certificate collection from a file
-        $isCollection = $false
         $collectionData = $null
 
         if ($Path) {
@@ -214,13 +202,14 @@ function Add-DbaComputerCertificate {
                     # PersistKeySet every import of a PFX left a copy of its private key in a key store of this computer.
                     $null = $certCollection.Import($fileBytes, $plainPassword, "Exportable")
 
+                    # Export requires plain text password
                     # Export the entire collection as a single PFX to preserve the chain
                     # This re-exports with the password, creating a fresh encrypted byte array that can be passed to remote
                     $collectionData = $certCollection.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::PFX, $plainPassword)
-                    $isCollection = $true
 
                     # Still set $Certificate so the process block knows we have something to process
-                    $Certificate = @($certCollection)
+                    # If we have a collection from a file, import it as a single unit to preserve the chain
+                    $Certificate = , $certCollection
                 } finally {
                     # Always clean up the plain text password from memory
                     if ($ptr -ne [IntPtr]::Zero) {
@@ -259,45 +248,15 @@ function Add-DbaComputerCertificate {
             }
         }
 
-        #region Remoting Script
-        $scriptBlock = {
-            param (
-                $CertificateData,
-                [string]$PlainPassword,
-                $Store,
-                $Folder,
-                $flags
-            )
-
-            # Use X509Certificate2Collection to import the full certificate chain
-            $certCollection = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
-            Write-Verbose -Message "Importing certificate chain to $Folder\$Store using flags: $flags"
-            $certCollection.Import($CertificateData, $PlainPassword, $flags)
-
-            $tempStore = New-Object System.Security.Cryptography.X509Certificates.X509Store($Folder, $Store)
-            $tempStore.Open("ReadWrite")
-
-            # Import all certificates in the chain
-            $importedCerts = @()
-            foreach ($cert in $certCollection) {
-                $tempStore.Add($cert)
-                $importedCerts += $cert.Thumbprint
-                Write-Verbose -Message "Imported certificate: $($cert.Subject) (Thumbprint: $($cert.Thumbprint))"
-            }
-
-            $tempStore.Close()
-
-            Write-Verbose -Message "Searching Cert:\$Store\$Folder for imported certificates"
-            foreach ($storeCert in (Get-ChildItem "Cert:\$Store\$Folder" -Recurse | Where-Object { $_.Thumbprint -in $importedCerts })) {
-                # HasPrivateKey and FriendlyName belong to the store entry and are lost when the certificate goes back through a
-                # WinRM session. The serializer drops a note property that has the name of a property of the certificate, so
-                # they travel as HasKey and FriendlyNameValue.
-                Add-Member -Force -InputObject $storeCert -NotePropertyName HasKey -NotePropertyValue $storeCert.HasPrivateKey
-                Add-Member -Force -InputObject $storeCert -NotePropertyName FriendlyNameValue -NotePropertyValue $storeCert.FriendlyName
-                $storeCert
-            }
+        $splatImport = @{
+            Credential     = $Credential
+            SecurePassword = $SecurePassword
+            Store          = $Store
+            Folder         = $Folder
+            Flag           = $Flag
         }
-        #endregion Remoting Script
+        # The identity of each destination, asked once per computer
+        $destinationIdentities = @{ }
     }
     process {
         if (Test-FunctionInterrupt) { return }
@@ -307,63 +266,113 @@ function Add-DbaComputerCertificate {
             return
         }
 
-        # Convert SecureString to plain text for passing to remote scriptblock
-        # (PowerShell remoting encrypts the connection, so this is safe)
-        $plainPassword = $null
-        $ptr = [IntPtr]::Zero
+        # Handle individual certificates from pipeline
+        :nextCertificate foreach ($cert in $Certificate) {
+            $certData = $collectionData
+            if (-not $collectionData -and (-not $cert.RawData -or -not $cert.Thumbprint -or $cert.HasPrivateKey -isnot [bool])) {
+                Stop-Function -Message "Provide an X509Certificate2 or a certificate from Get-DbaComputerCertificate." -Continue
+            }
 
-        if ($SecurePassword) {
-            $ptr = [System.Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($SecurePassword)
-            $plainPassword = [System.Runtime.InteropServices.Marshal]::PtrToStringUni($ptr)
-        }
-
-        try {
-            # If we have a collection from a file, import it as a single unit to preserve the chain
-            if ($isCollection -and $collectionData) {
-                foreach ($computer in $ComputerName) {
-                    if ($PSCmdlet.ShouldProcess("$computer", "Attempting to import cert collection")) {
-                        if ("UserProtected" -in $Flag -and -not $computer.IsLocalHost) {
-                            Stop-Function -Message "UserProtected flag is only valid for localhost because it causes a prompt, skipping for $computer" -Continue
-                        }
-                        try {
-                            Invoke-Command2 -ComputerName $computer -Credential $Credential -ArgumentList $collectionData, $plainPassword, $Store, $Folder, $flags -ScriptBlock $scriptBlock -ErrorAction Stop |
-                                Restore-StoreEntryProperty |
-                                Select-DefaultView -Property FriendlyName, DnsNameList, Thumbprint, NotBefore, NotAfter, Subject, Issuer
-                        } catch {
-                            Stop-Function -Message "Failure" -ErrorRecord $_ -Target $computer -Continue
-                        }
-                    }
-                }
-            } else {
-                # Handle individual certificates from pipeline
-                foreach ($cert in $Certificate) {
-                    try {
-                        # Export requires plain text password
-                        $certData = $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::PFX, $plainPassword)
-                    } catch {
-                        Stop-Function -Message "Can't export certificate" -ErrorRecord $_ -Continue
-                    }
-
-                    foreach ($computer in $ComputerName) {
-                        if ($PSCmdlet.ShouldProcess("$computer", "Attempting to import cert")) {
-                            if ("UserProtected" -in $Flag -and -not $computer.IsLocalHost) {
-                                Stop-Function -Message "UserProtected flag is only valid for localhost because it causes a prompt, skipping for $computer" -Continue
-                            }
-                            try {
-                                Invoke-Command2 -ComputerName $computer -Credential $Credential -ArgumentList $certdata, $plainPassword, $Store, $Folder, $flags -ScriptBlock $scriptBlock -ErrorAction Stop |
-                                    Restore-StoreEntryProperty |
-                                    Select-DefaultView -Property FriendlyName, DnsNameList, Thumbprint, NotBefore, NotAfter, Subject, Issuer
-                            } catch {
-                                Stop-Function -Message "Failure" -ErrorRecord $_ -Target $computer -Continue
-                            }
-                        }
-                    }
+            # The store the certificate comes from. Get-DbaComputerCertificate records it, and a certificate read from the Cert:
+            # drive of this computer carries it in its provider path. Importing a certificate into its own store would replace the
+            # key of the original entry, with -Flag NonExportable by one that cannot be exported any more.
+            $sourceComputer = $null
+            $sourceAccount = $null
+            $sourceStore = $null
+            $sourceFolder = $null
+            $sourceIdentity = $null
+            if (-not $collectionData) {
+                if ($cert.ComputerName -and $cert.Store -and $cert.Folder) {
+                    $sourceComputer = if ($cert.SourceComputerName) { $cert.SourceComputerName } else { $cert.ComputerName }
+                    $sourceAccount = $SourceCredential
+                    $sourceStore = $cert.Store
+                    $sourceFolder = Get-ComputerCertificateSourceStoreName -Certificate $cert
+                } elseif ($cert -is [System.Security.Cryptography.X509Certificates.X509Certificate2] -and $cert.PSParentPath -match "::(CurrentUser|LocalMachine)\\([^\\]+)$") {
+                    $sourceComputer = $env:COMPUTERNAME
+                    $sourceStore = $Matches[1]
+                    $sourceFolder = $Matches[2]
                 }
             }
-        } finally {
-            # Always clean up the plain text password from memory
-            if ($ptr -ne [IntPtr]::Zero) {
-                [System.Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($ptr)
+
+            foreach ($computer in $ComputerName) {
+                if ($sourceComputer -and $sourceStore -eq $Store -and $sourceFolder -eq $Folder) {
+                    # The names cannot tell: one computer has several, and two computers in different domains can share one.
+                    try {
+                        if (-not $sourceIdentity) {
+                            $splatSourceIdentity = @{
+                                ComputerName = $sourceComputer
+                                Credential   = $sourceAccount
+                                Store        = $sourceStore
+                            }
+                            $sourceIdentity = Get-ComputerCertificateStoreIdentity @splatSourceIdentity
+                        }
+                        if (-not $destinationIdentities.ContainsKey($computer.ComputerName)) {
+                            $splatDestinationIdentity = @{
+                                ComputerName = $computer
+                                Credential   = $Credential
+                                Store        = $Store
+                            }
+                            $destinationIdentities[$computer.ComputerName] = Get-ComputerCertificateStoreIdentity @splatDestinationIdentity
+                        }
+                    } catch {
+                        $splatFailure = @{
+                            Message     = "Could not tell whether $computer is the source computer of certificate $($cert.Thumbprint)"
+                            ErrorRecord = $PSItem
+                            Target      = $computer
+                            Continue    = $true
+                        }
+                        Stop-Function @splatFailure
+                    }
+                    if ($destinationIdentities[$computer.ComputerName] -eq $sourceIdentity) {
+                        Write-Message -Level Verbose -Message "Skipping the source store $Store\$Folder on $computer."
+                        continue
+                    }
+                }
+                if (-not $PSCmdlet.ShouldProcess("$computer", "Import certificate into $Store\$Folder")) {
+                    continue
+                }
+                if ("UserProtected" -in $Flag -and -not $computer.IsLocalHost) {
+                    Stop-Function -Message "UserProtected flag is only valid for localhost because it causes a prompt, skipping for $computer" -Continue
+                }
+                if (-not $certData) {
+                    try {
+                        if ($cert -is [System.Security.Cryptography.X509Certificates.X509Certificate2]) {
+                            $certData = $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $SecurePassword)
+                        } elseif (-not $cert.HasPrivateKey) {
+                            $certData = $cert.RawData
+                        } else {
+                            $splatExport = @{
+                                Certificate    = $cert
+                                SecurePassword = $SecurePassword
+                                Credential     = $SourceCredential
+                            }
+                            $certData = Export-ComputerCertificate @splatExport
+                        }
+                    } catch {
+                        $splatFailure = @{
+                            Message       = "Can't export certificate $($cert.Thumbprint)"
+                            ErrorRecord   = $PSItem
+                            Continue      = $true
+                            ContinueLabel = "nextCertificate"
+                        }
+                        Stop-Function @splatFailure
+                    }
+                }
+                try {
+                    $splatImport.ComputerName = $computer
+                    $splatImport.CertificateData = $certData
+                    Import-ComputerCertificate @splatImport |
+                        Restore-StoreEntryProperty |
+                        Select-DefaultView -Property FriendlyName, DnsNameList, Thumbprint, NotBefore, NotAfter, Subject, Issuer
+                } catch {
+                    $splatFailure = @{
+                        Message     = "Could not import certificate on $computer"
+                        ErrorRecord = $PSItem
+                        Target      = $computer
+                        Continue    = $true
+                    }
+                    Stop-Function @splatFailure
+                }
             }
         }
     }

@@ -1,7 +1,7 @@
 
 -- SQL Server 2025 Diagnostic Information Queries
 -- Glenn Berry 
--- Last Modified: November 16, 2026
+-- Last Modified: December 9, 2026
 -- https://glennsqlperformance.com/ 
 -- https://sqlserverperformance.wordpress.com/
 -- YouTube: https://bit.ly/2PkoAM1 
@@ -79,12 +79,13 @@ SELECT @@SERVERNAME AS [Server Name], @@VERSION AS [SQL Server and OS Version In
 -- 17.0.4060.2		CU6 + GDR							7/14/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2025/general-distribution-release/kb5101346-july
 -- 17.0.4065.4		CU7									7/16/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2025/cumulative-update/kb5096981-cu7
 -- 17.0.4075.5		CU8									8/13/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2025/cumulative-update/kb5104822-cu8
--- 17.0.4085.5		CU8 + GDR							9/8/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2025/general-distribution-release/5122769
+-- 17.0.4085.5		CU8 + GDR							 9/8/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2025/general-distribution-release/5122769
 -- 17.0.5005.3		CU9									9/15/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2025/cumulative-update/kb5122048-cu9
 -- 17.0.5015.4		CU9 + GDR						   10/13/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2025/cumulative-update/kb5126967-cu9-gdr-october-2026
 -- 17.0.5035.5		CU10							   10/22/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2025/cumulative-update/kb5125471-cu10
 -- 17.0.5045.3		CU10 + GDR							11/1/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2025/cumulative-update/kb5129299-cu10-gdr-november-2026
 -- 17.0.5065.9		CU11							   11/12/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2025/cumulative-update/kb5129223-cu11
+-- 17.0.5075.4		CU12 + GDR						    12/8/2026		https://support.microsoft.com/en-us/servicing/sql/sql-server-2025/cumulative-update/kb5133577-cu11-gdr-december-2026
 
 
 -- SQL Server 2025 will fall out of Mainstream Support on Jan 6, 2031
