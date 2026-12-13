@@ -1024,7 +1024,10 @@ function Get-ReleasedCiRun {
 
     # Query by status so that retries of old runs outside the most recent 100
     # builds are visible. A run can change status between reads.
-    foreach ($attempt in 1..2) {
+    # A burst of superseded runs can outlast the first one-second retry.
+    # Limit the backoff to four seconds, only on incomplete workflow pages.
+    $delays = @(1, 3)
+    for ($attempt = 0; $attempt -le $delays.Count; $attempt++) {
         $runs = @{}
         try {
             foreach ($status in @("pending", "waiting", "queued", "in_progress")) {
@@ -1035,17 +1038,21 @@ function Get-ReleasedCiRun {
                     $runs[[string]$run.id] = $run
                 }
             }
+            if ($attempt -gt 0) {
+                Write-Host "Recovered complete workflow listings on scan $($attempt + 1)"
+            }
             return $runs.Values
         } catch [TransientFleetException] {
             $pageDetail = $PSItem.Exception.Data["WorkflowPage"]
-            if (-not $pageDetail -or $attempt -eq 2) {
+            if (-not $pageDetail -or $attempt -eq $delays.Count) {
                 throw
             }
             # Status counts can change while GitHub builds the response.
             # Discard every page, including any items added before the error.
             # A run could now be queued under a status we read earlier.
-            Write-Warning "$($PSItem.Exception.Message) status=$status $pageDetail. Retrying all workflow statuses."
-            Start-Sleep -Seconds 1
+            $delay = $delays[$attempt]
+            Write-Warning "$($PSItem.Exception.Message) status=$status $pageDetail. Retrying all workflow statuses in ${delay}s."
+            Start-Sleep -Seconds $delay
         }
     }
 }
@@ -2141,6 +2148,20 @@ function Get-FleetFinalCapacityStep {
     Limit-FleetGrowth -Snapshot $Snapshot -Capacity $step
 }
 
+function Test-FleetEmptyGrowth {
+    param($Snapshot, $Confirmation)
+
+    # The last VM disappeared from the list two seconds before its deletion
+    # finished. Adding demand to its old nominal count bought an extra VM.
+    # Require the same settled capacity and empty inventory on both reads.
+    $null -ne $Confirmation -and
+        $null -ne $Confirmation.State.Vms -and
+        $Confirmation.State.Vms.Count -eq 0 -and
+        $Confirmation.Nominal -eq $Snapshot.Nominal -and
+        $Confirmation.ProvisioningState -eq $Snapshot.ProvisioningState -and
+        $Confirmation.ProvisioningState -in @("Succeeded", "Failed", "Canceled")
+}
+
 function Set-FleetCapacity {
     param($Snapshot, [int]$NewCapacity)
 
@@ -2148,6 +2169,15 @@ function Set-FleetCapacity {
     $vmssPath = $Snapshot.Path
     if (Test-FleetDryRun -Decision "scale vmss=$($script:Fleet.Vmss) from=$capacity to=$newCapacity") {
         return
+    }
+    if ($NewCapacity -gt $capacity -and $capacity -gt 0 -and $Snapshot.State.Vms.Count -eq 0) {
+        # Only a cold start with apparent nominal drift pays for this check.
+        Start-Sleep -Seconds 3
+        $confirmation = Get-FleetCapacitySnapshot
+        if (-not (Test-FleetEmptyGrowth -Snapshot $Snapshot -Confirmation $confirmation)) {
+            Write-Warning "VMSS changed while confirming empty inventory. Deferring growth from $capacity to $NewCapacity."
+            return
+        }
     }
     # Fire and forget, matching the CLI's --no-wait. Deliberately no in-line
     # readiness poll: the queue is serialized, so a pass that sleeps on

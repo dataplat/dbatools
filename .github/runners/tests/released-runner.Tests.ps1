@@ -905,6 +905,23 @@ Describe "East US runner quota" -Tag UnitTests {
         }
     }
 
+    It "rejects a stale nominal count while the final VM is being deleted" {
+        InModuleScope FleetCore {
+            $snapshot = @{ Nominal = 1; ProvisioningState = "Succeeded"; State = @{ Vms = @() } }
+            $confirmation = @{ Nominal = 0; ProvisioningState = "Succeeded"; State = @{ Vms = @() } }
+            Test-FleetEmptyGrowth -Snapshot $snapshot -Confirmation $confirmation | Should -BeFalse
+            $confirmation.Nominal = 1
+            Test-FleetEmptyGrowth -Snapshot $snapshot -Confirmation $confirmation | Should -BeTrue
+            $confirmation.ProvisioningState = "Updating"
+            Test-FleetEmptyGrowth -Snapshot $snapshot -Confirmation $confirmation | Should -BeFalse
+            $confirmation.ProvisioningState = "Succeeded"
+            $confirmation.State.Vms = @(@{ name = "new" })
+            Test-FleetEmptyGrowth -Snapshot $snapshot -Confirmation $confirmation | Should -BeFalse
+            $confirmation.State.Vms = $null
+            Test-FleetEmptyGrowth -Snapshot $snapshot -Confirmation $confirmation | Should -BeFalse
+        }
+    }
+
     It "does not retry the same quota rejection during the pass" {
         InModuleScope FleetCore {
             $failures = New-Object -TypeName System.Collections.Queue
@@ -1099,6 +1116,23 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
             $sweep = @("pending", "waiting", "queued", "in_progress")
             $statuses.ToArray() | Should -Be ($sweep + $sweep)
 
+            # A second partial listing can arrive during rapid transitions.
+            # Only the last full sweep contributes runs.
+            $statuses.Clear()
+            $twiceShort = {
+                param($Status)
+                $statuses.Enqueue($Status)
+                if ($Status -eq "pending" -and $statuses.Count -lt 3) {
+                    Read-FleetGitHubListing @splatShort
+                } elseif ($Status -eq "queued") {
+                    $recent.workflow_runs[0]
+                }
+            }
+            $runs = @(Get-ReleasedCiRun -ReadStatus $twiceShort)
+            $runs.Count | Should -Be 1
+            $runs[0].id | Should -Be $recent.workflow_runs[0].id
+            $statuses.ToArray() | Should -Be (@("pending", "pending") + $sweep)
+
             $statuses.Clear()
             $alwaysShort = {
                 param($Status)
@@ -1106,7 +1140,7 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
                 Read-FleetGitHubListing @splatShort
             }
             { Get-ReleasedCiRun -ReadStatus $alwaysShort } | Should -Throw "*Incomplete workflow_runs listing*"
-            $statuses.ToArray() | Should -Be @("pending", "pending")
+            $statuses.ToArray() | Should -Be @("pending", "pending", "pending")
         }
     }
 
