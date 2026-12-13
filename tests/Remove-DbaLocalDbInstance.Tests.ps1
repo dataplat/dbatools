@@ -103,7 +103,10 @@ Describe $CommandName -Tag IntegrationTests {
         }
         $result = @(Remove-DbaLocalDbInstance @splatWhatIf)
         $result.Count | Should -Be 0
-        @(Get-DbaLocalDbInstance -Name $keepName).Count | Should -Be 1
+        $kept = @(Get-DbaLocalDbInstance -Name $keepName)
+        $kept.Count | Should -Be 1
+        # With -Force a real run would stop the instance first; WhatIf must not.
+        $kept[0].State | Should -Be "Running"
     }
 
     It "removes nothing when -Name and -InputObject are both given" {
@@ -167,6 +170,7 @@ Describe $CommandName -Tag IntegrationTests {
         $result[0].Name | Should -Be $removeName
         $result[0].SqlInstance | Should -Be "(localdb)\$removeName"
         $result[0].Owner | Should -Be $currentUser
+        $result[0].OwnerSid | Should -Be ([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
         $result[0].Version | Should -BeOfType System.Version
         $result[0].Status | Should -Be "Removed"
         @(Get-DbaLocalDbInstance -Name $removeName).Count | Should -Be 0
@@ -181,6 +185,15 @@ Describe $CommandName -Tag IntegrationTests {
         $repeated = @(Remove-DbaLocalDbInstance -Name $removeName)
         $repeated.Count | Should -Be 0
         $WarnVar | Should -Match "does not exist"
+
+        # The output keeps the owner SID through serialization, so piping it back is compared by
+        # SID and reports the missing instance, not a different owner.
+        $serializer = [System.Management.Automation.PSSerializer]
+        $replayed = $serializer::Deserialize($serializer::Serialize($result[0]))
+        $replayed.OwnerSid | Should -Be $result[0].OwnerSid
+        @($replayed | Remove-DbaLocalDbInstance -Force).Count | Should -Be 0
+        $WarnVar | Should -Match "does not exist"
+        $WarnVar | Should -Not -Match "describes LocalDB instance"
     }
 
     # The automatic instance belongs to the account running the tests. Only touch it on the

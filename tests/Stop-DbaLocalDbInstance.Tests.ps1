@@ -64,6 +64,28 @@ Describe $CommandName -Tag IntegrationTests {
         # "Server shut down by request from login ..." or "Server shut down by NOWAIT request from login ...",
         # and a killed process writes no such line. That tells the shutdown modes apart.
         $errorLogPath = "$env:LOCALAPPDATA\Microsoft\Microsoft SQL Server Local DB\Instances\$testName\error.log"
+
+        # SHUTDOWN waits for running statements, so a running WAITFOR of 20 seconds delays the shutdown.
+        # Returns the open connection; the caller disposes it.
+        function Start-DelayedQuery {
+            $connectionString = "Data Source=(localdb)\$testName;Integrated Security=True;Encrypt=False"
+            $delayConnection = New-Object Microsoft.Data.SqlClient.SqlConnection $connectionString
+            $delayConnection.Open()
+            $delayCommand = $delayConnection.CreateCommand()
+            $delayCommand.CommandText = "WAITFOR DELAY '00:00:20'"
+            $delayCommand.CommandTimeout = 120
+            $null = $delayCommand.ExecuteNonQueryAsync()
+            Start-Sleep -Seconds 1
+            $delayConnection
+        }
+
+        # Waits until a delayed shutdown has finished.
+        function Wait-InstanceStopped {
+            $deadline = (Get-Date).AddSeconds(60)
+            while ((Get-DbaLocalDbInstance -Name $testName).State -ne "Stopped" -and (Get-Date) -lt $deadline) {
+                Start-Sleep -Milliseconds 500
+            }
+        }
         $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
     }
 
@@ -137,16 +159,8 @@ Describe $CommandName -Tag IntegrationTests {
     It "returns without waiting with Timeout 0 and the instance stops afterwards" {
         # SHUTDOWN waits for running statements, so a WAITFOR of 20 seconds delays the shutdown.
         # With Timeout 0 the command has to return while the instance is still running.
-        $connectionString = "Data Source=(localdb)\$testName;Integrated Security=True;Encrypt=False"
-        $delayConnection = New-Object Microsoft.Data.SqlClient.SqlConnection $connectionString
+        $delayConnection = Start-DelayedQuery
         try {
-            $delayConnection.Open()
-            $delayCommand = $delayConnection.CreateCommand()
-            $delayCommand.CommandText = "WAITFOR DELAY '00:00:20'"
-            $delayCommand.CommandTimeout = 120
-            $null = $delayCommand.ExecuteNonQueryAsync()
-            Start-Sleep -Seconds 1
-
             $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
             $result = @(Stop-DbaLocalDbInstance -Name $testName -Timeout 0)
             $stopwatch.Stop()
@@ -155,13 +169,32 @@ Describe $CommandName -Tag IntegrationTests {
             $stopwatch.Elapsed.TotalSeconds | Should -BeLessThan 10
             $result[0].State | Should -Be "Running"
 
-            $deadline = (Get-Date).AddSeconds(60)
-            while ((Get-DbaLocalDbInstance -Name $testName).State -ne "Stopped" -and (Get-Date) -lt $deadline) {
-                Start-Sleep -Milliseconds 500
-            }
+            Wait-InstanceStopped
             (Get-DbaLocalDbInstance -Name $testName).State | Should -Be "Stopped"
         } finally {
             $delayConnection.Dispose()
+        }
+    }
+
+    It "warns and outputs nothing when the instance does not stop within a positive Timeout" {
+        $delayConnection = Start-DelayedQuery
+        try {
+            $result = @(Stop-DbaLocalDbInstance -Name $testName -Timeout 1)
+            $result.Count | Should -Be 0
+            $WarnVar | Should -Match "did not stop within 1 seconds"
+        } finally {
+            $delayConnection.Dispose()
+            Wait-InstanceStopped
+        }
+    }
+
+    It "throws with EnableException when the instance does not stop within a positive Timeout" {
+        $delayConnection = Start-DelayedQuery
+        try {
+            { $null = Stop-DbaLocalDbInstance -Name $testName -Timeout 1 -EnableException } | Should -Throw "*did not stop within 1 seconds*"
+        } finally {
+            $delayConnection.Dispose()
+            Wait-InstanceStopped
         }
     }
 

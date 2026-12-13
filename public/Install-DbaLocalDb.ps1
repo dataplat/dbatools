@@ -210,13 +210,9 @@ function Install-DbaLocalDb {
         # keeps the log from being predicted or replaced by another process.
         $logFile = Join-Path ([System.IO.Path]::GetTempPath()) "dbatools-localdb-install-$([guid]::NewGuid()).log"
         try {
-            $downloadFolder = Join-Path ([System.IO.Path]::GetTempPath()) "dbatools-localdb-$([guid]::NewGuid())"
-            $splatDownloadFolder = @{
-                Path        = $downloadFolder
-                ItemType    = "Directory"
-                ErrorAction = "Stop"
-            }
-            $null = New-Item @splatDownloadFolder
+            # The media are downloaded and staged in a folder that only SYSTEM, the administrators
+            # and the current user can access, whatever the temporary folder allows.
+            $downloadFolder = New-LocalDbStagingFolder
             if ($usePath) {
                 # The package from -Path can sit in a folder that other users may write to. It is copied
                 # into the new folder of the elevated session, and that copy is verified again and

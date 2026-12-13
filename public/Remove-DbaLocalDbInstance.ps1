@@ -58,6 +58,7 @@ function Remove-DbaLocalDbInstance {
         - Name (String) - The name of the removed instance
         - Version (Version) - SQL Server engine version of the removed instance
         - Owner (String) - Windows account that owned the instance
+        - OwnerSid (String) - Security identifier of the account that owned the instance
         - Status (String) - Removed
 
     .NOTES
@@ -194,6 +195,10 @@ function Remove-DbaLocalDbInstance {
             if (-not $refusal -and "$($state.Version)" -ne "$($confirmedState.Version)") {
                 $refusal = "LocalDB instance $instanceName changed from version $($confirmedState.Version) to $($state.Version) while waiting for confirmation. It was not removed."
             }
+            # The confirmation did not mention a shutdown for an instance that was stopped then.
+            if (-not $refusal -and $state.IsRunning -and -not $confirmedState.IsRunning) {
+                $refusal = "LocalDB instance $instanceName was started while waiting for confirmation. It was not stopped or removed."
+            }
             if ($refusal) {
                 $splatLateRefusal = @{
                     Message  = $refusal
@@ -235,6 +240,7 @@ function Remove-DbaLocalDbInstance {
                 Name         = $instanceName
                 Version      = $state.Version
                 Owner        = $state.Owner
+                OwnerSid     = $state.OwnerSid
                 Status       = "Removed"
             }
         }

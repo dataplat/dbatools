@@ -115,13 +115,13 @@ Describe $CommandName -Tag IntegrationTests {
             # The first report deletes the other instance before the command reads it.
             $deletedNames = @()
             $result = @(Get-DbaLocalDbInstance -Name $vanishingNames | ForEach-Object {
-                    $reportedName = $_.Name
+                    $reportedName = $PSItem.Name
                     if (-not $deletedNames) {
                         $otherName = $vanishingNames | Where-Object { $PSItem -ne $reportedName }
                         $null = & $localDb delete $otherName
                         $deletedNames += $otherName
                     }
-                    $_
+                    $PSItem
                 })
             $WarnVar | Should -BeNullOrEmpty
             @($deletedNames).Count | Should -Be 1

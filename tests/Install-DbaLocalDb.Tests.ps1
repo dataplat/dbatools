@@ -67,6 +67,29 @@ Describe $CommandName -Tag UnitTests {
             $WarnVar | Should -Match "signature .* is not valid"
         }
     }
+
+    Context "Staging folder" -Skip:([System.Environment]::OSVersion.Platform -ne "Win32NT") {
+        It "is private to SYSTEM, the administrators and the current user, and does not inherit from the temporary folder" {
+            $module = Get-Module -Name dbatools | Where-Object ModuleType -eq "Script"
+            $stagingPath = & $module { New-LocalDbStagingFolder }
+            try {
+                Test-Path -LiteralPath $stagingPath -PathType Container | Should -BeTrue
+                @(Get-ChildItem -LiteralPath $stagingPath -Force).Count | Should -Be 0
+                $security = Get-Acl -LiteralPath $stagingPath
+                $security.AreAccessRulesProtected | Should -BeTrue
+                $allowedSids = @(
+                    "S-1-5-18",
+                    "S-1-5-32-544",
+                    [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+                )
+                $ruleSids = @($security.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { $PSItem.IdentityReference.Value })
+                $ruleSids | Where-Object { $PSItem -notin $allowedSids } | Should -BeNullOrEmpty
+                $ruleSids | Should -Contain ([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+            } finally {
+                Remove-Item -LiteralPath $stagingPath -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
 }
 
 Describe $CommandName -Tag IntegrationTests {
@@ -272,7 +295,12 @@ Describe $CommandName -Tag IntegrationTests {
                 $null = Install-DbaLocalDb -Path $packagePath -EnableException
             }
             if (-not (Get-DbaLocalDbInstance -Name $instanceName -EnableException)) {
-                $null = New-DbaLocalDbInstance -Name $instanceName -Version "$targetMajor.0" -EnableException
+                $splatOlderInstance = @{
+                    Name            = $instanceName
+                    Version         = "$targetMajor.0"
+                    EnableException = $true
+                }
+                $null = New-DbaLocalDbInstance @splatOlderInstance
             }
 
             $result = @(Install-DbaLocalDb -Version $newestRelease)
