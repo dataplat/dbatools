@@ -12,13 +12,22 @@ function Stop-DbaLocalDbInstance {
         the current user has a private instance with the same name. Only its owner can stop it.
 
     .PARAMETER Name
-        The name of the instance to stop, such as ProjectTests or MSSQLLocalDB. Accepts the
-        output of Get-DbaLocalDbInstance from the pipeline.
+        The name of the instance to stop, such as ProjectTests or MSSQLLocalDB.
+
+    .PARAMETER InputObject
+        Instances from the pipeline: reports of Get-DbaLocalDbInstance, or instance names. A report
+        is only applied on the computer it was read on and to an instance of the owner it names,
+        so a report of another Windows user never stops the current user's instance with the
+        same name.
 
     .PARAMETER Timeout
-        The number of seconds to wait for the instance to stop. Defaults to 60. With 0, LocalDB
-        starts the shutdown and returns without waiting, so the instance can still be reported
-        as running.
+        The number of seconds to wait for the instance to stop. Defaults to 60.
+
+        With 0, the command asks LocalDB to stop the instance and returns without waiting, so the
+        instance is usually still reported as running. LocalDB answers that request with the same
+        timeout code whether the shutdown began or LocalDB could not acquire its synchronization
+        locks, so with 0 the command cannot confirm that the shutdown started. Check the State with
+        Get-DbaLocalDbInstance later, or use a timeout greater than 0 to have the stop confirmed.
 
     .PARAMETER NoWait
         Shuts the engine down with SHUTDOWN WITH NOWAIT: running transactions are rolled back
@@ -46,7 +55,7 @@ function Stop-DbaLocalDbInstance {
 
         Default display properties:
         - SqlInstance (String) - LocalDB connection name, such as (localdb)\ProjectTests
-        - State (String) - Stopped, or Running when -Timeout 0 returned before the engine stopped
+        - State (String) - Stopped, or Running after -Timeout 0, when the engine was still stopping or the shutdown did not start
         - Version (Version) - SQL Server engine version
         - Owner (String) - Windows account that owns the instance
         - SharedName (String) - Shared alias, if any
@@ -82,9 +91,10 @@ function Stop-DbaLocalDbInstance {
     #>
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = "Medium")]
     param (
-        [Parameter(Mandatory, ValueFromPipeline, ValueFromPipelineByPropertyName)]
         [ValidateNotNullOrEmpty()]
         [string[]]$Name,
+        [Parameter(ValueFromPipeline)]
+        [object[]]$InputObject,
         [ValidateRange(0, 86400)]
         [int]$Timeout = 60,
         [switch]$NoWait,
@@ -93,6 +103,10 @@ function Stop-DbaLocalDbInstance {
     )
 
     begin {
+        if ((Test-Bound -ParameterName Name) -eq $PSCmdlet.MyInvocation.ExpectingInput) {
+            Stop-Function -Message "Name the instances with -Name or pipe them from Get-DbaLocalDbInstance, not both and not neither."
+            return
+        }
         if (-not $script:isWindows) {
             Stop-Function -Message "Stop-DbaLocalDbInstance is only supported on Windows."
             return
@@ -120,9 +134,12 @@ function Stop-DbaLocalDbInstance {
     process {
         if (Test-FunctionInterrupt) { return }
 
-        foreach ($requestedName in $Name) {
+        foreach ($target in (ConvertTo-LocalDbTarget -Name $Name -InputObject $InputObject)) {
+            if (-not $target.Name) {
+                Stop-Function -Message "A piped object has no instance name." -Continue
+            }
             # LocalDB ignores leading and trailing white space in instance names.
-            $instanceName = $requestedName.Trim()
+            $instanceName = $target.Name.Trim()
             try {
                 $state = Get-LocalDbInstanceState -Api $localDbApi -Name $instanceName
             } catch {
@@ -133,6 +150,15 @@ function Stop-DbaLocalDbInstance {
                     Continue    = $true
                 }
                 Stop-Function @splatReadFailure
+            }
+            $mismatch = Get-LocalDbTargetMismatch -Target $target -State $state
+            if ($mismatch) {
+                $splatMismatch = @{
+                    Message  = $mismatch
+                    Target   = $instanceName
+                    Continue = $true
+                }
+                Stop-Function @splatMismatch
             }
             if (-not $state.Exists) {
                 $splatMissing = @{
@@ -160,10 +186,11 @@ function Stop-DbaLocalDbInstance {
                 try {
                     $stopped = $localDbApi::Stop($instanceName, $shutdownFlags, [uint32]$Timeout)
                     if (-not $stopped -and $Timeout -eq 0) {
-                        Write-Message -Level Verbose -Message "LocalDB started to stop instance $instanceName. The command did not wait for it."
+                        # LOCALDB_ERROR_WAIT_TIMEOUT also means that LocalDB could not acquire its locks.
+                        Write-Message -Level Verbose -Message "Asked LocalDB to stop instance $instanceName without waiting. LocalDB does not confirm that the shutdown started; check the State later."
                     } elseif (-not $stopped) {
                         $splatStopTimeout = @{
-                            Message  = "LocalDB instance $instanceName did not stop within $Timeout seconds. It can still be stopping; use a longer -Timeout, -NoWait or -Kill."
+                            Message  = "LocalDB instance $instanceName did not stop within $Timeout seconds, or LocalDB could not acquire its locks to stop it. It can still be stopping or still be running; check its State, or use a longer -Timeout, -NoWait or -Kill."
                             Target   = $instanceName
                             Continue = $true
                         }

@@ -64,9 +64,23 @@ jobs:
             "tests/New-DbaLocalDbInstance.Tests.ps1",
             "tests/Start-DbaLocalDbInstance.Tests.ps1",
             "tests/Stop-DbaLocalDbInstance.Tests.ps1",
-            "tests/Remove-DbaLocalDbInstance.Tests.ps1",
-            "tests/Install-DbaLocalDb.Tests.ps1"
+            "tests/Remove-DbaLocalDbInstance.Tests.ps1"
           )
+          $config.Run.Exit = $true
+          $config.Output.Verbosity = "Detailed"
+          Invoke-Pester -Configuration $config
+
+      # A process of its own: the install tests uninstall the newest LocalDB of the runner, and
+      # the instance tests above keep its API DLL loaded in their process.
+      - name: Test Install-DbaLocalDb
+        if: ${{ !cancelled() }}
+        run: |
+          Import-Module Pester -RequiredVersion 6.0.0
+          Import-Module ./dbatools.psd1 -ErrorAction Stop
+          $module = Get-Module dbatools | Where-Object ModuleType -eq "Script"
+          $TestConfig = & $module { Get-TestConfig }
+          $config = New-PesterConfiguration
+          $config.Run.Path = "tests/Install-DbaLocalDb.Tests.ps1"
           $config.Run.Exit = $true
           $config.Output.Verbosity = "Detailed"
           Invoke-Pester -Configuration $config

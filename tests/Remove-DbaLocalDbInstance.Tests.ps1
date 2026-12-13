@@ -12,6 +12,7 @@ Describe $CommandName -Tag UnitTests {
             $expectedParameters = $TestConfig.CommonParameters
             $expectedParameters += @(
                 "Name",
+                "InputObject",
                 "Force",
                 "EnableException"
             )
@@ -23,6 +24,13 @@ Describe $CommandName -Tag UnitTests {
                 Where-Object { $PSItem -is [System.Management.Automation.CmdletBindingAttribute] } |
                 ForEach-Object ConfirmImpact |
                 Should -Be ([System.Management.Automation.ConfirmImpact]::High)
+        }
+
+        It "needs either -Name or pipeline input, before loading LocalDB" {
+            @(Remove-DbaLocalDbInstance).Count | Should -Be 0
+            $WarnVar | Should -Match "not both and not neither"
+            @("x" | Remove-DbaLocalDbInstance -Name "y").Count | Should -Be 0
+            $WarnVar | Should -Match "not both and not neither"
         }
     }
 }
@@ -102,6 +110,20 @@ Describe $CommandName -Tag IntegrationTests {
         $result.Count | Should -Be 0
         $WarnVar | Should -Match "null character"
         @(Get-DbaLocalDbInstance -Name $keepName).Count | Should -Be 1
+    }
+
+    It "refuses a report that was read on another computer" {
+        # A report serialized on another computer names an instance of that computer, even when
+        # this computer has an instance with the same name.
+        $report = Get-DbaLocalDbInstance -Name $keepName
+        $serializer = [System.Management.Automation.PSSerializer]
+        $foreignReport = $serializer::Deserialize($serializer::Serialize($report))
+        $foreignReport.MachineName = "DBATOOLSCI-OTHER"
+        @($foreignReport | Remove-DbaLocalDbInstance -Force).Count | Should -Be 0
+        $WarnVar | Should -Match "was read on DBATOOLSCI-OTHER"
+        @($foreignReport | Stop-DbaLocalDbInstance).Count | Should -Be 0
+        $WarnVar | Should -Match "was read on DBATOOLSCI-OTHER"
+        (Get-DbaLocalDbInstance -Name $keepName).State | Should -Be "Running"
     }
 
     It "refuses a running instance without Force" {
@@ -263,6 +285,29 @@ Describe $CommandName -Tag IntegrationTests {
             $WarnVar | Should -Match "belongs to $([regex]::Escape("$env:COMPUTERNAME\$otherUser"))"
             @(Stop-DbaLocalDbInstance -Name ".\$sameName").Count | Should -Be 0
             $WarnVar | Should -Match "belongs to"
+        }
+
+        It "never applies the other user's report to the owned instance with the same name" {
+            # The other user would list its instance under the private name. The report of the
+            # shared name carries the same owner and computer, so a serialized copy with the
+            # private name is the report as it would arrive from the other user's session.
+            $otherReport = Get-DbaLocalDbInstance -Name ".\$sameName"
+            $serializer = [System.Management.Automation.PSSerializer]
+            $piped = $serializer::Deserialize($serializer::Serialize($otherReport))
+            $piped.Name = $sameName
+            $piped.Owner | Should -Be "$env:COMPUTERNAME\$otherUser"
+
+            @($piped | Start-DbaLocalDbInstance).Count | Should -Be 0
+            $WarnVar | Should -Match "describes LocalDB instance $sameName of"
+            @($piped | Stop-DbaLocalDbInstance).Count | Should -Be 0
+            $WarnVar | Should -Match "describes LocalDB instance $sameName of"
+            @($piped | Remove-DbaLocalDbInstance -Force).Count | Should -Be 0
+            $WarnVar | Should -Match "describes LocalDB instance $sameName of"
+
+            $own = @(Get-DbaLocalDbInstance -Name $sameName)
+            $own.Count | Should -Be 1
+            $own[0].Owner | Should -Be $currentUser
+            $own[0].State | Should -Be "Stopped"
         }
 
         It "removes only the owned instance when both are piped" {

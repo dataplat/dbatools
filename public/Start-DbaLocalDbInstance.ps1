@@ -14,8 +14,13 @@ function Start-DbaLocalDbInstance {
         the current user has a private instance with the same name. Only its owner can start it.
 
     .PARAMETER Name
-        The name of the instance to start, such as ProjectTests or MSSQLLocalDB. Accepts the
-        output of Get-DbaLocalDbInstance from the pipeline.
+        The name of the instance to start, such as ProjectTests or MSSQLLocalDB.
+
+    .PARAMETER InputObject
+        Instances from the pipeline: reports of Get-DbaLocalDbInstance, or instance names. A report
+        is only applied on the computer it was read on and to an instance of the owner it names,
+        so a report of another Windows user never starts the current user's instance with the
+        same name.
 
     .PARAMETER WhatIf
         Shows what would happen if the command were to run. No actions are actually performed.
@@ -65,13 +70,18 @@ function Start-DbaLocalDbInstance {
     #>
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = "Low")]
     param (
-        [Parameter(Mandatory, ValueFromPipeline, ValueFromPipelineByPropertyName)]
         [ValidateNotNullOrEmpty()]
         [string[]]$Name,
+        [Parameter(ValueFromPipeline)]
+        [object[]]$InputObject,
         [switch]$EnableException
     )
 
     begin {
+        if ((Test-Bound -ParameterName Name) -eq $PSCmdlet.MyInvocation.ExpectingInput) {
+            Stop-Function -Message "Name the instances with -Name or pipe them from Get-DbaLocalDbInstance, not both and not neither."
+            return
+        }
         if (-not $script:isWindows) {
             Stop-Function -Message "Start-DbaLocalDbInstance is only supported on Windows."
             return
@@ -98,9 +108,12 @@ function Start-DbaLocalDbInstance {
     process {
         if (Test-FunctionInterrupt) { return }
 
-        foreach ($requestedName in $Name) {
+        foreach ($target in (ConvertTo-LocalDbTarget -Name $Name -InputObject $InputObject)) {
+            if (-not $target.Name) {
+                Stop-Function -Message "A piped object has no instance name." -Continue
+            }
             # LocalDB ignores leading and trailing white space in instance names.
-            $instanceName = $requestedName.Trim()
+            $instanceName = $target.Name.Trim()
             try {
                 $state = Get-LocalDbInstanceState -Api $localDbApi -Name $instanceName
             } catch {
@@ -111,6 +124,15 @@ function Start-DbaLocalDbInstance {
                     Continue    = $true
                 }
                 Stop-Function @splatReadFailure
+            }
+            $mismatch = Get-LocalDbTargetMismatch -Target $target -State $state
+            if ($mismatch) {
+                $splatMismatch = @{
+                    Message  = $mismatch
+                    Target   = $instanceName
+                    Continue = $true
+                }
+                Stop-Function @splatMismatch
             }
             # LocalDB creates the automatic instance of the current user on its first start.
             $isAutomaticName = $instanceName -in $automaticNames

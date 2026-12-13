@@ -86,16 +86,19 @@ Describe $CommandName -Tag IntegrationTests {
             $installedBefore = @(Get-ChildItem -LiteralPath $versionsKey |
                     Where-Object PSChildName -Match "^\d+\.\d+$" |
                     ForEach-Object { ([version]$PSItem.PSChildName).Major })
-            $installedRelease = $releases.Keys | Where-Object { $releases[$PSItem].Major -in $installedBefore } | Select-Object -First 1
-            if (-not $installedRelease) {
-                throw "The runner has no LocalDB version that Install-DbaLocalDb knows. Installed: $($installedBefore -join ", ")."
+            $newestMajor = ($installedBefore | Measure-Object -Maximum).Maximum
+            $newestRelease = $releases.Keys | Where-Object { $releases[$PSItem].Major -eq $newestMajor } | Select-Object -First 1
+            if (-not $newestRelease) {
+                throw "The newest LocalDB version on the runner is not one that Install-DbaLocalDb knows. Installed: $($installedBefore -join ", ")."
             }
-            $targetRelease = "2022", "2019" | Where-Object { $releases[$PSItem].Major -notin $installedBefore } | Select-Object -First 1
+            $targetRelease = "2022", "2019" | Where-Object { $releases[$PSItem].Major -notin $installedBefore -and $releases[$PSItem].Major -lt $newestMajor } | Select-Object -First 1
             if (-not $targetRelease) {
-                throw "LocalDB 2022 and 2019 are both installed on the runner, so there is no version left to install."
+                throw "The runner has no older LocalDB version left to install below LocalDB $newestMajor. Installed: $($installedBefore -join ", ")."
             }
             $targetMajor = $releases[$targetRelease].Major
             $instanceName = "dbatoolsci_installed_$(Get-Random)"
+            $newerInstanceName = "dbatoolsci_newer_$(Get-Random)"
+            $newestRemoved = $false
 
             # Offline media for the version to install, fetched the way Microsoft documents it:
             # the Express installer downloads the LocalDB package alone.
@@ -148,19 +151,63 @@ Describe $CommandName -Tag IntegrationTests {
             if (-not $otherPackagePath) {
                 throw "The runner has no Microsoft-signed Windows Installer package of another product in its package cache."
             }
+
+            # Installing a newer LocalDB has to switch the session to the API of that version. To
+            # test it, the newest version of the runner is uninstalled here, an older one is
+            # installed and used, and the newest is downloaded again. The first command that
+            # manages an instance loads the API and keeps its DLL open, so the workflow runs this
+            # file in a process of its own, and nothing has loaded the newest API yet.
+            $uninstallRoots = @(
+                "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+            )
+            $newestProducts = @(Get-ChildItem -Path $uninstallRoots -ErrorAction SilentlyContinue |
+                    Get-ItemProperty |
+                    Where-Object { $PSItem.DisplayName -match "LocalDB" -and "$($PSItem.DisplayVersion)" -match "^$newestMajor\." -and $PSItem.PSChildName -match "^\{[0-9A-Fa-f-]+\}$" })
+            if (-not $newestProducts) {
+                throw "Could not find the Windows Installer product of LocalDB $newestMajor."
+            }
+            foreach ($newestProduct in $newestProducts) {
+                $splatUninstall = @{
+                    FilePath     = Join-Path $env:SystemRoot "System32\msiexec.exe"
+                    ArgumentList = "/x", $newestProduct.PSChildName, "/qn", "/norestart"
+                    Wait         = $true
+                    PassThru     = $true
+                }
+                $uninstall = Start-Process @splatUninstall
+                # 3010 asks for a restart, 1605 means the product is no longer installed.
+                if ($uninstall.ExitCode -notin 0, 3010, 1605) {
+                    throw "Could not uninstall LocalDB $newestMajor (exit code $($uninstall.ExitCode))."
+                }
+            }
+            $newestRemoved = $true
+            if (Test-Path -LiteralPath "$versionsKey\$newestMajor.0") {
+                throw "LocalDB $newestMajor is still registered after it was uninstalled."
+            }
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
 
         AfterAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
             try {
-                $splatRemoveInstance = @{
-                    Name            = $instanceName
-                    Force           = $true
-                    WarningAction   = "SilentlyContinue"
-                    EnableException = $false
+                foreach ($createdName in $instanceName, $newerInstanceName) {
+                    $splatRemoveInstance = @{
+                        Name            = $createdName
+                        Force           = $true
+                        WarningAction   = "SilentlyContinue"
+                        EnableException = $false
+                    }
+                    $null = Remove-DbaLocalDbInstance @splatRemoveInstance
                 }
-                $null = Remove-DbaLocalDbInstance @splatRemoveInstance
+                # Leave the runner with the LocalDB version it had, also when a test failed.
+                if ($newestRemoved -and -not (Test-Path -LiteralPath "$versionsKey\$newestMajor.0")) {
+                    $splatRestoreNewest = @{
+                        Version         = $newestRelease
+                        WarningAction   = "SilentlyContinue"
+                        EnableException = $false
+                    }
+                    $null = Install-DbaLocalDb @splatRestoreNewest
+                }
                 $splatRemoveMedia = @{
                     LiteralPath = $mediaRoot
                     Recurse     = $true
@@ -170,16 +217,6 @@ Describe $CommandName -Tag IntegrationTests {
             } finally {
                 $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
             }
-        }
-
-        It "reports an installed version without running the installer" {
-            $result = @(Install-DbaLocalDb -Version $installedRelease)
-            $WarnVar | Should -BeNullOrEmpty
-            $result.Count | Should -Be 1
-            $result[0].Status | Should -Be "AlreadyInstalled"
-            $result[0].Version.Major | Should -Be $releases[$installedRelease].Major
-            @($result[0].InstalledVersions | Where-Object Major -eq $releases[$installedRelease].Major).Count | Should -Be 1
-            $result[0].LogFile | Should -BeNullOrEmpty
         }
 
         It "refuses a Microsoft package of another product" {
@@ -211,34 +248,62 @@ Describe $CommandName -Tag IntegrationTests {
             }
             @(Get-ChildItem @splatFindStaging).Count | Should -Be 0
             @($result[0].InstalledVersions | Where-Object Major -eq $targetMajor).Count | Should -Be 1
-            @($result[0].InstalledVersions | Where-Object Major -eq $releases[$installedRelease].Major).Count | Should -Be 1
             Test-Path -LiteralPath $result[0].LogFile | Should -BeTrue
 
+            # An installed version is reported without running the installer.
             $repeated = @(Install-DbaLocalDb -Path $packagePath)
+            $WarnVar | Should -BeNullOrEmpty
             $repeated.Count | Should -Be 1
             $repeated[0].Status | Should -Be "AlreadyInstalled"
+            $repeated[0].Version.Major | Should -Be $targetMajor
+            $repeated[0].LogFile | Should -BeNullOrEmpty
 
             $instance = New-DbaLocalDbInstance -Name $instanceName -Version "$targetMajor.0"
             $WarnVar | Should -BeNullOrEmpty
             $instance.Version.Major | Should -Be $targetMajor
         }
 
-        It "downloads the installer and runs it again with Force" {
-            # This test sets up its own precondition, so it does not depend on the test above.
+        It "downloads a newer version and switches the session to its API" {
+            # This test sets up its own precondition: an older version is installed and its API
+            # is loaded in this session before the newer version is installed.
             if (-not (Test-Path -LiteralPath "$versionsKey\$targetMajor.0")) {
                 $null = Install-DbaLocalDb -Path $packagePath -EnableException
             }
-            $withoutForce = @(Install-DbaLocalDb -Version $targetRelease)
+            $null = Get-DbaLocalDbInstance -EnableException
+
+            $result = @(Install-DbaLocalDb -Version $newestRelease)
+            $WarnVar | Should -BeNullOrEmpty
+            $result.Count | Should -Be 1
+            $result[0].Status | Should -Be "Installed"
+            $result[0].Version.Major | Should -Be $newestMajor
+            $result[0].Source | Should -Be $releases[$newestRelease].Uri
+            Test-Path -LiteralPath $result[0].LogFile | Should -BeTrue
+
+            $instance = New-DbaLocalDbInstance -Name $newerInstanceName -Version "$newestMajor.0"
+            $WarnVar | Should -BeNullOrEmpty
+            $instance.Version.Major | Should -Be $newestMajor
+            # The instances of both versions are listed through the newer API.
+            $listed = @(Get-DbaLocalDbInstance -Name $instanceName, $newerInstanceName)
+            @($listed | Where-Object { $PSItem.Version.Major -eq $targetMajor }).Count | Should -Be 1
+            @($listed | Where-Object { $PSItem.Version.Major -eq $newestMajor }).Count | Should -Be 1
+        }
+
+        It "runs the installer again with Force" {
+            # This test sets up its own precondition, so it does not depend on the tests above.
+            if (-not (Test-Path -LiteralPath "$versionsKey\$targetMajor.0")) {
+                $null = Install-DbaLocalDb -Path $packagePath -EnableException
+            }
+            $withoutForce = @(Install-DbaLocalDb -Path $packagePath)
             $WarnVar | Should -BeNullOrEmpty
             $withoutForce.Count | Should -Be 1
             $withoutForce[0].Status | Should -Be "AlreadyInstalled"
 
-            $result = @(Install-DbaLocalDb -Version $targetRelease -Force)
+            $result = @(Install-DbaLocalDb -Path $packagePath -Force)
             $WarnVar | Should -BeNullOrEmpty
             $result.Count | Should -Be 1
             $result[0].Status | Should -Be "Installed"
             $result[0].Version.Major | Should -Be $targetMajor
-            $result[0].Source | Should -Be $releases[$targetRelease].Uri
+            $result[0].Source | Should -Be $packagePath
             Test-Path -LiteralPath $result[0].LogFile | Should -BeTrue
         }
     }

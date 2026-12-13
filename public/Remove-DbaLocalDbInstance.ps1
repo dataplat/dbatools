@@ -24,8 +24,13 @@ function Remove-DbaLocalDbInstance {
         - remove a running instance or the automatic instance (MSSQLLocalDB) without -Force
 
     .PARAMETER Name
-        The private name of the instance to remove, such as ProjectTests. Accepts the output of
-        Get-DbaLocalDbInstance from the pipeline.
+        The private name of the instance to remove, such as ProjectTests.
+
+    .PARAMETER InputObject
+        Instances from the pipeline: reports of Get-DbaLocalDbInstance, or instance names. A report
+        is only applied on the computer it was read on and to an instance of the owner it names,
+        so a report of another Windows user never removes the current user's instance with the
+        same name.
 
     .PARAMETER Force
         Stops a running instance with SHUTDOWN before removing it, and allows removing the
@@ -83,14 +88,19 @@ function Remove-DbaLocalDbInstance {
     #>
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = "High")]
     param (
-        [Parameter(Mandatory, ValueFromPipeline, ValueFromPipelineByPropertyName)]
         [ValidateNotNullOrEmpty()]
         [string[]]$Name,
+        [Parameter(ValueFromPipeline)]
+        [object[]]$InputObject,
         [switch]$Force,
         [switch]$EnableException
     )
 
     begin {
+        if ((Test-Bound -ParameterName Name) -eq $PSCmdlet.MyInvocation.ExpectingInput) {
+            Stop-Function -Message "Name the instances with -Name or pipe them from Get-DbaLocalDbInstance, not both and not neither."
+            return
+        }
         if (-not $script:isWindows) {
             Stop-Function -Message "Remove-DbaLocalDbInstance is only supported on Windows."
             return
@@ -107,9 +117,12 @@ function Remove-DbaLocalDbInstance {
     process {
         if (Test-FunctionInterrupt) { return }
 
-        foreach ($requestedName in $Name) {
+        foreach ($target in (ConvertTo-LocalDbTarget -Name $Name -InputObject $InputObject)) {
+            if (-not $target.Name) {
+                Stop-Function -Message "A piped object has no instance name." -Continue
+            }
             # LocalDB ignores leading and trailing white space in instance names.
-            $instanceName = $requestedName.Trim()
+            $instanceName = $target.Name.Trim()
             if ($instanceName.StartsWith(".\")) {
                 $splatSharedName = @{
                     Message  = "$instanceName is a shared name. Instances are removed by their owner through the private name, after the shared name has been removed."
@@ -129,6 +142,15 @@ function Remove-DbaLocalDbInstance {
                     Continue    = $true
                 }
                 Stop-Function @splatReadFailure
+            }
+            $mismatch = Get-LocalDbTargetMismatch -Target $target -State $state
+            if ($mismatch) {
+                $splatMismatch = @{
+                    Message  = $mismatch
+                    Target   = $instanceName
+                    Continue = $true
+                }
+                Stop-Function @splatMismatch
             }
 
             # The first refusal that applies is reported.
@@ -182,7 +204,7 @@ function Remove-DbaLocalDbInstance {
             try {
                 if ($state.IsRunning) {
                     if (-not $localDbApi::Stop($instanceName, 0, [uint32]60)) {
-                        throw "It did not stop within 60 seconds and was not removed. Stop it with Stop-DbaLocalDbInstance -NoWait or -Kill first."
+                        throw "It did not stop within 60 seconds, or LocalDB could not acquire its locks to stop it, and it was not removed. Stop it with Stop-DbaLocalDbInstance -NoWait or -Kill first."
                     }
                     # The shutdown can take up to a minute. Check sharing and ownership again before deleting.
                     $stoppedState = Get-LocalDbInstanceState -Api $localDbApi -Name $instanceName

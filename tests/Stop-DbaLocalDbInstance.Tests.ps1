@@ -12,6 +12,7 @@ Describe $CommandName -Tag UnitTests {
             $expectedParameters = $TestConfig.CommonParameters
             $expectedParameters += @(
                 "Name",
+                "InputObject",
                 "Timeout",
                 "NoWait",
                 "Kill",
