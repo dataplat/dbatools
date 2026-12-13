@@ -335,6 +335,11 @@ function Invoke-DbaDbDataMasking {
                 return
             }
             if ($SourceValue -is [string]) {
+                # NVARCHAR(900) discarded only spaces beyond the limit. Keep the same exported
+                # key for padded CHAR and NCHAR values, and let SQL reject any other overflow.
+                if ($SourceValue.Length -gt 900 -and $SourceValue.TrimEnd([char]" ").Length -le 900) {
+                    $SourceValue = $SourceValue.Substring(0, 900)
+                }
                 $literal = "N'$($SourceValue.Replace("'", "''"))'"
             } elseif ($SourceValue -is [timespan]) {
                 # The value of a time column, which the conversion below takes for a date and refuses.
@@ -1417,6 +1422,10 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                     Write-ProgressHelper -Completed
                                 }
 
+                                # Standard updates can already be committed when a failed action or
+                                # composite skips the table result. Keep their mappings for export.
+                                $maskedTable = $true
+
                                 # Process Actions separately
                                 if ($columnsWithActions.Count -ge 1) {
                                     foreach ($columnObject in $columnsWithActions) {
@@ -1559,7 +1568,6 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                 }
 
                                 # Return the masking results
-                                $maskedTable = $true
                                 if ($maskingErrorFlag) {
                                     $maskingStatus = "Failed"
                                 } else {
