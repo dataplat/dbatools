@@ -28,7 +28,7 @@ git show refs/remotes/pr/<number>:bin/dbatools-buildref-index.json | Set-Content
 ./.github/scripts/Sync-BuildReferenceIndex.ps1 -Path $prIndex | Format-Table -AutoSize
 ```
 
-- **No output** - the pull request has every build, with the values of Microsoft. Check its `LastUpdated` too, see "Newer than development" in step 4: when it is newer, report the pull request as right and stop; when it is not, say so on the pull request.
+- **No output** - the pull request has every build, with the values of Microsoft. Check its `LastUpdated` too, with the check of "Newer than development" in step 4: when it prints nothing, report the pull request as right and stop; when it prints a value, say so on the pull request.
 - **Missing or Differs** - look up the rows on the page of Microsoft, then say so on the pull request, with the page as the source. Example: #10920 listed 15.0.4520 (2019 CU32 + GDR) with KB5136061, the KB of the GDR build 15.0.2220; Microsoft lists KB5136060.
 
 A maintainer can push the fix to the branch of the contributor instead of waiting for it, when the pull request allows edits from maintainers. Run the script of your own `development` checkout against a worktree of the pull request, never the copy of the script in the pull request: its branch can change the script as well, and the script would run with your rights. For the same reason, a pull request that changes more files than `bin/dbatools-buildref-index.json` is no plain buildref pull request - review it like any other instead.
@@ -39,12 +39,13 @@ git worktree add -b pr-<number>-fix ../dbatools-pr-<number> refs/remotes/pr/<num
 $fixIndex = (Resolve-Path -Path ../dbatools-pr-<number>/bin/dbatools-buildref-index.json).Path
 ./.github/scripts/Sync-BuildReferenceIndex.ps1 -Path $fixIndex -Apply    # Missing rows; a wrong value is a hand edit of $fixIndex
 ./.github/scripts/Sync-BuildReferenceIndex.ps1 -Path $fixIndex           # must report nothing now
+# Before the commit: the check of "Newer than development" in step 4 with $index = $fixIndex, and the LastUpdated it prints
 git -C ../dbatools-pr-<number> commit -a    # message with the (do Build) marker, see step 7
 git -C ../dbatools-pr-<number> push https://github.com/<headRepositoryOwner>/dbatools.git pr-<number>-fix:<headRefName>
 git worktree remove ../dbatools-pr-<number>
 ```
 
-A fix that only corrects values adds no build, so `LastUpdated` does not move by itself - move it by hand, see "Newer than development" in step 4.
+A fix that only corrects values adds no build, so `LastUpdated` does not move by itself - that is what the check before the commit is for.
 
 When the contributor pushed in the meantime, the push is rejected. Fetch the pull request again and check it again; never force the push.
 
@@ -101,14 +102,21 @@ The diff must show only new entries and the moved `LastUpdated`. Each entry look
 **Newer than development.** `Update-DbaBuildReference` and `Get-DbaBuild -Update` replace their copy only with an index whose `LastUpdated` is newer. So every change to the index, whoever makes it, must leave `LastUpdated` newer than on `development`, or nobody gets the change. The script does not see to that in three cases: a correction that adds no build, new builds that are not newer than the current `LastUpdated`, and a `LastUpdated` with a time of day, which the script writes back as midnight. Check it after every `-Apply` or hand edit, with `$index` set to the file you changed - `$prIndex` or `$fixIndex` for a pull request of somebody else:
 
 ```powershell
+$ErrorActionPreference = "Stop"
 $index = "bin/dbatools-buildref-index.json"
 git fetch origin development
-$current = Get-Date -Date (git show origin/development:bin/dbatools-buildref-index.json | Out-String | ConvertFrom-Json).LastUpdated
+if ($LASTEXITCODE) { throw "git fetch failed - the check needs the current development" }
+$developmentIndex = git show origin/development:bin/dbatools-buildref-index.json | Out-String
+if ($LASTEXITCODE) { throw "git show failed - the check needs the index of development" }
+$current = Get-Date -Date ($developmentIndex | ConvertFrom-Json).LastUpdated
 $new = Get-Date -Date (Get-Content -Path $index -Raw | ConvertFrom-Json).LastUpdated
-if ($new -le $current) { "Not newer than development - set LastUpdated to $($current.AddMinutes(1).ToString("yyyy-MM-ddTHH:mm:ss"))" }
+$wanted = $current.AddMinutes(1)
+$yesterday = (Get-Date).Date.AddDays(-1)
+if ($wanted -lt $yesterday) { $wanted = $yesterday }
+if ($new -le $current -or $new -gt (Get-Date)) { "Set LastUpdated to $($wanted.ToString("yyyy-MM-ddTHH:mm:ss"))" }
 ```
 
-Set it by hand to the value the check prints: the one of `development` plus one minute. Not the time of day - "LastUpdated is not in the future" in `Get-DbaBuild.Tests.ps1` compares it with the local clock of whoever runs the test, so 14:30 written in Europe fails on a runner in UTC for an hour. A later `-Apply` moves it on to the next release date as usual.
+When it prints a value, set `LastUpdated` to it by hand: the value of `development` plus one minute, or yesterday at midnight when that is later. That is newer than `development`, recent enough for the 45 days, and in the past for every runner. Never the time of day - "LastUpdated is not in the future" in `Get-DbaBuild.Tests.ps1` compares it with the local clock of whoever runs the test, so 14:30 written in Europe fails on a runner in UTC for an hour. A later `-Apply` moves it on to the next release date as usual.
 
 ## 5. What the script does not do
 
