@@ -1,0 +1,211 @@
+# Plan on the hosted runner. Loading dbatools requires the Windows test environment,
+# so find callers from the checked-out sources without importing the module.
+function Get-AzureRelatedTest {
+    param($ModuleBase, $ChangedFiles, $Tests)
+
+    $sources = @()
+    $selected = @{}
+    foreach ($path in $ChangedFiles) {
+        if ($path -match "\.md$") {
+            continue
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $ModuleBase $path) -PathType Leaf)) {
+            return
+        }
+        if ($path -match "^tests/([\w.-]+\.Tests\.ps1)$") {
+            # A change to a test alone does not change all users of the command.
+            $selected[$Matches[1]] = $true
+        } elseif ($path -match "^(?:public|private/functions)/([\w-]+)\.ps1$") {
+            $sources += $Matches[1]
+        } else {
+            return
+        }
+    }
+    if (-not $sources.Count -and -not $selected.Count) {
+        return
+    }
+    $selected["dbatools.Tests.ps1"] = $true
+    if (-not $sources.Count) {
+        $Tests | Where-Object { $selected[$PSItem.Name] }
+        return
+    }
+
+    # Include transitive callers and private helpers. Retain the harness's
+    # conservative text match (including references in diagnostic strings).
+    $callers = @{}
+    foreach ($folder in @("public", "private/functions")) {
+        $source = Join-Path $ModuleBase $folder
+        $splatScripts = @{
+            LiteralPath = $source
+            Filter      = "*.ps1"
+            Recurse     = $true
+            File        = $true
+        }
+        foreach ($file in Get-ChildItem @splatScripts) {
+            $tokens = $errors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors) {
+                Write-Warning "Cannot reliably determine dependencies for $($file.Name)."
+                return
+            }
+            $commands = $ast.FindAll({
+                    $args[0] -is [System.Management.Automation.Language.CommandAst]
+                }, $true)
+            $references = @(
+                foreach ($command in $commands) {
+                    $command.GetCommandName()
+                }
+                # Legacy discovery also includes command names followed by
+                # a space in messages. Keep that coverage alongside direct calls.
+                $code = $ast.Extent.Text -replace "(?s)<#.*?#>", ""
+                foreach ($mention in [regex]::Matches($code, "\w+-[\w-]+(?= |[},)])")) {
+                    $mention.Value
+                }
+            )
+            foreach ($callee in $references) {
+                if (-not $callee -or $callee -eq $file.BaseName) {
+                    continue
+                }
+                if (-not $callers.ContainsKey($callee)) {
+                    $callers[$callee] = @{}
+                }
+                $callers[$callee][$file.BaseName] = $true
+            }
+        }
+    }
+
+    # Resolve each root independently. A known file in a mixed change must
+    # never hide a helper for which we cannot establish any coverage.
+    $byCommand = @{}
+    foreach ($test in $Tests) {
+        $byCommand[$test.Name.Split(".")[0]] += @($test.Name)
+    }
+    foreach ($source in $sources) {
+        $found = $false
+        $visited = @{}
+        $pending = New-Object System.Collections.Queue
+        $pending.Enqueue($source)
+        while ($pending.Count) {
+            $name = $pending.Dequeue()
+            if ($visited[$name]) {
+                continue
+            }
+            $visited[$name] = $true
+            foreach ($fileName in $byCommand[$name]) {
+                $selected[$fileName] = $true
+                $found = $true
+            }
+            foreach ($caller in $callers[$name].Keys) {
+                $pending.Enqueue($caller)
+            }
+        }
+        if (-not $found) {
+            return
+        }
+    }
+    $Tests | Where-Object { $selected[$PSItem.Name] }
+}
+
+function New-AzureTestMatrix {
+    param(
+        [Parameter(Mandatory)]
+        [string]$ModuleBase,
+        [string]$BaseSha,
+        [string]$HeadSha
+    )
+    $ErrorActionPreference = "Stop"
+    $scenarios = [ordered]@{
+        SINGLE  = @{ InstanceSingle = "sql2022" }
+        MULTI   = [ordered]@{ InstanceMulti1 = "sql2022"; InstanceMulti2 = "sql2017" }
+        COPY    = [ordered]@{ InstanceCopy1 = "sql2017"; InstanceCopy2 = "sql2022" }
+        HADR    = @{ InstanceHadr = "sql2019" }
+        RESTART = @{ InstanceRestart = "sql2019" }
+        default = @{}
+    }
+    $planned = $BaseSha -or $HeadSha
+    $groups = @{}
+    if ($planned) {
+        . "$ModuleBase/tests/appveyor.common.ps1"
+        . "$ModuleBase/tests/pester.groups.ps1"
+        $tests = @(Get-ChildItem -File -Path "$ModuleBase/tests/*.Tests.ps1" | Where-Object {
+                $PSItem.Name.Split(".")[0] -notin ($TestsRunGroups.disabled + $TestsRunGroups.appveyor_disabled)
+            })
+        if ($BaseSha -notmatch "^[a-f0-9]{40}$" -or $HeadSha -notmatch "^[a-f0-9]{40}$" -or
+            (git -C $ModuleBase rev-parse HEAD) -ne $HeadSha) {
+            throw "Planning requires the PR's exact base and checked-out head."
+        }
+        $paths = @(git -C $ModuleBase diff --no-renames --name-only $BaseSha $HeadSha --)
+        $selected = @()
+        if ($LASTEXITCODE -ne 0) {
+            # The hosted pwsh wrapper propagates the last native exit code.
+            # A failed comparison has a safe full-suite fallback below.
+            Write-Warning "Git could not compare the PR revisions. Selecting every enabled test."
+            $global:LASTEXITCODE = 0
+        } else {
+            $splatSelection = @{
+                ModuleBase   = $ModuleBase
+                ChangedFiles = $paths
+                Tests        = $tests
+            }
+            $selected = @(Get-AzureRelatedTest @splatSelection | Sort-Object Name -Unique)
+        }
+        if (-not $selected.Count) {
+            Write-Host "Shared changes or no reliable PR selection. Running the full suite."
+            $selected = $tests
+        }
+
+        $assigned = @{}
+        foreach ($scenario in $scenarios.Keys) {
+            if ($scenario -eq "default") {
+                $files = @($selected | Where-Object { -not $assigned[$PSItem.Name] })
+            } else {
+                $files = @(Get-TestsForScenario -Scenario $scenario -AllTests $selected)
+            }
+            foreach ($file in $files) {
+                if ($assigned[$file.Name] -or $file.Name -notmatch "^[\w.-]+\.Tests\.ps1$") {
+                    throw "Ambiguous test assignment for $($file.Name)"
+                }
+                $assigned[$file.Name] = $true
+            }
+            $groups[$scenario] = @($files | Sort-Object -Property @{ Expression = { $PSItem.Name.Split("-")[-1] } }, Name)
+        }
+    }
+
+    $rows = @()
+    foreach ($scenario in $scenarios.Keys) {
+        $parts = 1
+        $files = @($groups[$scenario])
+        if ($planned -and -not $files.Count) {
+            continue
+        }
+        if ($scenario -eq "SINGLE") {
+            # Avoid five SQL startups for a handful of files. Large selections
+            # retain the same five parallel workers as a full development push.
+            $parts = 5
+            if ($planned) {
+                $parts = [math]::Min(5, [int][math]::Ceiling($files.Count / 5))
+            }
+        }
+        for ($index = 0; $index -lt $parts; $index++) {
+            $row = [ordered]@{ scenario = $scenario }
+            if ($scenario -eq "SINGLE") {
+                $row.part = "$($index + 1)/$parts"
+            }
+            $row += $scenarios[$scenario]
+            $row.label = $row.Values -join ", "
+            if ($planned) {
+                $first = [int][math]::Floor($index * $files.Count / $parts)
+                $last = [int][math]::Floor(($index + 1) * $files.Count / $parts) - 1
+                $row.files = $files[$first..$last].Name -join "|"
+                Write-Host "$($row.label) selected $($last - $first + 1) file(s)"
+            }
+            $row.sspi = $scenario -eq "SINGLE" -and $index -eq 0 -and
+                (-not $planned -or $assigned["Connect-DbaInstance.WindowsSspi.Tests.ps1"])
+            $rows += $row
+        }
+    }
+    if (-not $rows.Count) {
+        throw "An authorized build must have at least one test job."
+    }
+    [pscustomobject]@{ include = $rows }
+}
