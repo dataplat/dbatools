@@ -111,7 +111,17 @@ jobs:
           retry az network nic delete -g "$RG" -n "${VM}VMNic" || true
           retry az network public-ip delete -g "$RG" -n "${VM}PublicIP" || true
 
-          if ! leaked=$(az resource list -g "$RG" --query "[?name=='$VM' || name=='${VM}VMNic' || name=='${VM}PublicIP'].name" -o tsv); then
+          # Azure can change name casing. Match whole names and report the original spelling.
+          # With -e, an empty array joined to "" succeeds, but missing or non-array input fails.
+          if ! leaked=$(
+            az resource list -g "$RG" -o json |
+              jq -er --args '
+                ($ARGS.positional | map(ascii_downcase)) as $expected
+                | arrays
+                | map(.name | select(ascii_downcase | IN($expected[])))
+                | join("\n")
+              ' "$VM" "${VM}VMNic" "${VM}PublicIP"
+          ); then
             echo "::error::Could not verify ps3-smoke cleanup in $RG"
             exit 1
           fi
