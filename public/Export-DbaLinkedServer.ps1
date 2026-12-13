@@ -12,6 +12,8 @@ function Export-DbaLinkedServer {
 
         The service master key is read and unprotected on the Windows host of the instance. When that host is remote, this uses PowerShell remoting. When the command runs directly on the host, everything runs locally, so remote admin connections and PowerShell remoting are not required.
 
+        To do without remote admin connections and a reachable DAC port, set the configuration commands.passworddecryption.dac to Local (Set-DbatoolsConfig -FullName commands.passworddecryption.dac -Value Local). The command then opens no DAC itself, and the passwords are read over a DAC on the host of the instance, through PowerShell remoting like the service master key. That DAC uses Windows authentication as the remoting identity (-Credential, or the current user), which must be sysadmin on the instance; -SqlCredential is not used for it. A failover cluster instance still needs remote admin connections enabled. A DAC that is passed in as -SqlInstance is used either way.
+
         Use -ExcludePassword to skip password decryption entirely; no DAC is opened and the Windows host is not accessed then.
 
     .PARAMETER SqlInstance
@@ -150,6 +152,13 @@ function Export-DbaLinkedServer {
                     # Do we have a dedicated admin connection already?
                     $dacConnected = Test-DacConnection -InputObject $instance
 
+                    # With the configuration commands.passworddecryption.dac set to Local, Get-DecryptedObject reads the passwords over a
+                    # dedicated admin connection on the host, so none is opened here. One that is passed in is still used.
+                    if ($dacNeeded -and -not $dacConnected -and (Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac") -eq "Local") {
+                        Write-Message -Level Verbose -Message "The passwords are read over a dedicated admin connection on the host."
+                        $dacNeeded = $false
+                    }
+
                     if ($dacNeeded) {
                         if ($dacConnected) {
                             Write-Message -Level Verbose -Message "Reusing dedicated admin connection for password retrieval."
@@ -171,7 +180,7 @@ function Export-DbaLinkedServer {
                             $dacOpened = $true
                         }
                     } else {
-                        Write-Message -Level Verbose -Message "Opening or reusing normal connection because passwords are excluded."
+                        Write-Message -Level Verbose -Message "Opening or reusing normal connection because passwords are excluded or read on the host."
                         $server = Connect-DbaInstance -SqlInstance $instance -SqlCredential $SqlCredential -MinimumVersion 9
                     }
                     $InputObject = $server.LinkedServers

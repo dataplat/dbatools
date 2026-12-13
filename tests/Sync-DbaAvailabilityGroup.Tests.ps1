@@ -789,7 +789,7 @@ WHERE e.is_admin_endpoint = 1
             $heldDacResult | Should -BeNullOrEmpty
             # One warning of the command itself, one of Copy-DbaCredential, which tries to open its own. The warning variable also
             # holds the warnings of Connect-DbaInstance, which both commands keep off the console.
-            @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to *Use -ExcludePassword to skip the passwords.*" }) | Should -HaveCount 2
+            @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to *Use -ExcludePassword to skip the passwords, or read them over a DAC on the host*commands.passworddecryption.dac -Value Local*" }) | Should -HaveCount 2
             @($WarnVar | Where-Object { "$PSItem" -like "*The commands that copy passwords will try to open their own.*" }) | Should -HaveCount 1
         }
 
@@ -804,6 +804,25 @@ WHERE e.is_admin_endpoint = 1
             }
             $heldDacError | Should -Not -BeNullOrEmpty
             $heldDacError.FullyQualifiedErrorId | Should -BeLike "dbatools_Sync-DbaAvailabilityGroup*"
+        }
+
+        Context "With the configuration commands.passworddecryption.dac set to Local" {
+            BeforeAll {
+                $previousDacLocation = Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac"
+                Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value "Local"
+            }
+
+            AfterAll {
+                Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value $previousDacLocation
+            }
+
+            It "Opens no dedicated admin connection of its own" {
+                # The passwords are read over a dedicated admin connection on the host, which fails while the test holds the
+                # DAC. The warning names that one, and the DAC that the command opens without the configuration is not tried.
+                $null = Sync-DbaAvailabilityGroup @splatHeldDacSync -WarningAction SilentlyContinue
+                @($WarnVar | Where-Object { "$PSItem" -like "*Could not open the dedicated admin connection on * over tcp:*" }) | Should -Not -BeNullOrEmpty
+                @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to*" }) | Should -BeNullOrEmpty
+            }
         }
     }
 }

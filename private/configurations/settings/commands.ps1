@@ -22,3 +22,6 @@ Set-DbatoolsConfig -FullName 'commands.get-dbadbtable.clearandinitialize' -Value
 
 # Invoke-TlsWebRequest
 Set-DbatoolsConfig -FullName 'commands.invoke-tlswebrequest.disableautoproxy' -Value $false -Initialize -Validation bool -Description "Disable automatic system proxy detection in Invoke-TlsWebRequest. Set to true to skip auto-detection of the system proxy (useful if auto-detection causes issues in your environment)."
+
+# Copy-DbaCredential, Copy-DbaDbMail, Copy-DbaLinkedServer, Export-DbaCredential, Export-DbaInstance, Export-DbaLinkedServer, Start-DbaMigration, Sync-DbaAvailabilityGroup
+Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value "Remote" -Initialize -Validation daclocation -Description "Where the commands that decrypt the passwords of credentials, linked servers and database mail open the dedicated admin connection (DAC) they need. Remote (default): from the machine that runs dbatools, which needs remote admin connections enabled on the instance and the DAC port reachable from that machine. Local: on the host of the instance, through PowerShell remoting like the service master key, with Windows authentication as the remoting identity, which must be sysadmin. A standalone instance then needs neither remote admin connections nor SQL Browser; a failover cluster instance still needs remote admin connections enabled."

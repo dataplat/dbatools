@@ -36,7 +36,7 @@ function Start-DbaMigration {
 
         By default, databases will be migrated to the destination SQL Server's default data and log directories. You can override this by specifying -ReuseSourceFolderStructure. Filestreams and filegroups are also migrated. Safety is emphasized.
 
-        Migrating credentials, database mail accounts and linked servers includes their stored passwords. Decrypting those requires a dedicated admin connection (DAC) to the source instance and Windows administrator access to its host; when this command runs on a different machine than the source instance, that means remote admin connections enabled on the source instance, its DAC TCP port reachable, and PowerShell remoting to its host. As SQL Server only allows one DAC per instance, this command opens a single one and hands it to all three copy operations instead of letting each open its own. See Copy-DbaCredential, Copy-DbaDbMail and Copy-DbaLinkedServer for the details and prerequisites.
+        Migrating credentials, database mail accounts and linked servers includes their stored passwords. Decrypting those requires a dedicated admin connection (DAC) to the source instance and Windows administrator access to its host; when this command runs on a different machine than the source instance, that means remote admin connections enabled on the source instance, its DAC TCP port reachable, and PowerShell remoting to its host. As SQL Server only allows one DAC per instance, this command opens a single one and hands it to all three copy operations instead of letting each open its own. See Copy-DbaCredential, Copy-DbaDbMail and Copy-DbaLinkedServer for the details and prerequisites. With the configuration commands.passworddecryption.dac set to Local, this command opens no DAC, and the three copy operations read the passwords over a DAC on the source host instead; see Copy-DbaCredential.
 
         Use -ExcludePassword, or exclude all three of Credentials, DatabaseMail and LinkedServers, if no DAC should be opened at all.
 
@@ -378,6 +378,13 @@ function Start-DbaMigration {
 
                 # Do we have a dedicated admin connection already?
                 $dacConnected = Test-DacConnection -InputObject $Source
+
+                # With the configuration commands.passworddecryption.dac set to Local, the three commands that copy passwords read them
+                # over a dedicated admin connection on the host, so none is opened here. One that is passed in is still used.
+                if ($dacNeeded -and -not $dacConnected -and (Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac") -eq "Local") {
+                    Write-Message -Level Verbose -Message "The commands that copy passwords read them over a dedicated admin connection on the host."
+                    $dacNeeded = $false
+                }
 
                 if ($dacNeeded) {
                     if ($dacConnected) {

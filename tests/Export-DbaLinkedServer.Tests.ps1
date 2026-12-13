@@ -118,7 +118,78 @@ Describe $CommandName -Tag IntegrationTests {
             $dacResult = Export-DbaLinkedServer -SqlInstance $TestConfig.InstanceSingle -Passthru -WarningAction SilentlyContinue
             $dacResult | Should -BeNullOrEmpty
             # The warning variable also holds the warning of Connect-DbaInstance, which the command keeps off the console.
-            @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to $($TestConfig.InstanceSingle), which is needed to decrypt the passwords.*Use -ExcludePassword to skip the passwords.*" }) | Should -HaveCount 1
+            @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to $($TestConfig.InstanceSingle), which is needed to decrypt the passwords.*Use -ExcludePassword to skip the passwords, or read them over a DAC on the host*commands.passworddecryption.dac -Value Local*" }) | Should -HaveCount 1
+        }
+    }
+
+    Context "With the configuration commands.passworddecryption.dac set to Local" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A linked server with a remote login and a password, so that the export has a password to decrypt.
+            $localDacLinkedServer = "dbatoolsci_localdac_$(Get-Random)"
+            $localDacPassword = "dbatools.IO-$(Get-Random)"
+            $createLocalDacLinkedServer = @"
+EXEC master.dbo.sp_addlinkedserver @server = N'$localDacLinkedServer', @srvproduct = N'SQL Server';
+EXEC master.dbo.sp_addlinkedsrvlogin @rmtsrvname = N'$localDacLinkedServer', @useself = N'False', @locallogin = NULL, @rmtuser = N'dbatoolsci_remoteuser', @rmtpassword = N'$localDacPassword';
+"@
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query $createLocalDacLinkedServer
+
+            $previousDacLocation = Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac"
+            Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value "Local"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value $previousDacLocation
+            $dropLocalDacLinkedServer = @"
+EXEC master.dbo.sp_dropserver @server = N'$localDacLinkedServer', @droplogins = 'droplogins';
+"@
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query $dropLocalDacLinkedServer
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Exports the password, read over a dedicated admin connection on the host" {
+            $splatLocalDacExport = @{
+                SqlInstance  = $TestConfig.InstanceSingle
+                LinkedServer = $localDacLinkedServer
+                Passthru     = $true
+            }
+            $localDacResult = Export-DbaLinkedServer @splatLocalDacExport
+            $WarnVar | Should -BeNullOrEmpty
+            "$localDacResult" | Should -BeLike "*@rmtuser=N'dbatoolsci_remoteuser',@rmtpassword='$localDacPassword'*"
+        }
+
+        Context "While the dedicated admin connection is in use" {
+            BeforeAll {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+                $heldDac = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle -DedicatedAdminConnection
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+
+            AfterAll {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+                $null = $heldDac | Disconnect-DbaInstance
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+
+            It "Opens no dedicated admin connection of its own" {
+                # The passwords are read over a dedicated admin connection on the host, which fails while the test holds the
+                # DAC. The warning names that one, and the DAC that the command opens without the configuration is not tried.
+                $splatHeldDacExport = @{
+                    SqlInstance   = $TestConfig.InstanceSingle
+                    LinkedServer  = $localDacLinkedServer
+                    Passthru      = $true
+                    WarningAction = "SilentlyContinue"
+                }
+                $null = Export-DbaLinkedServer @splatHeldDacExport
+                @($WarnVar | Where-Object { "$PSItem" -like "*Could not read the passwords over a dedicated admin connection on the host of *Could not open the dedicated admin connection on * over tcp:*" }) | Should -HaveCount 1
+                @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to*" }) | Should -BeNullOrEmpty
+            }
         }
     }
 }

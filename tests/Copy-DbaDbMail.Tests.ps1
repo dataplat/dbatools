@@ -269,7 +269,31 @@ RAISERROR (N'dbatoolsci: the configuration cannot be changed', 16, 1);
             $dacResult = Copy-DbaDbMail -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 -WarningAction SilentlyContinue
             $dacResult | Should -BeNullOrEmpty
             # The warning variable also holds the warning of Connect-DbaInstance, which the command keeps off the console.
-            @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to $($TestConfig.InstanceCopy1), which is needed to decrypt the passwords.*Use -ExcludePassword to skip the passwords.*" }) | Should -HaveCount 1
+            @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to $($TestConfig.InstanceCopy1), which is needed to decrypt the passwords.*Use -ExcludePassword to skip the passwords, or read them over a DAC on the host*commands.passworddecryption.dac -Value Local*" }) | Should -HaveCount 1
+        }
+
+        Context "With the configuration commands.passworddecryption.dac set to Local" {
+            BeforeAll {
+                $previousDacLocation = Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac"
+                Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value "Local"
+            }
+
+            AfterAll {
+                Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value $previousDacLocation
+            }
+
+            It "Opens no dedicated admin connection of its own" {
+                # The command opens no DAC of its own, so it runs while the test holds the DAC. The configuration values need
+                # no password, so nothing has to be decrypted.
+                $splatLocalDacCopy = @{
+                    Source      = $TestConfig.InstanceCopy1
+                    Destination = $TestConfig.InstanceCopy2
+                    Type        = "ConfigurationValues"
+                }
+                $localDacResult = Copy-DbaDbMail @splatLocalDacCopy
+                $localDacResult | Should -Not -BeNullOrEmpty
+                $WarnVar | Should -BeNullOrEmpty
+            }
         }
     }
 }

@@ -30,7 +30,7 @@ function Sync-DbaAvailabilityGroup {
 
         Copying credentials, database mail accounts and linked servers includes the stored passwords, and decrypting those requires a dedicated admin connection (DAC) to the primary plus Windows administrator access to its host. As SQL Server only allows one DAC per instance, this command opens a single DAC and hands it to all three of those copy operations instead of letting each of them open its own. Use -ExcludePassword if no DAC should be opened at all.
 
-        The DAC is opened from the machine you run this command on. When that machine is different from the host of the primary, the primary needs remote admin connections enabled, its DAC TCP port reachable, and the service master key is read over PowerShell remoting. See Copy-DbaCredential, Copy-DbaDbMail and Copy-DbaLinkedServer for the details and prerequisites.
+        The DAC is opened from the machine you run this command on. When that machine is different from the host of the primary, the primary needs remote admin connections enabled, its DAC TCP port reachable, and the service master key is read over PowerShell remoting. See Copy-DbaCredential, Copy-DbaDbMail and Copy-DbaLinkedServer for the details and prerequisites. With the configuration commands.passworddecryption.dac set to Local, this command opens no DAC, and the three copy operations read the passwords over a DAC on the host of the primary instead; see Copy-DbaCredential.
 
     .PARAMETER Primary
         The primary replica SQL Server instance for the availability group. This is the source server from which all server-level objects will be copied.
@@ -354,6 +354,13 @@ function Sync-DbaAvailabilityGroup {
                 # Do we need a dedicated admin connection to the primary for password retrieval?
                 # If not all of the three are excluded, we do. If passwords are excluded, we don't.
                 $dacNeeded = -not $ExcludePassword -and ($Exclude -notcontains "Credentials" -or $Exclude -notcontains "DatabaseMail" -or $Exclude -notcontains "LinkedServers")
+
+                # With the configuration commands.passworddecryption.dac set to Local, the three commands that copy passwords read them
+                # over a dedicated admin connection on the host of the primary, so none is opened here. One that is passed in is still used.
+                if ($dacNeeded -and -not $serverDac -and (Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac") -eq "Local") {
+                    Write-Message -Level Verbose -Message "The commands that copy passwords read them over a dedicated admin connection on the host."
+                    $dacNeeded = $false
+                }
 
                 # We open the DAC as late as possible and close it as early as possible, because SQL Server only allows one DAC per instance.
                 if ($dacNeeded -and -not $serverDac) {
