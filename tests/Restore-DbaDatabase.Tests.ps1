@@ -1201,6 +1201,54 @@ COMMIT TRAN dbatoolstest
     }
 
 
+    Context "A gap in the log chain after the full backup" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $gapSourceName = "dbatoolsci_lsngap_$(Get-Random)"
+            $gapTargetName = "$($gapSourceName)_copy"
+            $gapBackupPath = "$backupPath\$gapSourceName"
+            $null = New-Item -Path $gapBackupPath -ItemType Directory
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $gapSourceName -RecoveryModel Full
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $gapSourceName -Query "CREATE TABLE dbo.Rows (Id int IDENTITY PRIMARY KEY);"
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $gapSourceName -Type Full -Path $gapBackupPath -FilePath "full.bak"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $gapSourceName -Query "INSERT dbo.Rows DEFAULT VALUES;"
+            $gapFirstLog = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $gapSourceName -Type Log -Path $gapBackupPath -FilePath "first.trn"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $gapSourceName -Query "INSERT dbo.Rows DEFAULT VALUES;"
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $gapSourceName -Type Log -Path $gapBackupPath -FilePath "second.trn"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $gapSourceName, $gapTargetName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Refuses a full backup and the only log backup after a gap, and creates no database" {
+            # The LSN check has to look at the chain also when a single log backup follows the full backup, on Windows
+            # PowerShell 5.1 as well. Otherwise the full backup is restored, the log backup fails and the database is left restoring.
+            # Piped backup history, because Restore-DbaDatabase turns it into PSCustomObjects, which have no Count on 5.1;
+            # the BackupHistory objects of -Path have one.
+            $historyWithGap = Get-DbaDbBackupHistory -SqlInstance $TestConfig.InstanceSingle -Database $gapSourceName -Last | Where-Object { $PSItem.Path -notcontains $gapFirstLog.BackupPath }
+            $splatRestoreWithGap = @{
+                SqlInstance          = $TestConfig.InstanceSingle
+                DatabaseName         = $gapTargetName
+                ReplaceDbNameInFile  = $true
+                TrustDbBackupHistory = $true
+                WarningAction        = "SilentlyContinue"
+            }
+            $restoreResult = $historyWithGap | Restore-DbaDatabase @splatRestoreWithGap
+
+            $restoreResult | Should -BeNullOrEmpty
+            @($WarnVar | Where-Object { "$PSItem" -like "*Break in LSN Chain*" }) | Should -HaveCount 1
+            Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $gapTargetName | Should -BeNullOrEmpty
+        }
+    }
+
     Context "Warn if OutputScriptOnly and VerifyOnly specified together #6987" {
         It "Should return a warning" {
             $restoreOutput = Restore-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name StopAt2 -Path "$($TestConfig.appveyorlabrepo)\sql2008-backups\StopAt" -OutputScriptOnly -VerifyOnly -WarningAction SilentlyContinue

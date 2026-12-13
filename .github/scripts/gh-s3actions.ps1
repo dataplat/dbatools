@@ -666,6 +666,71 @@ Describe "S3 Backup Integration Tests" -Tag "IntegrationTests", "S3" {
         }
     }
 
+    Context "Test-DbaLastBackup with a backup in S3" {
+        BeforeAll {
+            # A backup in S3 has no file on the disks of the instance, so the command cannot check it before the restore. It has
+            # to restore it anyway and run DBCC CHECKDB on the restored database.
+            $script:LastBackupDbName = "dbatoolsci_s3lastbackup"
+
+            $null = New-DbaDatabase -SqlInstance localhost -SqlCredential $cred -Name $script:LastBackupDbName -RecoveryModel Full
+
+            $server = Connect-DbaInstance -SqlInstance localhost -SqlCredential $cred
+            $server.Query("CREATE TABLE LastBackupTest (ID INT)", $script:LastBackupDbName)
+            $server.Query("INSERT INTO LastBackupTest VALUES (1)", $script:LastBackupDbName)
+
+            $splatBackup = @{
+                SqlInstance       = "localhost"
+                SqlCredential     = $cred
+                Database          = $script:LastBackupDbName
+                StorageBaseUrl    = $script:S3BaseUrl
+                StorageCredential = $script:S3CredentialName
+                FilePath          = "$($script:LastBackupDbName)_full.bak"
+                Type              = "Full"
+            }
+            $null = Backup-DbaDatabase @splatBackup
+        }
+
+        AfterAll {
+            $null = Remove-DbaDatabase -SqlInstance localhost -SqlCredential $cred -Database $script:LastBackupDbName, "dbatools-testrestore-$($script:LastBackupDbName)" -Confirm:$false
+        }
+
+        It "Should restore the last backup and check the restored database" {
+            $splatTest = @{
+                SqlInstance       = "localhost"
+                SqlCredential     = $cred
+                Database          = $script:LastBackupDbName
+                StorageCredential = $script:S3CredentialName
+            }
+            $result = Test-DbaLastBackup @splatTest
+
+            @($result).Count | Should -Be 1
+            $result.BackupFiles | Should -BeLike "$($script:S3BaseUrl)/*"
+            $result.FileExists | Should -BeTrue
+            $result.RestoreResult | Should -Be "Success"
+            $result.DbccResult | Should -Be "Success"
+        }
+
+        It "Should restore the last backup on another destination" {
+            # Another name of the same instance, which the command treats as another server. The backup of another server has
+            # to be at a place both servers reach, and a URL is such a place.
+            $splatTest = @{
+                SqlInstance              = "localhost"
+                SqlCredential            = $cred
+                Database                 = $script:LastBackupDbName
+                Destination              = "127.0.0.1"
+                DestinationSqlCredential = $cred
+                StorageCredential        = $script:S3CredentialName
+            }
+            $result = Test-DbaLastBackup @splatTest
+
+            @($result).Count | Should -Be 1
+            "$($result.TestServer)" | Should -Be "127.0.0.1"
+            $result.FileExists | Should -BeTrue
+            $result.RestoreResult | Should -Be "Success"
+            $result.DbccResult | Should -Be "Success"
+        }
+    }
+
     Context "Cleanup" {
         It "Should remove the S3 credential" {
             $splatRemoveCred = @{

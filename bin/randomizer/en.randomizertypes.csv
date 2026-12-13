@@ -140,6 +140,7 @@ Random,Guid,
 Random,Hash,
 Random,Hexadecimal,
 Random,Int,
+Random,KeepFormat,Value
 Random,Long,
 Random,Number,
 Random,Odd,
