@@ -318,6 +318,7 @@ function Sync-DbaAvailabilityGroup {
 
             # Set before the try, so the finally knows whether a dedicated admin connection of ours is still open.
             $dacOpened = $false
+            $dacOnHost = $false
             try {
                 if ($Exclude -notcontains "SpConfigure") {
                     Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing SQL Server Configuration"
@@ -360,6 +361,7 @@ function Sync-DbaAvailabilityGroup {
                 if ($dacNeeded -and -not $serverDac -and (Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac") -eq "Local") {
                     Write-Message -Level Verbose -Message "The commands that copy passwords read them over a dedicated admin connection on the host."
                     $dacNeeded = $false
+                    $dacOnHost = $true
                 }
 
                 # We open the DAC as late as possible and close it as early as possible, because SQL Server only allows one DAC per instance.
@@ -400,19 +402,33 @@ function Sync-DbaAvailabilityGroup {
                     $passwordServer = $server
                 }
 
+                # With Local, the dedicated admin connection fails inside the commands that copy passwords, not here, so they
+                # get -EnableException to stop the sync as a failed connection here does. Otherwise they keep warning, and
+                # a default value of the caller for their -EnableException still applies.
+                $splatPasswordCopy = @{
+                    Source          = $passwordServer
+                    Destination     = $secondaries
+                    Credential      = $Credential
+                    ExcludePassword = $ExcludePassword
+                    Force           = $Force
+                }
+                if ($EnableException -and $dacOnHost) {
+                    $splatPasswordCopy.EnableException = $true
+                }
+
                 if ($Exclude -notcontains "Credentials") {
                     Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing SQL credentials"
-                    Copy-DbaCredential -Source $passwordServer -Destination $secondaries -Credential $Credential -ExcludePassword:$ExcludePassword -Force:$Force
+                    Copy-DbaCredential @splatPasswordCopy
                 }
 
                 if ($Exclude -notcontains "DatabaseMail") {
                     Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing database mail"
-                    Copy-DbaDbMail -Source $passwordServer -Destination $secondaries -Credential $Credential -ExcludePassword:$ExcludePassword -Force:$Force
+                    Copy-DbaDbMail @splatPasswordCopy
                 }
 
                 if ($Exclude -notcontains "LinkedServers") {
                     Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing linked servers"
-                    Copy-DbaLinkedServer -Source $passwordServer -Destination $secondaries -Credential $Credential -ExcludePassword:$ExcludePassword -Force:$Force
+                    Copy-DbaLinkedServer @splatPasswordCopy
                 }
 
                 # Disconnect is important because it is a DAC, but only if we opened it ourselves.

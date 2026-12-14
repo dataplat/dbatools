@@ -368,6 +368,7 @@ function Start-DbaMigration {
         # end of the migration: a stop while the normal connection is opened skips the catch of the connections, and
         # SQL Server allows only one dedicated admin connection per instance.
         $dacOpened = $false
+        $dacOnHost = $false
         try {
             try {
                 # Do we need a dedicated admin connection to the source for password retrieval?
@@ -384,6 +385,7 @@ function Start-DbaMigration {
                 if ($dacNeeded -and -not $dacConnected -and (Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac") -eq "Local") {
                     Write-Message -Level Verbose -Message "The commands that copy passwords read them over a dedicated admin connection on the host."
                     $dacNeeded = $false
+                    $dacOnHost = $true
                 }
 
                 if ($dacNeeded) {
@@ -461,24 +463,36 @@ function Start-DbaMigration {
                 Copy-DbaServerRole -Source $sourceserver -Destination $Destination -DestinationSqlCredential $DestinationSqlCredential -Force:$Force
             }
 
+            # The three commands that copy passwords use the dedicated admin connection, if there is one. With Local, it fails
+            # inside them, not here, so they get -EnableException to stop the migration as a failed connection here does.
+            # Otherwise they keep warning, and a default value of the caller for their -EnableException still applies.
+            if ($dacNeeded) {
+                $passwordSource = $sourceServerDac
+            } else {
+                $passwordSource = $sourceserver
+            }
+            $splatPasswordCopy = @{
+                Source                   = $passwordSource
+                Destination              = $Destination
+                DestinationSqlCredential = $DestinationSqlCredential
+                Credential               = $Credential
+                ExcludePassword          = $ExcludePassword
+                Force                    = $Force
+            }
+            if ($EnableException -and $dacOnHost) {
+                $splatPasswordCopy.EnableException = $true
+            }
+
             if ($Exclude -notcontains 'Credentials') {
                 Write-ProgressHelper -StepNumber ($stepCounter++) -Message "Migrating SQL credentials"
                 Write-Message -Level Verbose -Message "Migrating SQL credentials"
-                if ($dacNeeded) {
-                    Copy-DbaCredential -Source $sourceServerDac -Destination $Destination -DestinationSqlCredential $DestinationSqlCredential -Credential $Credential -ExcludePassword:$ExcludePassword -Force:$Force
-                } else {
-                    Copy-DbaCredential -Source $sourceserver -Destination $Destination -DestinationSqlCredential $DestinationSqlCredential -Credential $Credential -ExcludePassword:$ExcludePassword -Force:$Force
-                }
+                Copy-DbaCredential @splatPasswordCopy
             }
 
             if ($Exclude -notcontains 'DatabaseMail') {
                 Write-ProgressHelper -StepNumber ($stepCounter++) -Message "Migrating database mail"
                 Write-Message -Level Verbose -Message "Migrating database mail"
-                if ($dacNeeded) {
-                    Copy-DbaDbMail -Source $sourceServerDac -Destination $Destination -DestinationSqlCredential $DestinationSqlCredential -Credential $Credential -ExcludePassword:$ExcludePassword -Force:$Force
-                } else {
-                    Copy-DbaDbMail -Source $sourceserver -Destination $Destination -DestinationSqlCredential $DestinationSqlCredential -Credential $Credential -ExcludePassword:$ExcludePassword -Force:$Force
-                }
+                Copy-DbaDbMail @splatPasswordCopy
             }
 
             if ($Exclude -notcontains 'CentralManagementServer') {
@@ -564,11 +578,7 @@ function Start-DbaMigration {
             if ($Exclude -notcontains 'LinkedServers') {
                 Write-ProgressHelper -StepNumber ($stepCounter++) -Message "Migrating linked servers"
                 Write-Message -Level Verbose -Message "Migrating linked servers"
-                if ($dacNeeded) {
-                    Copy-DbaLinkedServer -Source $sourceServerDac -Destination $Destination -DestinationSqlCredential $DestinationSqlCredential -Credential $Credential -ExcludePassword:$ExcludePassword -Force:$Force
-                } else {
-                    Copy-DbaLinkedServer -Source $sourceserver -Destination $Destination -DestinationSqlCredential $DestinationSqlCredential -Credential $Credential -ExcludePassword:$ExcludePassword -Force:$Force
-                }
+                Copy-DbaLinkedServer @splatPasswordCopy
             }
 
             if ($Exclude -notcontains 'DataCollector') {

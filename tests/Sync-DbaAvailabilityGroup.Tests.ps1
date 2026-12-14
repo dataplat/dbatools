@@ -823,6 +823,12 @@ WHERE e.is_admin_endpoint = 1
                 @($WarnVar | Where-Object { "$PSItem" -like "*Could not open the dedicated admin connection on * over tcp:*" }) | Should -Not -BeNullOrEmpty
                 @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to*" }) | Should -BeNullOrEmpty
             }
+
+            It "Stops under EnableException as well" {
+                # The dedicated admin connection on the host fails inside Copy-DbaCredential. The sync must stop there, as it
+                # does when its own connection fails, and not go on with the objects after the credentials.
+                { Sync-DbaAvailabilityGroup @splatHeldDacSync -EnableException } | Should -Throw "*Could not open the dedicated admin connection on * over tcp:*"
+            }
         }
     }
 }

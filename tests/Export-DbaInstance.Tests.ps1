@@ -885,6 +885,56 @@ EXEC sp_dropmessage $exportedCustomErrorId, 'all'
                 @($WarnVar | Where-Object { "$PSItem" -like "*Could not open the dedicated admin connection on * over tcp:*" }) | Should -Not -BeNullOrEmpty
                 @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to*" }) | Should -BeNullOrEmpty
             }
+
+            Context "With an earlier export in the same folder" {
+                BeforeAll {
+                    $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                    # With -Force the export goes to the same folder every time. The earlier export is written without the
+                    # passwords, which needs no dedicated admin connection, into a folder of this context.
+                    $splatForcedExportFolder = @{
+                        Path        = "$exportDir\forced-$(Get-Random)"
+                        ItemType    = "Directory"
+                        ErrorAction = "Stop"
+                    }
+                    $forcedExportFolder = New-Item @splatForcedExportFolder
+                    $forcedExportPath = $forcedExportFolder.FullName
+                    $splatEarlierExport = $splatExportCredentials.Clone()
+                    $splatEarlierExport.Path = $forcedExportPath
+                    $splatEarlierExport.Force = $true
+                    $splatEarlierExport.ExcludePassword = $true
+                    $earlierFile = Export-DbaInstance @splatEarlierExport | Where-Object Name -eq "credentials.sql"
+                    $earlierHash = (Get-FileHash -Path $earlierFile.FullName).Hash
+
+                    $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+                }
+
+                AfterAll {
+                    # Only the folder that this context created.
+                    if ($forcedExportFolder) {
+                        $splatRemoveForcedExport = @{
+                            LiteralPath = $forcedExportFolder.FullName
+                            Recurse     = $true
+                            Force       = $true
+                            ErrorAction = "SilentlyContinue"
+                        }
+                        Remove-Item @splatRemoveForcedExport
+                    }
+                }
+
+                It "Leaves the earlier credentials.sql out of the result when the passwords cannot be read" {
+                    # The earlier credentials.sql was listed again as exported.
+                    $earlierFile | Should -Not -BeNullOrEmpty
+                    $splatForcedExport = $splatExportCredentials.Clone()
+                    $splatForcedExport.Path = $forcedExportPath
+                    $splatForcedExport.Force = $true
+                    $splatForcedExport.WarningAction = "SilentlyContinue"
+                    $forcedResults = Export-DbaInstance @splatForcedExport
+                    @($WarnVar | Where-Object { "$PSItem" -like "*Could not open the dedicated admin connection on * over tcp:*" }) | Should -Not -BeNullOrEmpty
+                    $forcedResults | Where-Object Name -eq "credentials.sql" | Should -BeNullOrEmpty
+                    (Get-FileHash -Path $earlierFile.FullName).Hash | Should -Be $earlierHash
+                }
+            }
         }
     }
 

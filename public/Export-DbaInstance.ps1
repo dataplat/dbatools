@@ -382,8 +382,17 @@ function Export-DbaInstance {
                     if ($Exclude -notcontains 'Credentials') {
                         Write-Message -Level Verbose -Message "Exporting SQL credentials"
                         Write-ProgressHelper -StepNumber ($stepCounter++) -Message "Exporting SQL credentials"
-                        $null = Export-DbaCredential -SqlInstance $server -Credential $Credential -FilePath "$exportPath\credentials.sql" -ExcludePassword:$ExcludePassword -EnableException:$EnableException
-                        Get-ChildItem -ErrorAction Ignore -Path "$exportPath\credentials.sql"
+                        # With Local, the passwords can fail to be read inside Export-DbaCredential, which then writes and returns
+                        # no file, while -Force keeps the file of an earlier export here. So its own output is returned.
+                        $splatExportCredential = @{
+                            SqlInstance     = $server
+                            Credential      = $Credential
+                            FilePath        = "$exportPath\credentials.sql"
+                            ExcludePassword = $ExcludePassword
+                            Passthru        = $false
+                            EnableException = $EnableException
+                        }
+                        Export-DbaCredential @splatExportCredential
                     }
 
                     if ($Exclude -notcontains 'Logins') {
