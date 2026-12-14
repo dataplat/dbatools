@@ -10,6 +10,8 @@ on:
       - ".github/scripts/Build-MinioCiImage.sh"
       - ".github/scripts/Test-MinioCiSupplyChain.ps1"
       - ".github/scripts/Test-Ps3SmokeCleanup.sh"
+      - ".github/scripts/integration_impact.py"
+      - ".github/scripts/test_integration_impact.py"
       - ".github/docker/minio/**"
       - ".github/workflows/**"
   push:
@@ -25,6 +27,8 @@ on:
       - ".github/scripts/Build-MinioCiImage.sh"
       - ".github/scripts/Test-MinioCiSupplyChain.ps1"
       - ".github/scripts/Test-Ps3SmokeCleanup.sh"
+      - ".github/scripts/integration_impact.py"
+      - ".github/scripts/test_integration_impact.py"
       - ".github/docker/minio/**"
       - ".github/workflows/**"
   workflow_dispatch:
@@ -56,6 +60,14 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check integration test selection against local Git merges
+        run: |
+          if ! python3 -c "import yaml" 2> /dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y python3-yaml
+          fi
+          python3 .github/scripts/test_integration_impact.py
 
       - name: Run actionlint
         shell: pwsh

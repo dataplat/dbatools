@@ -304,6 +304,18 @@ FROM Numbers;
             $verboseText | Should -Not -Match "Using connection string"
 
             $script:destinationMaster = & $script:connectDestinationDatabase "master"
+            # Reproduce the lookup used during promotion on a token connection with a warm SMO collection.
+            $script:destinationMaster.DatabaseEngineEdition | Should -Be "SqlDatabase"
+            $script:destinationMaster.Databases.Refresh()
+            $script:destinationMaster.Databases[$databaseName].Name | Should -Be $databaseName
+            $splatGetPromotedDatabase = @{
+                SqlInstance     = $script:destinationMaster
+                Database        = $databaseName
+                EnableException = $true
+            }
+            $promotedDatabases = @(Get-DbaDatabase @splatGetPromotedDatabase)
+            $promotedDatabases.Count | Should -Be 1
+            $promotedDatabases[0].Name | Should -Be $databaseName
             $splatGetExcludedDestination = @{
                 SqlInstance     = $script:destinationMaster
                 Database        = $excludedDatabaseName
@@ -366,9 +378,12 @@ FROM Numbers;
 
     Context "Existing destination handling" {
         BeforeAll {
-            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
-            $null = Start-DbaAzMigration @splatBaseMigration
-            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            try {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+                $null = Start-DbaAzMigration @splatBaseMigration
+            } finally {
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
         }
 
         It "skips an existing destination without modifying it" {
@@ -733,7 +748,11 @@ FROM Numbers;
                         Confirm         = $false
                         EnableException = $true
                     }
-                    $null = Remove-DbaDatabase @splatRemoveInitialRaceDatabase
+                    Remove-DbaDatabase @splatRemoveInitialRaceDatabase -WhatIf | Should -BeNullOrEmpty
+                    (Get-DbaDatabase @splatGetRaceDatabase).Name | Should -Be $raceCase.DatabaseName
+                    $removedDatabase = Remove-DbaDatabase @splatRemoveInitialRaceDatabase
+                    $removedDatabase.Status | Should -Be "Dropped"
+                    Get-DbaDatabase @splatGetRaceDatabase | Should -BeNullOrEmpty
                 }
 
                 $script:destinationMaster.Databases.Refresh()

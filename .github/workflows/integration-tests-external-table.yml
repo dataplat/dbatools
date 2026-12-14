@@ -8,20 +8,26 @@ on:
       - "**"
     paths:
       - "public/Copy-DbaDbTableData.ps1"
+      - "public/Get-DbaDbTable.ps1"
       - "tests/Copy-DbaDbTableData.Tests.ps1"
       - ".github/scripts/gh-external-table-actions.ps1"
       - ".github/docker/sql2025-polybase/Dockerfile"
       - ".github/scripts/Build-MinioCiImage.sh"
       - ".github/docker/minio/**"
+      - ".github/dbatools-library-version.json"
+      - ".github/scripts/install-dbatools-library.ps1"
       - ".github/workflows/integration-tests-external-table.yml"
   pull_request:
     paths:
       - "public/Copy-DbaDbTableData.ps1"
+      - "public/Get-DbaDbTable.ps1"
       - "tests/Copy-DbaDbTableData.Tests.ps1"
       - ".github/scripts/gh-external-table-actions.ps1"
       - ".github/docker/sql2025-polybase/Dockerfile"
       - ".github/scripts/Build-MinioCiImage.sh"
       - ".github/docker/minio/**"
+      - ".github/dbatools-library-version.json"
+      - ".github/scripts/install-dbatools-library.ps1"
       - ".github/workflows/integration-tests-external-table.yml"
   workflow_dispatch:
 
@@ -32,12 +38,20 @@ defaults:
 permissions:
   contents: read
 
-concurrency:
-  group: integration-tests-external-table-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
+  impact:
+    if: github.event_name == 'push' && github.ref_name != github.event.repository.default_branch
+    uses: ./.github/workflows/integration-test-impact.yml
+    with:
+      workflow: integration-tests-external-table.yml
+
   external-table-tests:
+    needs: impact
+    if: >-
+      !cancelled() && (needs.impact.result == 'skipped' || needs.impact.outputs.impacted == 'true')
+    concurrency:
+      group: integration-tests-external-table-${{ github.ref }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 30
 

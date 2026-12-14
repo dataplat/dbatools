@@ -1415,6 +1415,20 @@ function Connect-DbaInstance {
                 }
             }
 
+            # SqlClient hides AccessToken after the first open. Remember only the authentication
+            # method so Get-DbaDatabase can recognize a reused token connection.
+            if (($inputObjectType -eq "String" -and $AccessToken) -or
+                ($inputObjectType -eq "SqlConnection" -and $inputObject.AccessToken) -or
+                ($inputObjectType -eq "Server" -and $copyContext -and $inputObject.DbaUsesAccessToken)) {
+                $splatTokenMarker = @{
+                    InputObject       = $server
+                    NotePropertyName  = "DbaUsesAccessToken"
+                    NotePropertyValue = $true
+                    Force             = $true
+                }
+                Add-Member @splatTokenMarker
+            }
+
             $maskedConnString = Hide-ConnectionString $server.ConnectionContext.ConnectionString
             Write-Message -Level Debug -Message "The masked server.ConnectionContext.ConnectionString is $maskedConnString"
 

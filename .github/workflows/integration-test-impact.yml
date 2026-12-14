@@ -1,0 +1,42 @@
+name: Check integration test impact
+
+on:
+  workflow_call:
+    inputs:
+      workflow:
+        required: true
+        type: string
+    outputs:
+      impacted:
+        value: ${{ jobs.check.outputs.impacted }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      impacted: ${{ steps.diff.outputs.impacted }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Need the merge base, but only the workflow and selector on disk.
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Exclude changes inherited from the default branch
+        id: diff
+        env:
+          WORKFLOW: ${{ inputs.workflow }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if ! python3 -c "import yaml" 2> /dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y python3-yaml
+          fi
+          python3 .github/scripts/integration_impact.py

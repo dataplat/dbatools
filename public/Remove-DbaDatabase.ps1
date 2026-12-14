@@ -6,6 +6,8 @@ function Remove-DbaDatabase {
     .DESCRIPTION
         Removes user databases by attempting three different drop methods in sequence until one succeeds. First tries the standard KillDatabase() method, then attempts to set the database to single-user mode with rollback immediate before dropping, and finally uses the SMO Drop() method. This approach handles databases that are stuck due to active connections, replication, mirroring, or other locks that prevent normal removal. System databases are automatically excluded from removal operations.
 
+        On Azure SQL Database, a connection to master drops each database in a separate batch.
+
     .PARAMETER SqlInstance
         The target SQL Server instance or instances.You must have sysadmin access and server version must be SQL Server version 2000 or higher.
 
@@ -117,6 +119,7 @@ function Remove-DbaDatabase {
 
         foreach ($db in $InputObject) {
             $server = $db.Parent
+            $azureSqlMaster = $server.DatabaseEngineEdition -eq "SqlDatabase" -and $server.ConnectionContext.SqlConnectionObject.Database -eq "master"
             $dbNameLiteral = $db.Name.Replace("'", "''")
             $dbNameBracketLiteral = "$db".Replace("'", "''")
 
@@ -134,7 +137,16 @@ function Remove-DbaDatabase {
             # stopped, such as with Ctrl+C at a later prompt, which skips everything after the attempts.
             try {
                 try {
-                    if ($Pscmdlet.ShouldProcess("$db on $server", "KillDatabase")) {
+                    # Azure SQL requires DROP DATABASE to be the only statement in its batch. Use the
+                    # authenticated master connection once, without the SINGLE_USER or SMO retries.
+                    if ($azureSqlMaster) {
+                        if (-not $Pscmdlet.ShouldProcess("$db on $server", "DROP DATABASE")) {
+                            continue
+                        }
+                        $quotedName = "[" + $db.Name.Replace("]", "]]") + "]"
+                        $null = $server.ConnectionContext.ExecuteNonQuery("DROP DATABASE $quotedName")
+                        $dropped = $true
+                    } elseif ($Pscmdlet.ShouldProcess("$db on $server", "KillDatabase")) {
                         # Read the user access only now that the first drop is confirmed: while the prompt waited, another session could have changed it.
                         # Read it from the server, not from the SMO object, which a piped database can hold with a mode that another session changed since.
                         # The identity of the database is read with it: while a later prompt waits, another session can drop it and create a new one
@@ -176,7 +188,7 @@ function Remove-DbaDatabase {
                     $dropError = $_
                 }
 
-                if (-not $dropped -and -not $declined) {
+                if (-not $azureSqlMaster -and -not $dropped -and -not $declined) {
                     try {
                         if ($Pscmdlet.ShouldProcess("$db on $server", "alter db set single_user with rollback immediate then drop")) {
                             $null = $server.Query("IF EXISTS (SELECT * FROM sys.databases WHERE name = N'$dbNameLiteral' AND state = 0) ALTER DATABASE $db SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE $db")
@@ -189,7 +201,7 @@ function Remove-DbaDatabase {
                     }
                 }
 
-                if (-not $dropped -and -not $declined) {
+                if (-not $azureSqlMaster -and -not $dropped -and -not $declined) {
                     try {
                         if ($Pscmdlet.ShouldProcess("$db on $server", "SMO drop")) {
                             $dbName = $db.Name

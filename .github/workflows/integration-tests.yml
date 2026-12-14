@@ -5,21 +5,22 @@ on:
       - master
     tags-ignore:
       - '**'
-    paths-ignore:
-      - '**/*.md'
-      - '**/*.json'
-      - 'docs/**'
-      - '.github/FUNDING.yml'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - '.aider/**'
-      - '.devcontainer/**'
-      - '.vscode/**'
-      - 'bin/**'
-      - 'en-us/**'
-      - '!.github/dbatools-library-version.json'
-      - '!bin/dbatools-buildref-index.json'
-      - '!bin/dbatools-sqlinstallationcomponents.json'
+    paths:
+      - "dbatools.psd1"
+      - "dbatools.psm1"
+      - "public/**"
+      - "private/**"
+      - "opt/**"
+      - "xml/**"
+      - "bin/dbatools-buildref-index.json"
+      - "bin/dbatools-sqlinstallationcomponents.json"
+      - "bin/typealiases.ps1"
+      - ".github/scripts/gh-actions.ps1"
+      - ".github/scripts/gh-macactions.ps1"
+      - ".github/dbatools-library-version.json"
+      - ".github/scripts/install-dbatools-library.ps1"
+      - ".github/workflows/integration-tests.yml"
+
 defaults:
   run:
     shell: pwsh
@@ -27,13 +28,21 @@ defaults:
 permissions:
   contents: read
 
-concurrency:
-  group: integration-tests-${{ github.ref }}
-  # Core tests touch shared Azure resources and must finish their cleanup.
-  cancel-in-progress: false
-
 jobs:
+  impact:
+    if: github.event_name == 'push' && github.ref_name != github.event.repository.default_branch
+    uses: ./.github/workflows/integration-test-impact.yml
+    with:
+      workflow: integration-tests.yml
+
   linux-tests:
+    needs: impact
+    if: >-
+      !cancelled() && (needs.impact.result == 'skipped' || needs.impact.outputs.impacted == 'true')
+    concurrency:
+      group: integration-tests-linux-${{ github.ref }}-${{ matrix.os }}
+      # Core tests touch shared Azure resources and must finish their cleanup.
+      cancel-in-progress: false
     env:
         SMODefaultModuleName: dbatools
         GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
@@ -184,6 +193,13 @@ jobs:
           }
 
   macos-tests:
+    needs: impact
+    if: >-
+      !cancelled() && (needs.impact.result == 'skipped' || needs.impact.outputs.impacted == 'true')
+    concurrency:
+      group: integration-tests-macos-${{ github.ref }}
+      # Core tests touch shared Azure resources and must finish their cleanup.
+      cancel-in-progress: false
     env:
         SMODefaultModuleName: dbatools
         GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}

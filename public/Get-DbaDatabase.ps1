@@ -9,6 +9,7 @@ function Get-DbaDatabase {
         Unlike querying sys.databases directly, this returns full SMO database objects with calculated properties for backup status, usage statistics from DMVs, and consistent formatting across SQL Server versions.
         Supports both on-premises SQL Server (2000+) and Azure SQL Database with automatic compatibility handling.
         When SqlInstance is a server object from Connect-DbaInstance, the databases that object has loaded before are refreshed, so properties like Status and LogReuseWaitStatus show the current state and databases created since then are included.
+        On Azure SQL Database with an access token, newly created databases are included but previously loaded objects can retain cached properties.
 
     .PARAMETER SqlInstance
         The target SQL Server instance or instances.
@@ -413,9 +414,20 @@ function Get-DbaDatabase {
                         }
                     }
                 }
-                foreach ($refreshDb in $inputObject) {
-                    if ($refreshDb.Name -cin $loadedBefore) {
-                        $refreshDb.Refresh()
+                # On Azure SQL Database, SMO can open a separate connection for Database.Refresh()
+                # without the token on the original SqlConnection. Keep the collection lookup above
+                # on the authenticated connection so migration can find and clean up staging databases.
+                $azureTokenConnection = $server.DatabaseEngineEdition -eq "SqlDatabase" -and (
+                    $server.DbaUsesAccessToken -or
+                    $server.ConnectionContext.AccessToken -or
+                    $server.ConnectionContext.SqlConnectionObject.AccessToken -or
+                    $server.ConnectionContext.SqlConnectionObject.AccessTokenCallback
+                )
+                if (-not $azureTokenConnection) {
+                    foreach ($refreshDb in $inputObject) {
+                        if ($refreshDb.Name -cin $loadedBefore) {
+                            $refreshDb.Refresh()
+                        }
                     }
                 }
             }

@@ -6,19 +6,12 @@ on:
      - master
    tags-ignore:
      - '**'
-   paths-ignore:
-     - '**/*.md'
-     - '**/*.json'
-     - '!.github/dbatools-library-version.json'
-     - 'docs/**'
-     - '.github/FUNDING.yml'
-     - '.github/ISSUE_TEMPLATE/**'
-     - '.github/PULL_REQUEST_TEMPLATE.md'
-     - '.aider/**'
-     - '.devcontainer/**'
-     - '.vscode/**'
-     - 'bin/**'
-     - 'en-us/**'
+   paths:
+     - ".github/scripts/gh-actions.ps1"
+     - ".github/dbatools-library-version.json"
+     - ".github/scripts/install-dbatools-library.ps1"
+     - ".github/workflows/gallery.yml"
+
 defaults:
   run:
     shell: pwsh
@@ -26,11 +19,20 @@ defaults:
 permissions:
   contents: read
 
-concurrency:
-  group: gallery-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
+  impact:
+    if: github.event_name == 'push' && github.ref_name != github.event.repository.default_branch
+    uses: ./.github/workflows/integration-test-impact.yml
+    with:
+      workflow: gallery.yml
+
   linux-tests:
+    needs: impact
+    if: >-
+      !cancelled() && (needs.impact.result == 'skipped' || needs.impact.outputs.impacted == 'true')
+    concurrency:
+      group: gallery-linux-${{ github.ref }}-${{ matrix.os }}
+      cancel-in-progress: true
     env:
         SMODefaultModuleName: dbatools
         GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
