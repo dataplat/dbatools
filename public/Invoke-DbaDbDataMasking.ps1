@@ -350,12 +350,12 @@ function Invoke-DbaDbDataMasking {
             }
             $key = "CONVERT(nvarchar(max), $literal)"
             $predicate = "KeyChecksum = CHECKSUM($key) AND ValueKey = $key"
-            $lookupSql = "SELECT NewValue FROM dbo.DeterministicValues WHERE $predicate"
+            $lookupSql = "SELECT NewValue, MappingId FROM dbo.DeterministicValues WHERE $predicate"
             if ($UniqueIndex) {
                 $lookupSql = @"
 $lookupSql
 UNION ALL
-SELECT NewValue FROM [$pendingTableName] WHERE $predicate;
+SELECT NewValue, MappingId FROM [$pendingTableName] WHERE $predicate;
 "@
                 $mapping = $pendingDictionaryDb.Query($lookupSql)
             } else {
@@ -363,14 +363,16 @@ SELECT NewValue FROM [$pendingTableName] WHERE $predicate;
             }
             $replacement = $mapping.NewValue
             if ($null -eq $mapping -and $MaskColumn.ColumnType -eq "float" -and $SourceValue -is [double]) {
-                $replacement = $legacyFloatValues[$SourceValue]
+                $mapping = $legacyFloatValues[$SourceValue]
+                $replacement = $mapping.NewValue
             }
             # A row with a NULL replacement is still a mapping. A legacy float may match
             # by its numeric value even when the exact text lookup found no row.
             @{
-                Key      = $key
-                Found    = $null -ne $mapping -or $null -ne $replacement
-                NewValue = $replacement
+                Key       = $key
+                Found     = $null -ne $mapping -or $null -ne $replacement
+                NewValue  = $replacement
+                MappingId = $mapping.MappingId
             }
         }
 
@@ -527,6 +529,8 @@ CREATE TABLE dbo.DeterministicValues
 (
     ValueKey NVARCHAR(MAX),
     NewValue NVARCHAR(MAX),
+    MappingId bigint NULL,
+    AppliedDatabaseId int NULL,
     $dictionaryLimits,
     KeyChecksum AS CHECKSUM(ValueKey)
 );
@@ -537,6 +541,7 @@ CREATE INDEX IX_ValueKey ON dbo.DeterministicValues (KeyChecksum);
 
                 # Import the dictionary files
                 $legacyFloatValues = @{}
+                $nextMappingId = 0L
                 if ($DictionaryFilePath.Count -ge 1) {
                     foreach ($file in $DictionaryFilePath) {
                         Write-Message -Level Verbose -Message "Importing dictionary file '$file'"
@@ -579,11 +584,25 @@ CREATE INDEX IX_ValueKey ON dbo.DeterministicValues (KeyChecksum);
                         Stop-Function -Message "The imported dictionary contains duplicate keys." -Continue
                     }
 
+                    # Keep imported mappings in the export even if this run never uses them.
+                    # Database ID 0 marks them until an UPDATE uses the mapping in a real database.
+                    if ($DictionaryExportPath) {
+                        $query = @"
+WITH Imported AS (
+    SELECT MappingId, AppliedDatabaseId, ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS RowNumber
+    FROM dbo.DeterministicValues
+)
+UPDATE Imported SET MappingId = RowNumber, AppliedDatabaseId = 0;
+SELECT ROWCOUNT_BIG() AS ImportedCount;
+"@
+                        $nextMappingId = $server.Databases["tempdb"].Query($query).ImportedCount
+                    }
+
                     # Older exports used shorter decimal or exponent spellings. Parse them once at
                     # import so a rounded key can only match the float it actually represents. Two
                     # spellings of the same number leave only the exact text lookup available.
                     if ($tables.Tables.Columns | Where-Object { $PSItem.Deterministic -and $PSItem.ColumnType -eq "float" }) {
-                        $query = "SELECT ValueKey, NewValue FROM dbo.DeterministicValues WHERE ValueKey NOT LIKE N'%[^0-9Ee+.-]%'"
+                        $query = "SELECT ValueKey, NewValue, MappingId FROM dbo.DeterministicValues WHERE ValueKey NOT LIKE N'%[^0-9Ee+.-]%'"
                         $parsedFloat = 0.0
                         foreach ($entry in $server.Databases["tempdb"].Query($query)) {
                             if ([double]::TryParse($entry.ValueKey, [System.Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$parsedFloat)) {
@@ -597,11 +616,16 @@ CREATE INDEX IX_ValueKey ON dbo.DeterministicValues (KeyChecksum);
                                 if ($legacyFloatValues.ContainsKey($parsedFloat) -or $entry.ValueKey -cne $legacyKey) {
                                     $legacyFloatValues[$parsedFloat] = $null
                                 } else {
-                                    $legacyFloatValues[$parsedFloat] = $entry.NewValue
+                                    $legacyFloatValues[$parsedFloat] = $entry
                                 }
                             }
                         }
                     }
+                }
+
+                # Refer to mappings by number so the UPDATE batches never include the original key.
+                if ($DictionaryExportPath) {
+                    $null = $server.Databases["tempdb"].Query("CREATE INDEX IX_MappingId ON dbo.DeterministicValues (MappingId);")
                 }
 
                 # Get the database name
@@ -628,6 +652,7 @@ CREATE INDEX IX_ValueKey ON dbo.DeterministicValues (KeyChecksum);
                         $uniqueDataTableName = $null
                         $uniqueValueColumns = @()
                         $uniqueRowValues = $null
+                        $uniqueMappingIds = @{}
                         # Stands for the value that a row has: nothing is written for the column in that row
                         $uniqueKeptValue = New-Object System.Object
                         # The connection that holds the copy of the unique indexes of this table, and what runs a statement on it
@@ -976,7 +1001,7 @@ CREATE INDEX IX_ValueKey ON dbo.DeterministicValues (KeyChecksum);
                                             $pendingDictionaryDb = $uniqueStagingServer.Databases["tempdb"]
                                             $pendingTableName = "#dbatools_dictionary_$([guid]::NewGuid().ToString("N"))"
                                             $query = @"
-SELECT TOP (0) ValueKey, NewValue, CAST(0 AS int) AS SourceRow
+SELECT TOP (0) ValueKey, NewValue, MappingId, CAST(0 AS int) AS SourceRow
 INTO [$pendingTableName] FROM tempdb.dbo.DeterministicValues;
 ALTER TABLE [$pendingTableName] ADD KeyChecksum AS CHECKSUM(ValueKey), $dictionaryLimits;
 CREATE INDEX [IX_ValueKey] ON [$pendingTableName] (KeyChecksum);
@@ -1001,6 +1026,7 @@ CREATE INDEX [IX_SourceRow] ON [$pendingTableName] (SourceRow);
                                                 $insertFailed = $false
                                                 $insertValues = @()
                                                 $uniqueRowValue = @{ }
+                                                $rowMappingIds = @()
                                                 # Only a generated value is another one in the next try
                                                 $insertCanChange = $false
                                                 # What this try adds to the values that wait for the dictionary
@@ -1102,11 +1128,13 @@ CREATE INDEX [IX_SourceRow] ON [$pendingTableName] (SourceRow);
                                                     # accepted the row, with the same key and value as in the masking of the rows below
                                                     if ($null -ne $uniqueLookupKey -and -not $lookupRow.Found) {
                                                         try {
+                                                            $nextMappingId++
                                                             $query = @"
-INSERT INTO [$pendingTableName] (ValueKey, NewValue, SourceRow)
-VALUES ($uniqueLookupKey, $insertValue, $i);
+INSERT INTO [$pendingTableName] (ValueKey, NewValue, MappingId, SourceRow)
+VALUES ($uniqueLookupKey, $insertValue, $nextMappingId, $i);
 "@
                                                             $null = $pendingDictionaryDb.Query($query)
+                                                            $rowMappingIds += $nextMappingId
                                                             $rowAddedMappings = $true
                                                         } catch {
                                                             # Previous behavior (superseded by the stop below)
@@ -1121,6 +1149,8 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                                             }
                                                             break maskTables
                                                         }
+                                                    } elseif ($lookupRow.MappingId -is [long]) {
+                                                        $rowMappingIds += $lookupRow.MappingId
                                                     }
                                                 }
 
@@ -1182,6 +1212,9 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                             # A column that is missing here got no value, which was warned about above. Its row keeps
                                             # the value that it has.
                                             $uniqueRowValues[$i] = $uniqueRowValue
+                                            if ($DictionaryExportPath -and $rowMappingIds.Count) {
+                                                $uniqueMappingIds[$i] = $rowMappingIds
+                                            }
                                         }
                                     } else {
                                         Write-Message -Level Verbose -Message "Table [$($tableobject.Schema)].[$($tableobject.Name)] does not contain any masking index columns to process"
@@ -1204,7 +1237,7 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                 # other column. Only the number of an error is passed on: its message can name the value of a row.
                                 if ($pendingTableName) {
                                     try {
-                                        $query = "INSERT INTO tempdb.dbo.DeterministicValues (ValueKey, NewValue) SELECT ValueKey, NewValue FROM [$pendingTableName];"
+                                        $query = "INSERT INTO tempdb.dbo.DeterministicValues (ValueKey, NewValue, MappingId) SELECT ValueKey, NewValue, MappingId FROM [$pendingTableName];"
                                         $null = $uniqueStagingContext.ExecuteWithResults($query)
                                     } catch {
                                         $dictionaryFailure = "Could not save deterministic values of [$($tableobject.Schema)].[$($tableobject.Name)]. SQL Server error $($PSItem.Exception.GetBaseException().Number)."
@@ -1237,6 +1270,10 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
 
                                         # Create array to hold all column updates for this row
                                         $updates = @()
+                                        $rowMappingIds = @()
+                                        if ($uniqueMappingIds.ContainsKey($rowIndex)) {
+                                            $rowMappingIds = $uniqueMappingIds[$rowIndex]
+                                        }
 
                                         # Process all standard columns for this row
                                         foreach ($columnobject in $standardColumns) {
@@ -1339,8 +1376,10 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                             # written for it when it was prepared
                                             if ($lookupKey -and -not $lookupResult.Found) {
                                                 try {
-                                                    $query = "INSERT INTO dbo.DeterministicValues (ValueKey, NewValue) VALUES ($lookupKey, $convertedValue);"
+                                                    $nextMappingId++
+                                                    $query = "INSERT INTO dbo.DeterministicValues (ValueKey, NewValue, MappingId) VALUES ($lookupKey, $convertedValue, $nextMappingId);"
                                                     $null = $server.Databases["tempdb"].Query($query)
+                                                    $rowMappingIds += $nextMappingId
                                                 } catch {
                                                     $maskingErrorFlag = $true
                                                     $splatStopSave = @{
@@ -1350,6 +1389,8 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                                     }
                                                     Stop-Function @splatStopSave
                                                 }
+                                            } elseif ($lookupResult.MappingId -is [long] -and $null -eq $columnobject.StaticValue) {
+                                                $rowMappingIds += $lookupResult.MappingId
                                             }
                                         }
 
@@ -1358,6 +1399,11 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                             # Create one UPDATE statement for all columns in this row
                                             $updateQuery = "UPDATE [$($tableobject.Schema)].[$($tableobject.Name)] SET $($updates -join ', ') WHERE [$($identityColumn)] = $($row.$($identityColumn)); "
                                             $null = $stringBuilder.AppendLine($updateQuery)
+                                            # Each UPDATE commits separately. Even a batch that throws can have
+                                            # applied earlier mappings. Check the statement before running the next one.
+                                            if ($DictionaryExportPath -and $rowMappingIds.Count) {
+                                                $null = $stringBuilder.AppendLine("IF @@ERROR = 0 AND @@ROWCOUNT > 0 UPDATE tempdb.dbo.DeterministicValues SET AppliedDatabaseId = $($db.ID) WHERE MappingId IN ($($rowMappingIds -join ', '));")
+                                            }
                                         }
 
                                         # If we've reached the batch size or this is the last row, execute the batch
@@ -1403,10 +1449,6 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                                                     }
 
                                                     Invoke-DbaQuery @queryParams
-
-                                                    # Standard updates can already be committed when a failed action or
-                                                    # composite skips the table result. Keep their mappings for export.
-                                                    $maskedTable = $true
                                                 } catch {
                                                     $maskingErrorFlag = $true
                                                     # The statements of the batch are no longer part of the message or its target: they
@@ -1650,10 +1692,18 @@ VALUES ($uniqueLookupKey, $insertValue, $i);
                     # Export the dictionary when needed
                     # A failed table's pending mappings were discarded during cleanup. Earlier tables
                     # may already have changed, so export their mappings before Stop-Function can throw.
-                    if ($DictionaryExportPath -and ($maskedTable -or -not $dictionaryFailure)) {
+                    if ($DictionaryExportPath) {
                         try {
                             # Handle dictionary
                             $query = "SELECT [ValueKey], [NewValue] FROM dbo.DeterministicValues"
+                            if ($dictionaryFailure) {
+                                # Standard updates can already be committed when a failed action or
+                                # composite skips the table result. Keep their mappings for export.
+                                $query += " WHERE AppliedDatabaseId IS NOT NULL"
+                                if (-not $maskedTable) {
+                                    $query = "IF EXISTS (SELECT 1 FROM dbo.DeterministicValues WHERE AppliedDatabaseId = $($db.ID)) $query"
+                                }
+                            }
                             [array]$dictResult = $server.Databases['tempdb'].Query($query)
 
                             if ($dictResult.Count -ge 1) {

@@ -2507,6 +2507,17 @@ INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
             }
 
             Context "When SQL Server rejects both the standard update and the action" {
+                BeforeDiscovery {
+                    $mixedCases = @(
+                        @{ Scenario = "a separate update without a key"; OtherCode = ""; RowsPerBatch = 1 }
+                        @{ Scenario = "a separate update with a key"; OtherCode = "accepted"; RowsPerBatch = 1 }
+                        @{ Scenario = "a committed update in the rejected batch"; OtherCode = "accepted"; RowsPerBatch = 2 }
+                        @{ Scenario = "reusing a key from a rejected row"; OtherCode = "original"; RowsPerBatch = 1 }
+                        @{ Scenario = "using an imported key"; OtherCode = "imported"; RowsPerBatch = 2 }
+                        @{ Scenario = "preparing keys for a unique index"; OtherCode = "indexed"; RowsPerBatch = 2 }
+                    )
+                }
+
                 BeforeEach {
                     if (-not $supportsWideIndex) {
                         return
@@ -2518,7 +2529,7 @@ INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
 
                     $splatEarlierQuery.Query = @"
 UPDATE dbo.WideCopy SET Code = 'original';
-ALTER TABLE dbo.WideCopy ADD CONSTRAINT CK_WideCopy_Code CHECK (Code = 'original');
+ALTER TABLE dbo.WideCopy ADD CONSTRAINT CK_WideCopy_Code CHECK (Qty <> 8 OR Code = 'original');
 "@
                     $null = Invoke-DbaQuery @splatEarlierQuery -EnableException
                     $splatRejectedMask.FilePath = $earlierActionPath
@@ -2526,7 +2537,11 @@ ALTER TABLE dbo.WideCopy ADD CONSTRAINT CK_WideCopy_Code CHECK (Code = 'original
 
                 AfterEach {
                     if ($supportsWideIndex) {
-                        $splatEarlierQuery.Query = "ALTER TABLE dbo.WideCopy DROP CONSTRAINT CK_WideCopy_Code"
+                        $splatEarlierQuery.Query = @"
+DROP INDEX IF EXISTS IX_WideCopy_Code ON dbo.WideCopy;
+ALTER TABLE dbo.WideCopy DROP CONSTRAINT CK_WideCopy_Code;
+DELETE FROM dbo.WideCopy WHERE Qty = 9;
+"@
                         $null = Invoke-DbaQuery @splatEarlierQuery -EnableException -ErrorAction SilentlyContinue
                     }
                 }
@@ -2544,6 +2559,53 @@ ALTER TABLE dbo.WideCopy ADD CONSTRAINT CK_WideCopy_Code CHECK (Code = 'original
                     $splatEarlierQuery.Query = "SELECT Code FROM dbo.WideCopy"
                     (Invoke-DbaQuery @splatEarlierQuery -EnableException).Code | Should -BeExactly "original"
                     Get-Content -Path $savedFile.FullName -Raw | Should -BeExactly $savedCsv
+                }
+
+                It "Exports only applied mappings after <Scenario>" -ForEach $mixedCases {
+                    if (-not $supportsWideIndex) {
+                        Set-ItResult -Skipped -Because "Nonclustered keys over 900 bytes require SQL Server 2016 or later"
+                        return
+                    }
+                    $savedFile = Get-ChildItem -Path $splatRejectedMask.DictionaryExportPath -Filter "*.Dictionary.csv"
+                    $savedCsv = Get-Content -Path $savedFile.FullName -Raw
+                    $splatEarlierQuery.Query = "INSERT dbo.WideCopy (Code, Qty) VALUES ('$OtherCode', 9)"
+                    $null = Invoke-DbaQuery @splatEarlierQuery -EnableException
+                    # In a shared batch the first statement commits before the second fails.
+                    # For a repeated key, make the rejected statement generate the mapping.
+                    $mixedConfig = Get-Content -Path $earlierActionPath -Raw | ConvertFrom-Json
+                    $rowOrder = if ($OtherCode -eq "original") { "ASC" } else { "DESC" }
+                    $mixedConfig.Tables[0].FilterQuery = "SELECT Id, Code, Qty FROM dbo.WideCopy ORDER BY Qty $rowOrder"
+                    if ($OtherCode -eq "imported") {
+                        $splatRejectedMask.DictionaryFilePath = Join-Path $widePath "imported.csv"
+                        @("ValueKey,NewValue", "imported,777") | Set-Content -Path $splatRejectedMask.DictionaryFilePath
+                    } elseif ($OtherCode -eq "indexed") {
+                        $splatEarlierQuery.Query = "CREATE UNIQUE NONCLUSTERED INDEX IX_WideCopy_Code ON dbo.WideCopy (Code, Id)"
+                        $null = Invoke-DbaQuery @splatEarlierQuery -EnableException
+                        $mixedConfig.Tables[0].HasUniqueIndex = $true
+                    }
+                    $splatRejectedMask.FilePath = Join-Path $widePath "mixed.json"
+                    $mixedConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $splatRejectedMask.FilePath
+                    $splatRejectedMask.BatchSize = $RowsPerBatch
+
+                    $null = Invoke-DbaDbDataMasking @splatRejectedMask
+                    @($WarnVar | Where-Object { "$PSItem" -like "*Error updating dbo.WideCopy*" }).Count | Should -Be 2
+                    ($WarnVar -join " ") | Should -BeLike "*Could not save a deterministic value*WideCode*SQL Server error*"
+                    $splatEarlierQuery.Query = "SELECT Code FROM dbo.WideCopy ORDER BY Qty DESC"
+                    $mixedRows = @(Invoke-DbaQuery @splatEarlierQuery -EnableException)
+                    $mixedRows.Count | Should -Be 2
+                    $mixedRows[0].Code | Should -Match "^[0-9]{1,3}$"
+                    $mixedRows[1].Code | Should -BeExactly "original"
+                    if ($OtherCode -eq "imported") {
+                        $mixedRows[0].Code | Should -BeExactly "777"
+                    }
+                    if ($OtherCode) {
+                        $mixedExport = @(Import-Csv -Path $savedFile.FullName)
+                        $mixedExport.Count | Should -Be 1
+                        $mixedExport[0].ValueKey | Should -BeExactly $OtherCode
+                        $mixedExport[0].NewValue | Should -BeExactly $mixedRows[0].Code
+                    } else {
+                        Get-Content -Path $savedFile.FullName -Raw | Should -BeExactly $savedCsv
+                    }
                 }
             }
         }
