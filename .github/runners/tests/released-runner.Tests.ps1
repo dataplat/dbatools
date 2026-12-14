@@ -1294,6 +1294,13 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
             $splatHandoff.PreviouslySpentVm = @()
             $unverified = Get-UnallocatedVmPlan @splatHandoff
             $unverified.Surplus | Should -BeNullOrEmpty
+            $inventory.State.Vms += @{
+                name         = "surplus"
+                created      = ([DateTimeOffset]$run.updated_at).AddSeconds(1).ToString("o")
+                provisioning = "Creating"
+            }
+            $unverified = Get-UnallocatedVmPlan @splatHandoff
+            $unverified.Surplus | Should -Be "surplus"
             $inventory.ProvisioningState = "Succeeded"
 
             # A matching runner registration or a newer VM lifetime must

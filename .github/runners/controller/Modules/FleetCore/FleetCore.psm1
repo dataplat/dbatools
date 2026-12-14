@@ -1656,7 +1656,7 @@ function Get-UnallocatedVmPlan {
 
     $assignments = @()
     $missing = 0
-    $unverifiedSlots = $false
+    $unverifiedSlots = 0
     $canDrain = -not ($State.Runners | Where-Object busy)
     $registeredNames = $State.Runners.name
     $available = New-Object -TypeName "System.Collections.Generic.Queue[object]"
@@ -1684,11 +1684,10 @@ function Get-UnallocatedVmPlan {
             })
         if ($pool -in $script:Fleet.DemandPools -and $Plan.Desired[$pool] -gt 0) {
             $unregistered = @($members | Where-Object { $PSItem.name -notin $registeredNames }).Count
-            if ($unregistered -gt 0 -and $members.Count - $unregistered -lt $Plan.Desired[$pool]) {
-                # The pool's apparent supply includes VMs that still need a probe.
-                # An untagged VM may be their replacement if history is unavailable.
-                $unverifiedSlots = $true
-            }
+            $confirmed = $members.Count - $unregistered
+            # The pool's apparent supply includes VMs that still need a probe.
+            # Hold one possible replacement for each slot they supply.
+            $unverifiedSlots += [math]::Min($unregistered, [math]::Max(0, $Plan.Desired[$pool] - $confirmed))
         }
         $deficit = $Plan.Desired[$pool] - $members.Count
         while ($deficit -gt 0 -and $available.Count -gt 0) {
@@ -1708,8 +1707,8 @@ function Get-UnallocatedVmPlan {
     # An untagged VM may be the last member of an earlier scale-out. Only a
     # reliable snapshot can identify which unassigned VMs are genuinely excess.
     $surplus = @()
-    if (-not $Plan.UncertainPools -and -not $unverifiedSlots) {
-        $surplus = @($available | ForEach-Object { $PSItem.name })
+    if (-not $Plan.UncertainPools) {
+        $surplus = @($available | Select-Object -Skip $unverifiedSlots | ForEach-Object { $PSItem.name })
     }
     # When every slot is still missing, no usable member or new assignment
     # will keep the fleet alive. A busy runner outside its target still stays.
