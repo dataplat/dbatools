@@ -304,7 +304,8 @@ function Invoke-GhJson {
         [string]$Method = "Get",
         $Body,
         [Parameter(Mandatory)]
-        [string]$Operation
+        [string]$Operation,
+        [switch]$QuickRead
     )
 
     $uri = $Path
@@ -320,11 +321,15 @@ function Invoke-GhJson {
             "X-GitHub-Api-Version" = "2022-11-28"
             "User-Agent"           = "dbatools-fleet-controller"
         }
-        TimeoutSec = 60
+        TimeoutSec = if ($QuickRead) { 2 } else { 60 }
     }
     if ($null -ne $Body) {
         $splatRequest["Body"] = ($Body | ConvertTo-Json -Depth 6)
         $splatRequest["ContentType"] = "application/json"
+    }
+    # Optional handoff evidence must not block registration and cleanup on retries.
+    if ($QuickRead) {
+        return Invoke-RestMethod @splatRequest -ErrorAction Stop
     }
     Invoke-WithRetry -Operation $Operation -Action {
         try {
@@ -974,7 +979,8 @@ function Get-FleetGitHubItem {
         [ValidateSet("workflow_runs", "jobs", "runners")]
         [string]$Collection,
         [ValidateRange(1, 100)]
-        [int]$PageSize = 100
+        [int]$PageSize = 100,
+        [switch]$QuickRead
     )
 
     # A missing page must never look like an empty queue. Refuse moving or
@@ -986,8 +992,16 @@ function Get-FleetGitHubItem {
         PageSize   = $PageSize
         ReadPage   = {
             param($Page)
+            if ($QuickRead -and $Page -gt 1) {
+                throw (New-TransientFleetException -Message "Optional $Collection read exceeds one page")
+            }
             $pagePath = "$Path${separator}per_page=$PageSize&page=$Page"
-            Invoke-GhJson -Path $pagePath -Operation "read $Collection page $Page"
+            $splatPage = @{
+                Path      = $pagePath
+                Operation = "read $Collection page $Page"
+                QuickRead = $QuickRead
+            }
+            Invoke-GhJson @splatPage
         }
     }
     Read-FleetGitHubListing @splatListing
@@ -1197,6 +1211,85 @@ function Read-FleetPoolPlan {
     }
     Repair-BusyRunnerPool -State $State
     Get-FleetPoolPlan @splatPlan
+}
+
+function Get-RecentlySpentFleetVm {
+    param($Snapshot, $Plan, [object[]]$WorkflowRuns, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
+
+    $state = $Snapshot.State
+    if (-not $WorkflowRuns -or $Snapshot.ProvisioningState -notin @("Succeeded", "Failed", "Canceled") -or
+        $Snapshot.Nominal -ge 35 -or $state.Vms.Count -ge $script:Fleet.MaxRunners) {
+        return
+    }
+
+    # The current-attempt scan loses completed assignments when a run ends.
+    # Look back only in pools that need more runners and have a VM whose use
+    # the active job scan could not prove. Missing registration alone is insufficient.
+    $candidates = @{}
+    foreach ($pool in $script:Fleet.DemandPools) {
+        $registered = @($state.Runners | Where-Object { (Get-RunnerPool -Runner $PSItem) -eq $pool })
+        if ($pool -in $Plan.UncertainPools -or $Plan.Desired[$pool] -le $registered.Count) {
+            continue
+        }
+        foreach ($vm in Get-RemainingFleetVm -State $state) {
+            if ((Get-VmPool -Vm $vm) -eq $pool -and $vm.name -notin $state.Runners.name -and
+                $vm.provisioning -notin @("Creating", "Deleting") -and -not $Plan.Spent[$vm.name]) {
+                $created = ConvertTo-FleetTimestamp -Value $vm.created
+                if ($created) {
+                    $candidates[$vm.name] = @{ Created = $created; Pool = $pool }
+                }
+            }
+        }
+    }
+    if (-not $candidates.Count) {
+        return
+    }
+
+    # Reuse the workflow listing already read by Get-RunnerDemand. Never scan
+    # arbitrary history or stall this serialized pass on optional evidence.
+    $cutoff = $Now.AddMinutes(-20)
+    $oldestCandidate = $candidates.Values | ForEach-Object { $PSItem.Created } | Sort-Object | Select-Object -First 1
+    if ($cutoff -lt $oldestCandidate) {
+        $cutoff = $oldestCandidate
+    }
+    $recentRuns = $WorkflowRuns | Where-Object {
+        $PSItem.status -eq "completed" -and $PSItem.id -and $PSItem.run_attempt -and
+        (ConvertTo-FleetTimestamp -Value $PSItem.updated_at) -ge $cutoff
+    } | Sort-Object updated_at -Descending | Select-Object -First 4
+    foreach ($run in $recentRuns) {
+        $splatJobs = @{
+            Path       = "repos/$($script:Fleet.Repo)/actions/runs/$($run.id)/attempts/$($run.run_attempt)/jobs"
+            Collection = "jobs"
+            QuickRead  = $true
+        }
+        try {
+            $jobs = @(Get-FleetGitHubItem @splatJobs)
+        } catch {
+            Write-Warning "Recent completed jobs could not be verified for run $($run.id). Continuing the reconcile with available evidence."
+            break
+        }
+        foreach ($job in $jobs) {
+            if ($job.status -ne "completed" -or $job.run_id -ne $run.id -or $job.run_attempt -ne $run.run_attempt -or
+                -not $job.runner_name -or -not $job.runner_id) {
+                continue
+            }
+            $candidate = $candidates[$job.runner_name]
+            if (-not $candidate -or $job.labels -notcontains "self-hosted" -or $job.labels -notcontains $script:Fleet.RunnerLabel) {
+                continue
+            }
+            $labels = @($job.labels | Where-Object { $PSItem -like "$($script:Fleet.PoolLabelPrefix)*" })
+            $started = ConvertTo-FleetTimestamp -Value $job.started_at
+            $finished = ConvertTo-FleetTimestamp -Value $job.completed_at
+            if ($labels.Count -eq 1 -and $labels[0] -eq "$($script:Fleet.PoolLabelPrefix)$($candidate.Pool)" -and
+                $started -and $finished -and $started -ge $candidate.Created -and $finished -ge $started -and $finished -ge $cutoff) {
+                $job.runner_name
+                $candidates.Remove($job.runner_name)
+            }
+        }
+        if (-not $candidates.Count) {
+            break
+        }
+    }
 }
 
 function Read-CiRunJob {
@@ -1503,8 +1596,9 @@ function Get-RunnerDemand {
         DirectTriggerRef     = $DirectTriggerRef
     }
     [pscustomobject]@{
-        Desired  = $desired
-        Dispatch = Get-MarkedPushDispatch @splatDispatch
+        Desired      = $desired
+        Dispatch     = Get-MarkedPushDispatch @splatDispatch
+        WorkflowRuns = $workflowRuns
     }
 }
 
@@ -1559,7 +1653,7 @@ function Test-FleetVmRetained {
 }
 
 function Get-UnallocatedVmPlan {
-    param($State, $Plan)
+    param($State, $Plan, [string[]]$PreviouslySpentVm)
 
     $assignments = @()
     $missing = 0
@@ -1571,7 +1665,7 @@ function Get-UnallocatedVmPlan {
         $pool = Get-VmPool -Vm $vm
         if (-not $pool -and -not $runner) {
             $available.Enqueue($vm)
-        } elseif ($pool -and $Plan.Desired[$pool] -gt 0 -and -not ($Plan.Spent -and $Plan.Spent[$vm.name])) {
+        } elseif ($pool -and $Plan.Desired[$pool] -gt 0 -and $vm.name -notin $PreviouslySpentVm -and -not ($Plan.Spent -and $Plan.Spent[$vm.name])) {
             # Count a booting VM toward its target. A registration probe can
             # still identify it as spent after the run leaves the job scan.
             if (Test-FleetVmRetained -Vm $vm -Runner $runner) {
@@ -1585,7 +1679,7 @@ function Get-UnallocatedVmPlan {
             continue
         }
         $current = @($remaining | Where-Object {
-                (Get-VmPool -Vm $PSItem) -eq $pool -and -not ($Plan.Spent -and $Plan.Spent[$PSItem.name])
+                (Get-VmPool -Vm $PSItem) -eq $pool -and $PSItem.name -notin $PreviouslySpentVm -and -not ($Plan.Spent -and $Plan.Spent[$PSItem.name])
             }).Count
         $deficit = $Plan.Desired[$pool] - $current
         while ($deficit -gt 0 -and $available.Count -gt 0) {
@@ -2275,7 +2369,19 @@ function Invoke-FleetReconcile {
         if ($initial) {
             $state = $initial.State
             $plan = Read-FleetPoolPlan -Desired $demand.Desired -State $state
-            $allocation = Get-UnallocatedVmPlan -State $state -Plan $plan
+            $splatRecent = @{
+                Snapshot     = $initial
+                Plan         = $plan
+                WorkflowRuns = $demand.WorkflowRuns
+            }
+            $splatAllocation = @{
+                State             = $state
+                Plan              = $plan
+                PreviouslySpentVm = @(Get-RecentlySpentFleetVm @splatRecent)
+            }
+            # History can accelerate a replacement. Registration, trimming, and
+            # the final capacity step still use the ordinary current-run plan.
+            $allocation = Get-UnallocatedVmPlan @splatAllocation
             $growth = Get-FleetGrowthStep -Snapshot $initial -Allocation $allocation
             if ($null -ne $growth) {
                 Write-Host "starting runners before cleanup: missing=$($allocation.Missing) nominal=$($initial.Nominal) next=$growth"

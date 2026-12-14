@@ -1161,7 +1161,7 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
         InModuleScope FleetCore {
             $listing = Invoke-GhJson -Path "repos/dataplat/dbatools/actions/workflows/ci-azure.yml/runs?event=push&status=success&per_page=10" -Operation "read successful CI runs"
             $matrix = @()
-            foreach ($run in $listing.workflow_runs) {
+            foreach ($run in $listing.workflow_runs | Where-Object run_attempt -EQ 1) {
                 $path = "repos/dataplat/dbatools/actions/runs/$($run.id)/attempts/1/jobs"
                 $splatPages = @{
                     Path       = $path
@@ -1169,7 +1169,7 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
                     PageSize   = 5
                 }
                 $jobs = @(Get-FleetGitHubItem @splatPages)
-                $matrix = @($jobs | Where-Object { $PSItem.labels -contains "dbatools-modern" -and $PSItem.runner_id })
+                $matrix = @($jobs | Where-Object { $PSItem.labels -contains "dbatools-modern" -and $PSItem.runner_id } | Sort-Object completed_at -Descending)
                 if ($matrix.Count -ge 2 -and $jobs.Count -gt $splatPages.PageSize) {
                     break
                 }
@@ -1250,6 +1250,38 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
                 ProvisioningState = "Succeeded"
             }
             Get-FleetGrowthStep -Snapshot $inventory -Allocation $allocation | Should -Be 2
+
+            # At the next workflow's release, the completed job has fallen out
+            # of the active scan. Read its exact attempt from GitHub and replay
+            # the scale-out decision while the old VM is still in inventory.
+            $splatReplay.Jobs = @($splatReplay.Jobs[1])
+            $nextRun = Get-FleetPoolPlan @splatReplay
+            $splatHandoff = @{
+                State = $inventory.State
+                Plan  = $nextRun
+            }
+            $withoutHistory = Get-UnallocatedVmPlan @splatHandoff
+            Get-FleetGrowthStep -Snapshot $inventory -Allocation $withoutHistory | Should -BeNullOrEmpty
+            $splatHistory = @{
+                Snapshot     = $inventory
+                Plan         = $nextRun
+                WorkflowRuns = @($run)
+                Now          = [DateTimeOffset]$run.updated_at
+            }
+            $splatHandoff.PreviouslySpentVm = @(Get-RecentlySpentFleetVm @splatHistory)
+            $splatHandoff.PreviouslySpentVm | Should -Be $served.runner_name
+            $withHistory = Get-UnallocatedVmPlan @splatHandoff
+            Get-FleetGrowthStep -Snapshot $inventory -Allocation $withHistory | Should -Be 2
+            $nextRun.Spent.Count | Should -Be 0
+
+            # A matching runner registration or a newer VM lifetime must
+            # protect the slot from a historical job with the same runner name.
+            $inventory.State.Runners = @(@{ name = $served.runner_name; status = "offline"; busy = $false })
+            Get-RecentlySpentFleetVm @splatHistory | Should -BeNullOrEmpty
+            $inventory.State.Runners = @()
+            $inventory.State.Vms[0].created = ([DateTimeOffset]$served.started_at).AddSeconds(1).ToString("o")
+            Get-RecentlySpentFleetVm @splatHistory | Should -BeNullOrEmpty
+
             $splatReplay.State = $script:emptyState
 
             # Reconstruct the release from the actual job IDs and resolved labels.
