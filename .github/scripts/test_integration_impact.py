@@ -100,9 +100,15 @@ class IntegrationImpact(unittest.TestCase):
         commit("tests/Install-DbaLocalDb.Tests.ps1")
         self.assertEqual(self.selected(self.base), {LOCALDB})
 
-    def test_database_lookup_used_by_azure_migration(self):
-        commit("public/Get-DbaDatabase.ps1")
-        self.assertEqual(self.selected(self.base), {AZURE, CORE, IMPORT})
+    def test_database_operations_used_by_azure_migration(self):
+        for command in ("Connect-DbaInstance", "Get-DbaDatabase", "Remove-DbaDatabase"):
+            with self.subTest(command=command):
+                before = git("rev-parse", "HEAD")
+                commit(f"public/{command}.ps1")
+                expected = {AZURE, CORE, IMPORT}
+                if command == "Connect-DbaInstance":
+                    expected.add(LOCALDB)
+                self.assertEqual(self.selected(before), expected)
 
     def test_new_branch_with_shared_minio_change(self):
         commit(".github/scripts/Build-MinioCiImage.sh")

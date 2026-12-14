@@ -378,9 +378,12 @@ FROM Numbers;
 
     Context "Existing destination handling" {
         BeforeAll {
-            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
-            $null = Start-DbaAzMigration @splatBaseMigration
-            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            try {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+                $null = Start-DbaAzMigration @splatBaseMigration
+            } finally {
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
         }
 
         It "skips an existing destination without modifying it" {
@@ -745,7 +748,11 @@ FROM Numbers;
                         Confirm         = $false
                         EnableException = $true
                     }
-                    $null = Remove-DbaDatabase @splatRemoveInitialRaceDatabase
+                    Remove-DbaDatabase @splatRemoveInitialRaceDatabase -WhatIf | Should -BeNullOrEmpty
+                    (Get-DbaDatabase @splatGetRaceDatabase).Name | Should -Be $raceCase.DatabaseName
+                    $removedDatabase = Remove-DbaDatabase @splatRemoveInitialRaceDatabase
+                    $removedDatabase.Status | Should -Be "Dropped"
+                    Get-DbaDatabase @splatGetRaceDatabase | Should -BeNullOrEmpty
                 }
 
                 $script:destinationMaster.Databases.Refresh()

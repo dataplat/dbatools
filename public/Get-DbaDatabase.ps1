@@ -417,7 +417,12 @@ function Get-DbaDatabase {
                 # On Azure SQL Database, SMO can open a separate connection for Database.Refresh()
                 # without the token on the original SqlConnection. Keep the collection lookup above
                 # on the authenticated connection so migration can find and clean up staging databases.
-                $azureTokenConnection = $server.DatabaseEngineEdition -eq "SqlDatabase" -and ($server.ConnectionContext.SqlConnectionObject.AccessToken -or $server.ConnectionContext.SqlConnectionObject.AccessTokenCallback)
+                $azureTokenConnection = $server.DatabaseEngineEdition -eq "SqlDatabase" -and (
+                    $server.DbaUsesAccessToken -or
+                    $server.ConnectionContext.AccessToken -or
+                    $server.ConnectionContext.SqlConnectionObject.AccessToken -or
+                    $server.ConnectionContext.SqlConnectionObject.AccessTokenCallback
+                )
                 if (-not $azureTokenConnection) {
                     foreach ($refreshDb in $inputObject) {
                         if ($refreshDb.Name -cin $loadedBefore) {
