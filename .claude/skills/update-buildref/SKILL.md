@@ -52,9 +52,15 @@ Each added or changed entry must be a build on the page of Microsoft with exactl
 
 A maintainer can push the fix to the branch of the contributor instead of waiting for it, when the pull request allows edits from maintainers. Make it in a worktree of exactly the commit that the check above checked, `$prHead`, with the script of your own `development` checkout against the index of the worktree. In a new session, run the check again first.
 
+The worktree has no branch of its own (`--detach`), so it can be made again after a failed attempt, and the push goes from its `HEAD` to the branch of the pull request. The address of the push comes from the pull request: a fork can have another name than `dbatools`.
+
 ```powershell
-gh pr view <number> --repo dataplat/dbatools --json headRepositoryOwner,headRefName,maintainerCanModify,files
-git worktree add -b pr-<number>-fix ../dbatools-pr-<number> $prHead
+$pr = gh pr view <number> --repo dataplat/dbatools --json headRepositoryOwner,headRepository,headRefName,maintainerCanModify,files | ConvertFrom-Json
+if ($LASTEXITCODE) { throw "gh pr view failed" }
+$pr | Select-Object -Property maintainerCanModify, headRefName, @{ Name = "files"; Expression = { $PSItem.files.path } }
+$pushUrl = "https://github.com/$($pr.headRepositoryOwner.login)/$($pr.headRepository.name).git"
+git worktree add --detach ../dbatools-pr-<number> $prHead
+if ($LASTEXITCODE) { throw "git worktree add failed - remove the worktree of an earlier attempt with git worktree remove" }
 $fixIndex = (Resolve-Path -Path ../dbatools-pr-<number>/bin/dbatools-buildref-index.json).Path
 ./.github/scripts/Sync-BuildReferenceIndex.ps1 -Path $fixIndex -Apply    # Missing rows; a wrong value is a hand edit of $fixIndex
 ./.github/scripts/Sync-BuildReferenceIndex.ps1 -Path $fixIndex           # must report nothing now
@@ -63,13 +69,14 @@ git -C ../dbatools-pr-<number> commit -a    # message with the (do Build) marker
 # The pull request must still point at the commit that was checked and fixed
 $currentHead = gh pr view <number> --repo dataplat/dbatools --json headRefOid --jq .headRefOid
 if ($LASTEXITCODE -or $currentHead -ne $prHead) { throw "The pull request no longer points at $prHead - remove the worktree, then check the pull request again" }
-git -C ../dbatools-pr-<number> push https://github.com/<headRepositoryOwner>/dbatools.git pr-<number>-fix:<headRefName>
+git -C ../dbatools-pr-<number> push $pushUrl "HEAD:refs/heads/$($pr.headRefName)"
+if ($LASTEXITCODE) { throw "git push failed - the worktree stays, nothing was pushed" }
 git worktree remove ../dbatools-pr-<number>
 ```
 
 A fix that only corrects values adds no build, so `LastUpdated` does not move by itself - that is what the check before the commit is for.
 
-When the contributor pushed in the meantime, the check before the push stops, or the push is rejected. The check also catches a branch that the contributor moved back to an older commit: the push would not fail then, it would put the removed commits back. Remove the worktree, check the pull request again and fix it again; never force the push.
+When the contributor pushed in the meantime, the check before the push stops, or the push is rejected. The check also catches a branch that the contributor moved back to an older commit: the push would not fail then, it would put the removed commits back. Remove the worktree (`git worktree remove ../dbatools-pr-<number>`, with `--force` when it still holds changes that were not committed), check the pull request again and fix it again; never force the push.
 
 ## 2. Branch from development
 
