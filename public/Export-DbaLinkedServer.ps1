@@ -204,10 +204,24 @@ function Export-DbaLinkedServer {
                 if ($ExcludePassword) {
                     $sql += $InputObject.Script()
                 } else {
+                    # Without the passwords the script holds a placeholder for them, and it would overwrite a good export, so
+                    # nothing is written or returned for this instance when they cannot be read.
+                    $splatDecryptLinkedServer = @{
+                        SqlInstance     = $server
+                        Credential      = $Credential
+                        Type            = "LinkedServer"
+                        EnableException = $true
+                    }
                     try {
-                        $decrypted = Get-DecryptedObject -SqlInstance $server -Credential $Credential -Type LinkedServer -EnableException:$EnableException
+                        $decrypted = Get-DecryptedObject @splatDecryptLinkedServer
                     } catch {
-                        Stop-Function -Continue -Message "Failure" -ErrorRecord $_
+                        $splatDecryptFailure = @{
+                            Message     = "Failed to decrypt the linked server passwords on $instance, so nothing is exported for it. Use -ExcludePassword to export the linked servers without the passwords."
+                            ErrorRecord = $_
+                            Target      = $instance
+                            Continue    = $true
+                        }
+                        Stop-Function @splatDecryptFailure
                     }
 
                     foreach ($ls in $InputObject) {

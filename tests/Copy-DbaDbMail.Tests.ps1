@@ -294,6 +294,63 @@ RAISERROR (N'dbatoolsci: the configuration cannot be changed', 16, 1);
                 $localDacResult | Should -Not -BeNullOrEmpty
                 $WarnVar | Should -BeNullOrEmpty
             }
+
+            Context "When a mail server of the source has a password" {
+                BeforeAll {
+                    $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                    # The same account on both instances, each with a mail server that logs in with its own password.
+                    $authAccountName = "dbatoolsci_auth_$(Get-Random)"
+                    $authUserName = "dbatoolsci_smtpuser_$(Get-Random)"
+                    foreach ($authInstance in $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2) {
+                        $createAuthAccount = @"
+EXEC msdb.dbo.sysmail_add_account_sp @account_name = N'$authAccountName', @email_address = N'dbatoolssci@dbatools.io', @mailserver_name = N'smtp.dbatools.io', @username = N'$authUserName', @password = N'dbatools.IO-$(Get-Random)';
+"@
+                        $null = Invoke-DbaQuery -SqlInstance $authInstance -Query $createAuthAccount
+                    }
+
+                    $authStateQuery = @"
+SELECT a.account_id, s.credential_id, c.modify_date
+FROM msdb.dbo.sysmail_account AS a
+INNER JOIN msdb.dbo.sysmail_server AS s ON s.account_id = a.account_id
+INNER JOIN sys.credentials AS c ON c.credential_id = s.credential_id
+WHERE a.name = N'$authAccountName'
+"@
+                    $authStateBefore = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $authStateQuery
+
+                    $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+                }
+
+                AfterAll {
+                    $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                    $dropAuthAccount = @"
+IF EXISTS (SELECT 1 FROM msdb.dbo.sysmail_account WHERE name = N'$authAccountName') EXEC msdb.dbo.sysmail_delete_account_sp @account_name = N'$authAccountName';
+"@
+                    $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Query $dropAuthAccount
+
+                    $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+                }
+
+                It "Copies nothing when the passwords cannot be read, also with -Force" {
+                    # Without the passwords, -Force replaced the account on the destination with one whose mail server had an
+                    # empty password, and reported it as copied. A replaced account gets a new account_id.
+                    $splatForcedCopy = @{
+                        Source        = $TestConfig.InstanceCopy1
+                        Destination   = $TestConfig.InstanceCopy2
+                        Force         = $true
+                        WarningAction = "SilentlyContinue"
+                    }
+                    $forcedResult = Copy-DbaDbMail @splatForcedCopy
+                    $forcedResult | Should -BeNullOrEmpty
+                    @($WarnVar | Where-Object { "$PSItem" -like "*Failed to decrypt the passwords of the mail servers on *, so no Database Mail object is copied.*Could not open the dedicated admin connection on * over tcp:*" }) | Should -HaveCount 1
+                    $authStateBefore | Should -Not -BeNullOrEmpty
+                    $authStateAfter = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $authStateQuery
+                    $authStateAfter.account_id | Should -Be $authStateBefore.account_id
+                    $authStateAfter.credential_id | Should -Be $authStateBefore.credential_id
+                    $authStateAfter.modify_date | Should -Be $authStateBefore.modify_date
+                }
+            }
         }
     }
 }

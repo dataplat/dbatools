@@ -53,14 +53,6 @@ Describe $CommandName -Tag UnitTests {
             } -ModuleName dbatools
         }
 
-        It "Should not force decryption errors to throw by default" {
-            $null = Export-DbaLinkedServer -SqlInstance "sql1" -Passthru
-
-            Should -Invoke -CommandName Get-DecryptedObject -Exactly 1 -Scope It -ModuleName dbatools -ParameterFilter {
-                -not $EnableException
-            }
-        }
-
         It "Should request terminating decryption errors when EnableException is specified" {
             $null = Export-DbaLinkedServer -SqlInstance "sql1" -Passthru -EnableException
 
@@ -167,12 +159,25 @@ EXEC master.dbo.sp_dropserver @server = N'$localDacLinkedServer', @droplogins = 
         Context "While the dedicated admin connection is in use" {
             BeforeAll {
                 $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                # An export with the password, written while the dedicated admin connection is still free.
+                $heldDacExportFile = "$($TestConfig.Temp)\$CommandName-$(Get-Random).sql"
+                $splatGoodExport = @{
+                    SqlInstance  = $TestConfig.InstanceSingle
+                    LinkedServer = $localDacLinkedServer
+                    FilePath     = $heldDacExportFile
+                }
+                $null = Export-DbaLinkedServer @splatGoodExport
+                $heldDacExportHash = (Get-FileHash -Path $heldDacExportFile).Hash
+
                 $heldDac = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle -DedicatedAdminConnection
                 $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
             }
 
             AfterAll {
                 $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+                # The export holds a password, so it goes first, before a disconnect that can throw.
+                Remove-Item -Path $heldDacExportFile -ErrorAction SilentlyContinue
                 $null = $heldDac | Disconnect-DbaInstance
                 $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
             }
@@ -186,9 +191,36 @@ EXEC master.dbo.sp_dropserver @server = N'$localDacLinkedServer', @droplogins = 
                     Passthru      = $true
                     WarningAction = "SilentlyContinue"
                 }
-                $null = Export-DbaLinkedServer @splatHeldDacExport
-                @($WarnVar | Where-Object { "$PSItem" -like "*Could not read the passwords over a dedicated admin connection on the host of *Could not open the dedicated admin connection on * over tcp:*" }) | Should -HaveCount 1
+                $heldDacResult = Export-DbaLinkedServer @splatHeldDacExport
+                $heldDacResult | Should -BeNullOrEmpty
+                @($WarnVar | Where-Object { "$PSItem" -like "*Failed to decrypt the linked server passwords on *, so nothing is exported for it.*Could not open the dedicated admin connection on * over tcp:*" }) | Should -HaveCount 1
                 @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to*" }) | Should -BeNullOrEmpty
+            }
+
+            It "Leaves an existing export alone when the passwords cannot be read" {
+                # Without the passwords, the export overwrote the file with a placeholder in place of the password.
+                $splatHeldDacFile = @{
+                    SqlInstance   = $TestConfig.InstanceSingle
+                    LinkedServer  = $localDacLinkedServer
+                    FilePath      = $heldDacExportFile
+                    WarningAction = "SilentlyContinue"
+                }
+                $heldDacFileResult = Export-DbaLinkedServer @splatHeldDacFile
+                $heldDacFileResult | Should -BeNullOrEmpty
+                @($WarnVar | Where-Object { "$PSItem" -like "*Failed to decrypt the linked server passwords on *, so nothing is exported for it.*" }) | Should -HaveCount 1
+                (Get-FileHash -Path $heldDacExportFile).Hash | Should -Be $heldDacExportHash
+                Get-Content -Path $heldDacExportFile -Raw | Should -BeLike "*@rmtpassword='$localDacPassword'*"
+            }
+
+            It "Throws instead, with -EnableException, and still leaves the export alone" {
+                $splatHeldDacThrow = @{
+                    SqlInstance     = $TestConfig.InstanceSingle
+                    LinkedServer    = $localDacLinkedServer
+                    FilePath        = $heldDacExportFile
+                    EnableException = $true
+                }
+                { Export-DbaLinkedServer @splatHeldDacThrow } | Should -Throw "*Could not open the dedicated admin connection on * over tcp:*"
+                (Get-FileHash -Path $heldDacExportFile).Hash | Should -Be $heldDacExportHash
             }
         }
     }

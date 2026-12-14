@@ -305,15 +305,8 @@ function Copy-DbaDbMail {
             $sourceMailServers = $sourceServer.Mail.Accounts.MailServers
             $destMailServers = $destServer.Mail.Accounts.MailServers
 
-            if (-not $ExcludePassword) {
-                Write-Message -Message "Getting mail server credentials." -Level Verbose
-                $sql = "SELECT credentials.name AS credential_name, sysmail_server.account_id FROM sys.credentials JOIN msdb.dbo.sysmail_server ON credentials.credential_id = sysmail_server.credential_id"
-                $credentialAccounts = @($sourceServer.Query($sql))
-                if ($credentialAccounts.Count -gt 0) {
-                    $decryptedCredentials = Get-DecryptedObject -SqlInstance $sourceServer -Credential $Credential -Type Credential -EnableException:$EnableException | Where-Object { $_.Name -in $credentialAccounts.credential_name }
-                }
-            }
-
+            # $credentialAccounts and $decryptedCredentials, the passwords of the mail servers, are read once in process,
+            # before anything changes on a destination.
             Write-Message -Message "Migrating mail servers." -Level Verbose
             foreach ($mailServer in $sourceMailServers) {
                 $mailServerName = [string]$mailServer.name
@@ -439,6 +432,36 @@ function Copy-DbaDbMail {
             }
             $mail = $sourceServer.mail
             $sourceRegEx = [RegEx]::Escape($source)
+
+            # Without the passwords, -Force would replace a working account on the destination with one whose mail server has
+            # none, so nothing is copied when they cannot be read. The accounts are copied before the mail servers, so the
+            # passwords are read before the first destination changes.
+            $credentialAccounts = @()
+            $decryptedCredentials = $null
+            if (-not $ExcludePassword -and (-not $Type -or $Type -contains "MailServers")) {
+                Write-Message -Message "Getting mail server credentials." -Level Verbose
+                $sql = "SELECT credentials.name AS credential_name, sysmail_server.account_id FROM sys.credentials JOIN msdb.dbo.sysmail_server ON credentials.credential_id = sysmail_server.credential_id"
+                $credentialAccounts = @($sourceServer.Query($sql))
+                if ($credentialAccounts.Count -gt 0) {
+                    $splatDecryptMailServer = @{
+                        SqlInstance     = $sourceServer
+                        Credential      = $Credential
+                        Type            = "Credential"
+                        EnableException = $true
+                    }
+                    try {
+                        $decryptedCredentials = Get-DecryptedObject @splatDecryptMailServer | Where-Object { $_.Name -in $credentialAccounts.credential_name }
+                    } catch {
+                        $splatDecryptFailure = @{
+                            Message     = "Failed to decrypt the passwords of the mail servers on $sourceServerName, so no Database Mail object is copied. Use -ExcludePassword to copy them without the passwords."
+                            ErrorRecord = $_
+                            Target      = $sourceServer
+                        }
+                        Stop-Function @splatDecryptFailure
+                        return
+                    }
+                }
+            }
 
             foreach ($destinstance in $Destination) {
                 try {
