@@ -617,6 +617,100 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "A delegated restore by a limited caller with <Media> media" -ForEach @(
+        @{ Media = "missing"; Available = $false }
+        @{ Media = "valid"; Available = $true }
+    ) {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $suffix = Get-Random
+            $target = "dbatoolsci Sales Archive $suffix"
+            $owner = "dbatoolsci_owner_$suffix"
+            $caller = "dbatoolsci_caller_$suffix"
+            $folder = Join-Path $backupPath "delegated$suffix"
+            $null = New-Item -Path $folder -ItemType Directory
+            $instance = $TestConfig.InstanceSingle
+            $null = New-DbaDatabase -SqlInstance $instance -Name $target
+            $null = Invoke-DbaQuery -SqlInstance $instance -Query "CREATE TABLE [$target].dbo.kept (id int); INSERT [$target].dbo.kept VALUES (1)"
+            $splatBackup = @{
+                SqlInstance     = $instance
+                Database        = $target
+                BackupDirectory = $folder
+                Type            = "Full"
+            }
+            $null = Backup-DbaDatabase @splatBackup
+            $history = Get-DbaBackupInformation -SqlInstance $instance -Path $folder |
+                Select-DbaBackupInformation |
+                Format-DbaBackupInformation |
+                Test-DbaBackupInformation -SqlInstance $instance -WithReplace
+
+            foreach ($login in $owner, $caller) {
+                $splatLogin = @{
+                    SqlInstance    = $instance
+                    Login          = $login
+                    SecurePassword = ConvertTo-SecureString ([guid]::NewGuid().ToString() + "aB!") -AsPlainText -Force
+                }
+                $null = New-DbaLogin @splatLogin
+            }
+            $setup = @"
+INSERT [$target].dbo.kept VALUES (2);
+ALTER AUTHORIZATION ON DATABASE::[$target] TO [$owner];
+GRANT VIEW SERVER STATE TO [$caller];
+GRANT ALTER ANY CONNECTION TO [$caller];
+GRANT IMPERSONATE ON LOGIN::[$owner] TO [$caller];
+USE [$target];
+CREATE USER [$caller] FOR LOGIN [$caller];
+GRANT ALTER TO [$caller];
+"@
+            $null = Invoke-DbaQuery -SqlInstance $instance -Query $setup
+            $splatConnect = @{
+                SqlInstance         = $instance
+                SqlCredential       = New-Object System.Management.Automation.PSCredential($caller, $splatLogin.SecurePassword)
+                NonPooledConnection = $true
+            }
+            $limited = Connect-DbaInstance @splatConnect
+            $serverAlter = $limited.ConnectionContext.ExecuteScalar("SELECT HAS_PERMS_BY_NAME(NULL, NULL, 'ALTER ANY DATABASE')")
+            $databaseAlter = $limited.ConnectionContext.ExecuteScalar("SELECT HAS_PERMS_BY_NAME(N'$target', 'DATABASE', 'ALTER')")
+            if (-not $Available) {
+                Remove-Item -LiteralPath $folder -Recurse
+            }
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            $splatRestore = @{
+                SqlInstance   = $limited
+                ExecuteAs     = $owner
+                WithReplace   = $true
+                WarningAction = "SilentlyContinue"
+            }
+            $result = $history | Invoke-DbaAdvancedRestore @splatRestore
+            $state = Invoke-DbaQuery -SqlInstance $instance -Query "SELECT state_desc, user_access_desc FROM sys.databases WHERE name = N'$target'"
+            if ($state.state_desc -eq "ONLINE") {
+                $rows = (Invoke-DbaQuery -SqlInstance $instance -Query "SELECT COUNT(*) AS n FROM [$target].dbo.kept").n
+            }
+        }
+
+        AfterAll {
+            if ($limited) {
+                $null = $limited | Disconnect-DbaInstance
+            }
+            $null = Remove-DbaDatabase -SqlInstance $instance -Database $target -ErrorAction SilentlyContinue
+            $null = Remove-DbaLogin -SqlInstance $instance -Login $caller, $owner -ErrorAction SilentlyContinue
+        }
+
+        It "leaves the database accessible and replaces data only with valid media" {
+            Write-Host "SQLCASE $Media serverAlter=$serverAlter databaseAlter=$databaseAlter state=$($state.state_desc) access=$($state.user_access_desc) restored=$($result.RestoreComplete) rows=$rows"
+            $serverAlter | Should -Be 0
+            $databaseAlter | Should -Be 1
+            $state.state_desc | Should -Be "ONLINE"
+            $state.user_access_desc | Should -Be "MULTI_USER"
+            $result.RestoreComplete | Should -Be $Available
+            if ($Available) {
+                $rows | Should -Be 1
+            } else {
+                $rows | Should -Be 2
+            }
+        }
+    }
+
     Context "A restore that fails before it replaces the database gives the database its access mode back" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true

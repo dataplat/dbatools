@@ -401,7 +401,10 @@ function Invoke-DbaAdvancedRestore {
                                 Write-Message -Level Verbose -Message "Killing processes on $database"
                                 $null = Stop-DbaProcess -SqlInstance $server -Database $database -WarningAction Silentlycontinue
                                 # With -Continue the database is restoring or in standby, where the ALTER DATABASE statements fail.
-                                if ($true -ne $Continue) {
+                                # A caller with database ALTER can take it offline but cannot bring it back online
+                                # without ALTER ANY DATABASE. Leave access unchanged in that case. The restore can
+                                # still succeed under -ExecuteAs when there are no other connections.
+                                if ($true -ne $Continue -and $server.ConnectionContext.ExecuteScalar("SELECT HAS_PERMS_BY_NAME(NULL, NULL, 'ALTER ANY DATABASE')") -eq 1) {
                                     $quotedDatabase = "[" + $database.Replace("]", "]]") + "]"
                                     $originalUserAccess = $server.Query("SELECT user_access_desc FROM sys.databases WHERE name = N'$($database.Replace("'", "''"))'", "master").user_access_desc
                                     $null = $server.Query("ALTER DATABASE $quotedDatabase SET OFFLINE WITH ROLLBACK IMMEDIATE; ALTER DATABASE $quotedDatabase SET RESTRICTED_USER; ALTER DATABASE $quotedDatabase SET ONLINE WITH ROLLBACK IMMEDIATE", 'master')
