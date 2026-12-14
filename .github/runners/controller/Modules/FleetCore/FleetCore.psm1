@@ -329,6 +329,7 @@ function Invoke-GhJson {
     }
     # Optional handoff evidence must not block registration and cleanup on retries.
     if ($QuickRead) {
+        $splatRequest["OperationTimeoutSeconds"] = 2
         return Invoke-RestMethod @splatRequest -ErrorAction Stop
     }
     Invoke-WithRetry -Operation $Operation -Action {
@@ -1214,11 +1215,9 @@ function Read-FleetPoolPlan {
 }
 
 function Get-RecentlySpentFleetVm {
-    param($Snapshot, $Plan, [object[]]$WorkflowRuns, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
+    param($State, $Plan, [object[]]$WorkflowRuns, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
 
-    $state = $Snapshot.State
-    if (-not $WorkflowRuns -or $Snapshot.ProvisioningState -notin @("Succeeded", "Failed", "Canceled") -or
-        $Snapshot.Nominal -ge 35 -or $state.Vms.Count -ge $script:Fleet.MaxRunners) {
+    if (-not $WorkflowRuns) {
         return
     }
 
@@ -1657,7 +1656,9 @@ function Get-UnallocatedVmPlan {
 
     $assignments = @()
     $missing = 0
+    $unverifiedSlots = $false
     $canDrain = -not ($State.Runners | Where-Object busy)
+    $registeredNames = $State.Runners.name
     $available = New-Object -TypeName "System.Collections.Generic.Queue[object]"
     $remaining = @(Get-RemainingFleetVm -State $State)
     foreach ($vm in $remaining | Sort-Object created) {
@@ -1678,10 +1679,18 @@ function Get-UnallocatedVmPlan {
         if ($pool -in $Plan.UncertainPools) {
             continue
         }
-        $current = @($remaining | Where-Object {
+        $members = @($remaining | Where-Object {
                 (Get-VmPool -Vm $PSItem) -eq $pool -and $PSItem.name -notin $PreviouslySpentVm -and -not ($Plan.Spent -and $Plan.Spent[$PSItem.name])
-            }).Count
-        $deficit = $Plan.Desired[$pool] - $current
+            })
+        if ($pool -in $script:Fleet.DemandPools -and $Plan.Desired[$pool] -gt 0) {
+            $unregistered = @($members | Where-Object { $PSItem.name -notin $registeredNames }).Count
+            if ($unregistered -gt 0 -and $members.Count - $unregistered -lt $Plan.Desired[$pool]) {
+                # The pool's apparent supply includes VMs that still need a probe.
+                # An untagged VM may be their replacement if history is unavailable.
+                $unverifiedSlots = $true
+            }
+        }
+        $deficit = $Plan.Desired[$pool] - $members.Count
         while ($deficit -gt 0 -and $available.Count -gt 0) {
             $vm = $available.Dequeue()
             if (Test-FleetVmRetained -Vm $vm -Runner $null) {
@@ -1699,7 +1708,7 @@ function Get-UnallocatedVmPlan {
     # An untagged VM may be the last member of an earlier scale-out. Only a
     # reliable snapshot can identify which unassigned VMs are genuinely excess.
     $surplus = @()
-    if (-not $Plan.UncertainPools) {
+    if (-not $Plan.UncertainPools -and -not $unverifiedSlots) {
         $surplus = @($available | ForEach-Object { $PSItem.name })
     }
     # When every slot is still missing, no usable member or new assignment
@@ -1890,13 +1899,12 @@ function Get-FleetTrimCandidate {
 }
 
 function Set-UnallocatedVmPool {
-    param($State, $Plan)
+    param($Allocation)
 
-    $allocation = Get-UnallocatedVmPlan -State $State -Plan $Plan
-    foreach ($assignment in $allocation.Assignments) {
+    foreach ($assignment in $Allocation.Assignments) {
         Set-VmPool -Vm $assignment.Vm -Pool $assignment.Pool
     }
-    $allocation.Surplus
+    $Allocation.Surplus
 }
 
 function Invoke-VmRunCommand {
@@ -2361,6 +2369,7 @@ function Invoke-FleetReconcile {
 
         Wait-FleetVmRemoval
         $growth = $null
+        $allocation = $null
         $initial = if ($script:Fleet.DemandPools -and $state.Vms.Count -gt 0) {
             # Start missing machines before registration probes or VM deletes
             # block the queue. Price from a fresh inventory after the VMSS read.
@@ -2370,7 +2379,7 @@ function Invoke-FleetReconcile {
             $state = $initial.State
             $plan = Read-FleetPoolPlan -Desired $demand.Desired -State $state
             $splatRecent = @{
-                Snapshot     = $initial
+                State        = $state
                 Plan         = $plan
                 WorkflowRuns = $demand.WorkflowRuns
             }
@@ -2379,8 +2388,8 @@ function Invoke-FleetReconcile {
                 Plan              = $plan
                 PreviouslySpentVm = @(Get-RecentlySpentFleetVm @splatRecent)
             }
-            # History can accelerate a replacement. Registration, trimming, and
-            # the final capacity step still use the ordinary current-run plan.
+            # Use the same allocation for growth and tagging. A replacement
+            # that appears before its predecessor leaves is part of this plan.
             $allocation = Get-UnallocatedVmPlan @splatAllocation
             $growth = Get-FleetGrowthStep -Snapshot $initial -Allocation $allocation
             if ($null -ne $growth) {
@@ -2403,7 +2412,10 @@ function Invoke-FleetReconcile {
             if (-not $plan) {
                 $plan = Read-FleetPoolPlan -Desired $demand.Desired -State $state
             }
-            $surplus = @(Set-UnallocatedVmPool -State $state -Plan $plan)
+            if (-not $allocation) {
+                $allocation = Get-UnallocatedVmPlan -State $state -Plan $plan
+            }
+            $surplus = @(Set-UnallocatedVmPool -Allocation $allocation)
             $state = Get-FleetState
             Register-PoolVms -State $state -Desired $plan.Desired
             $state = Get-FleetState
@@ -2513,7 +2525,8 @@ function Invoke-FleetReconcile {
         }
 
         $state = Get-FleetState
-        $null = Set-UnallocatedVmPool -State $state -Plan $plan
+        $allocation = Get-UnallocatedVmPlan -State $state -Plan $plan
+        $null = Set-UnallocatedVmPool -Allocation $allocation
         $state = Get-FleetState
         Register-PoolVms -State $state -Desired $desired
         $state = Get-FleetState

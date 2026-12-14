@@ -522,7 +522,8 @@ Describe "Pool selection and reconciliation" -Tag UnitTests {
             InModuleScope FleetCore {
                 $script:splatPlan.Jobs = @()
                 $plan = Get-FleetPoolPlan @script:splatPlan
-                $surplus = @(Set-UnallocatedVmPool -State $script:state -Plan $plan)
+                $allocation = Get-UnallocatedVmPlan -State $script:state -Plan $plan
+                $surplus = @(Set-UnallocatedVmPool -Allocation $allocation)
                 $surplus.Count | Should -Be 1
                 $surplus[0] | Should -Be "vm-5"
             }
@@ -1263,7 +1264,7 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
             $withoutHistory = Get-UnallocatedVmPlan @splatHandoff
             Get-FleetGrowthStep -Snapshot $inventory -Allocation $withoutHistory | Should -BeNullOrEmpty
             $splatHistory = @{
-                Snapshot     = $inventory
+                State        = $inventory.State
                 Plan         = $nextRun
                 WorkflowRuns = @($run)
                 Now          = [DateTimeOffset]$run.updated_at
@@ -1273,6 +1274,27 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
             $withHistory = Get-UnallocatedVmPlan @splatHandoff
             Get-FleetGrowthStep -Snapshot $inventory -Allocation $withHistory | Should -Be 2
             $nextRun.Spent.Count | Should -Be 0
+
+            # On the next pass Azure can list the replacement while its
+            # predecessor is still updating and the VMSS is still scaling.
+            $inventory.State.Vms[0].provisioning = "Updating"
+            $inventory.State.Vms += @{
+                name         = "replacement"
+                created      = ([DateTimeOffset]$run.updated_at).ToString("o")
+                provisioning = "Creating"
+            }
+            $inventory.ProvisioningState = "Updating"
+            $inventory.Nominal = 2
+            $splatHandoff.PreviouslySpentVm = @(Get-RecentlySpentFleetVm @splatHistory)
+            $replacement = Get-UnallocatedVmPlan @splatHandoff
+            $replacement.Assignments.Vm.name | Should -Be "replacement"
+            $replacement.Assignments.Pool | Should -Be $pool
+            $replacement.Surplus | Should -BeNullOrEmpty
+            Get-FleetGrowthStep -Snapshot $inventory -Allocation $replacement | Should -BeNullOrEmpty
+            $splatHandoff.PreviouslySpentVm = @()
+            $unverified = Get-UnallocatedVmPlan @splatHandoff
+            $unverified.Surplus | Should -BeNullOrEmpty
+            $inventory.ProvisioningState = "Succeeded"
 
             # A matching runner registration or a newer VM lifetime must
             # protect the slot from a historical job with the same runner name.
