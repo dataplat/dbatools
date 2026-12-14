@@ -2294,6 +2294,65 @@ VALUES ('08:00:00', 'short note'), ('08:00:00', REPLICATE('long note ', 95)), ('
         }
     }
 
+    Context "When a fixed-width column pads a short dictionary key past 900 characters" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $paddedPath = Join-Path $tempPath "padded"
+            $null = New-Item -Path $paddedPath -ItemType Directory
+            $splatPaddedQuery = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = @"
+CREATE TABLE dbo.Padded (Id INT IDENTITY PRIMARY KEY, Code CHAR(1000) NOT NULL);
+INSERT INTO dbo.Padded (Code) VALUES ('AB'), ('AB');
+"@
+            }
+            $null = Invoke-DbaQuery @splatPaddedQuery
+            $splatPaddedConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = "Padded"
+                Column      = "Code"
+                Path        = $paddedPath
+            }
+            $paddedFile = New-DbaDbMaskingConfig @splatPaddedConfig
+            $paddedConfig = Get-Content -Path $paddedFile.FullName -Raw | ConvertFrom-Json
+            $paddedColumn = $paddedConfig.Tables[0].Columns[0]
+            $paddedColumn.MaskingType = "Random"
+            $paddedColumn.SubType = "Number"
+            $paddedColumn.MinValue = 100
+            $paddedColumn.MaxValue = 999
+            $paddedColumn.Deterministic = $true
+            $paddedConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $paddedFile.FullName
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatPaddedMask = @{
+                SqlInstance          = $TestConfig.InstanceSingle
+                Database             = $dbName
+                FilePath             = $paddedFile.FullName
+                DictionaryExportPath = $paddedPath
+                WarningAction        = "SilentlyContinue"
+            }
+            $paddedResults = @(Invoke-DbaDbDataMasking @splatPaddedMask)
+            $paddedWarnings = @($WarnVar)
+            $splatPaddedQuery.Query = "SELECT RTRIM(Code) AS Code FROM dbo.Padded ORDER BY Id"
+            $paddedRows = @(Invoke-DbaQuery @splatPaddedQuery -EnableException)
+        }
+
+        It "Uses one mapping and exports the same 900-character key as an NVARCHAR(900) dictionary" {
+            $paddedWarnings | Should -BeNullOrEmpty
+            ($paddedResults | Where-Object Table -eq "Padded").Status | Should -Be "Successful"
+            $paddedRows.Count | Should -Be 2
+            $paddedRows[0].Code | Should -Match "^[0-9]{3}$"
+            $paddedRows[1].Code | Should -BeExactly $paddedRows[0].Code
+            $paddedFileInfo = Get-ChildItem -Path $paddedPath -Filter "*.Dictionary.csv"
+            $paddedDictionary = @(Import-Csv -Path $paddedFileInfo.FullName)
+            $paddedDictionary.Count | Should -Be 1
+            $paddedDictionary[0].ValueKey | Should -BeExactly ("AB".PadRight(900))
+            $paddedDictionary[0].NewValue | Should -BeExactly $paddedRows[0].Code
+        }
+    }
+
     Context "When a unique nonclustered index accepts a longer key than the dictionary" {
         BeforeAll {
             $supportsWideIndex = (Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle).VersionMajor -ge 13
@@ -2309,7 +2368,7 @@ VALUES ('08:00:00', 'short note'), ('08:00:00', REPLICATE('long note ', 95)), ('
                 Database    = $dbName
                 Query       = @"
 CREATE TABLE dbo.WideCode (Id INT IDENTITY PRIMARY KEY, Code VARCHAR(1000) NOT NULL UNIQUE NONCLUSTERED);
-CREATE TABLE dbo.WideCopy (Id INT IDENTITY PRIMARY KEY, Code VARCHAR(1000) NOT NULL);
+CREATE TABLE dbo.WideCopy (Id INT IDENTITY PRIMARY KEY, Code VARCHAR(1000) NOT NULL, Qty INT NOT NULL DEFAULT (8));
 INSERT INTO dbo.WideCode (Code) VALUES (REPLICATE('B', 900)), (REPLICATE('A', 901));
 INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
 "@
@@ -2319,12 +2378,14 @@ INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
                 SqlInstance = $TestConfig.InstanceSingle
                 Database    = $dbName
                 Table       = @("WideCode", "WideCopy")
-                Column      = "Code"
+                Column      = @("Code", "Qty")
                 Path        = $widePath
             }
             $wideFile = New-DbaDbMaskingConfig @splatWideConfig
             $wideConfig = Get-Content -Path $wideFile.FullName -Raw | ConvertFrom-Json
             $wideConfig.Tables = @($wideConfig.Tables | Sort-Object Name)
+            $quantityColumn = $wideConfig.Tables[1].Columns | Where-Object Name -eq "Qty"
+            $wideConfig.Tables[1].Columns = @($wideConfig.Tables[1].Columns | Where-Object Name -eq "Code")
             $wideConfig.Tables[0].FilterQuery = "SELECT Id, Code FROM dbo.WideCode ORDER BY Id"
             foreach ($wideColumn in $wideConfig.Tables.Columns) {
                 $wideColumn.MaskingType = "Random"
@@ -2375,8 +2436,9 @@ INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
         Context "When the failing table comes after a masked table" {
             BeforeDiscovery {
                 $failureModes = @(
-                    @{ Mode = "warning"; ThrowOnError = $false }
-                    @{ Mode = "exception"; ThrowOnError = $true }
+                    @{ Mode = "warning mode"; ThrowOnError = $false; FailAction = $false }
+                    @{ Mode = "exception mode"; ThrowOnError = $true; FailAction = $false }
+                    @{ Mode = "warning mode after an action fails"; ThrowOnError = $false; FailAction = $true }
                 )
             }
 
@@ -2390,6 +2452,15 @@ INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
                 $earlierConfig = Get-Content -Path $wideFile.FullName -Raw | ConvertFrom-Json
                 $earlierConfig.Tables = @($earlierConfig.Tables | Sort-Object Name -Descending)
                 $earlierConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $splatEarlierMask.FilePath
+                # The standard update commits before this action fails. There is still a mapping to export.
+                $quantityColumn.Action = [PSCustomObject]@{
+                    Category = "Number"
+                    Type     = "Divide"
+                    Value    = 0
+                }
+                $earlierConfig.Tables[0].Columns = @($earlierConfig.Tables[0].Columns) + $quantityColumn
+                $earlierActionPath = Join-Path $widePath "earlier-action.json"
+                $earlierConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $earlierActionPath
                 $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
             }
 
@@ -2401,29 +2472,141 @@ INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
                 }
             }
 
-            It "Exports only the earlier table's mapping in <Mode> mode" -ForEach $failureModes {
+            It "Exports only the earlier table's mapping in <Mode>" -ForEach $failureModes {
                 if (-not $supportsWideIndex) {
                     Set-ItResult -Skipped -Because "Nonclustered keys over 900 bytes require SQL Server 2016 or later"
                     return
                 }
-                $splatEarlierMask.DictionaryExportPath = Join-Path $widePath $Mode
+                $splatCaseMask = $splatEarlierMask.Clone()
+                $splatCaseMask.DictionaryExportPath = Join-Path $widePath $Mode
                 if ($ThrowOnError) {
-                    { Invoke-DbaDbDataMasking @splatEarlierMask -EnableException } | Should -Throw "*Could not save a deterministic value*WideCode*SQL Server error*"
+                    { Invoke-DbaDbDataMasking @splatCaseMask -EnableException } | Should -Throw "*Could not save a deterministic value*WideCode*SQL Server error*"
                 } else {
-                    $earlierResults = @(Invoke-DbaDbDataMasking @splatEarlierMask)
+                    if ($FailAction) {
+                        $splatCaseMask.FilePath = $earlierActionPath
+                    }
+                    $earlierResults = @(Invoke-DbaDbDataMasking @splatCaseMask)
                     ($WarnVar -join " ") | Should -BeLike "*Could not save a deterministic value*WideCode*SQL Server error*"
-                    ($earlierResults | Where-Object Table -eq "WideCopy").Status | Should -Be "Successful"
+                    if ($FailAction) {
+                        ($WarnVar -join " ") | Should -BeLike "*Error updating dbo.WideCopy*"
+                    } else {
+                        ($earlierResults | Where-Object Table -eq "WideCopy").Status | Should -Be "Successful"
+                    }
                 }
                 $splatEarlierQuery.Query = "SELECT Code FROM dbo.WideCode ORDER BY Id"
                 @(Invoke-DbaQuery @splatEarlierQuery).Code | Should -BeExactly @(("B" * 900), ("A" * 901))
                 $splatEarlierQuery.Query = "SELECT Code FROM dbo.WideCopy"
                 $earlierValue = (Invoke-DbaQuery @splatEarlierQuery).Code
                 $earlierValue | Should -Match "^[0-9]{1,3}$"
-                $earlierFile = Get-ChildItem -Path $splatEarlierMask.DictionaryExportPath -Filter "*.Dictionary.csv"
+                $earlierFile = Get-ChildItem -Path $splatCaseMask.DictionaryExportPath -Filter "*.Dictionary.csv"
+                $earlierFile | Should -Not -BeNullOrEmpty
                 $earlierDictionary = @(Import-Csv -Path $earlierFile.FullName)
                 $earlierDictionary.Count | Should -Be 1
                 $earlierDictionary[0].ValueKey | Should -BeExactly "earlier"
                 $earlierDictionary[0].NewValue | Should -BeExactly $earlierValue
+            }
+
+            Context "When SQL Server rejects both the standard update and the action" {
+                BeforeDiscovery {
+                    $mixedCases = @(
+                        @{ Scenario = "a separate update without a key"; OtherCode = ""; RowsPerBatch = 1 }
+                        @{ Scenario = "a separate update with a key"; OtherCode = "accepted"; RowsPerBatch = 1 }
+                        @{ Scenario = "a committed update in the rejected batch"; OtherCode = "accepted"; RowsPerBatch = 2 }
+                        @{ Scenario = "reusing a key from a rejected row"; OtherCode = "original"; RowsPerBatch = 1 }
+                        @{ Scenario = "using an imported key"; OtherCode = "imported"; RowsPerBatch = 2 }
+                        @{ Scenario = "preparing keys for a unique index"; OtherCode = "indexed"; RowsPerBatch = 2 }
+                    )
+                }
+
+                BeforeEach {
+                    if (-not $supportsWideIndex) {
+                        return
+                    }
+                    # Save a real export for a different key at the same destination.
+                    $splatRejectedMask = $splatEarlierMask.Clone()
+                    $splatRejectedMask.DictionaryExportPath = Join-Path $widePath "rejected"
+                    $null = Invoke-DbaDbDataMasking @splatRejectedMask -ExcludeTable "WideCode" -EnableException
+
+                    $splatEarlierQuery.Query = @"
+UPDATE dbo.WideCopy SET Code = 'original';
+ALTER TABLE dbo.WideCopy ADD CONSTRAINT CK_WideCopy_Code CHECK (Qty <> 8 OR Code = 'original');
+"@
+                    $null = Invoke-DbaQuery @splatEarlierQuery -EnableException
+                    $splatRejectedMask.FilePath = $earlierActionPath
+                }
+
+                AfterEach {
+                    if ($supportsWideIndex) {
+                        $splatEarlierQuery.Query = @"
+DROP INDEX IF EXISTS IX_WideCopy_Code ON dbo.WideCopy;
+ALTER TABLE dbo.WideCopy DROP CONSTRAINT CK_WideCopy_Code;
+DELETE FROM dbo.WideCopy WHERE Qty = 9;
+"@
+                        $null = Invoke-DbaQuery @splatEarlierQuery -EnableException -ErrorAction SilentlyContinue
+                    }
+                }
+
+                It "Preserves the previous export when no update committed before the dictionary failure" {
+                    if (-not $supportsWideIndex) {
+                        Set-ItResult -Skipped -Because "Nonclustered keys over 900 bytes require SQL Server 2016 or later"
+                        return
+                    }
+                    $savedFile = Get-ChildItem -Path $splatRejectedMask.DictionaryExportPath -Filter "*.Dictionary.csv"
+                    $savedCsv = Get-Content -Path $savedFile.FullName -Raw
+                    $null = Invoke-DbaDbDataMasking @splatRejectedMask
+                    @($WarnVar | Where-Object { "$PSItem" -like "*Error updating dbo.WideCopy*" }).Count | Should -Be 2
+                    ($WarnVar -join " ") | Should -BeLike "*Could not save a deterministic value*WideCode*SQL Server error*"
+                    $splatEarlierQuery.Query = "SELECT Code FROM dbo.WideCopy"
+                    (Invoke-DbaQuery @splatEarlierQuery -EnableException).Code | Should -BeExactly "original"
+                    Get-Content -Path $savedFile.FullName -Raw | Should -BeExactly $savedCsv
+                }
+
+                It "Exports only applied mappings after <Scenario>" -ForEach $mixedCases {
+                    if (-not $supportsWideIndex) {
+                        Set-ItResult -Skipped -Because "Nonclustered keys over 900 bytes require SQL Server 2016 or later"
+                        return
+                    }
+                    $savedFile = Get-ChildItem -Path $splatRejectedMask.DictionaryExportPath -Filter "*.Dictionary.csv"
+                    $savedCsv = Get-Content -Path $savedFile.FullName -Raw
+                    $splatEarlierQuery.Query = "INSERT dbo.WideCopy (Code, Qty) VALUES ('$OtherCode', 9)"
+                    $null = Invoke-DbaQuery @splatEarlierQuery -EnableException
+                    # In a shared batch the first statement commits before the second fails.
+                    # For a repeated key, make the rejected statement generate the mapping.
+                    $mixedConfig = Get-Content -Path $earlierActionPath -Raw | ConvertFrom-Json
+                    $rowOrder = if ($OtherCode -eq "original") { "ASC" } else { "DESC" }
+                    $mixedConfig.Tables[0].FilterQuery = "SELECT Id, Code, Qty FROM dbo.WideCopy ORDER BY Qty $rowOrder"
+                    if ($OtherCode -eq "imported") {
+                        $splatRejectedMask.DictionaryFilePath = Join-Path $widePath "imported.csv"
+                        @("ValueKey,NewValue", "imported,777") | Set-Content -Path $splatRejectedMask.DictionaryFilePath
+                    } elseif ($OtherCode -eq "indexed") {
+                        $splatEarlierQuery.Query = "CREATE UNIQUE NONCLUSTERED INDEX IX_WideCopy_Code ON dbo.WideCopy (Code, Id)"
+                        $null = Invoke-DbaQuery @splatEarlierQuery -EnableException
+                        $mixedConfig.Tables[0].HasUniqueIndex = $true
+                    }
+                    $splatRejectedMask.FilePath = Join-Path $widePath "mixed.json"
+                    $mixedConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $splatRejectedMask.FilePath
+                    $splatRejectedMask.BatchSize = $RowsPerBatch
+
+                    $null = Invoke-DbaDbDataMasking @splatRejectedMask
+                    @($WarnVar | Where-Object { "$PSItem" -like "*Error updating dbo.WideCopy*" }).Count | Should -Be 2
+                    ($WarnVar -join " ") | Should -BeLike "*Could not save a deterministic value*WideCode*SQL Server error*"
+                    $splatEarlierQuery.Query = "SELECT Code FROM dbo.WideCopy ORDER BY Qty DESC"
+                    $mixedRows = @(Invoke-DbaQuery @splatEarlierQuery -EnableException)
+                    $mixedRows.Count | Should -Be 2
+                    $mixedRows[0].Code | Should -Match "^[0-9]{1,3}$"
+                    $mixedRows[1].Code | Should -BeExactly "original"
+                    if ($OtherCode -eq "imported") {
+                        $mixedRows[0].Code | Should -BeExactly "777"
+                    }
+                    if ($OtherCode) {
+                        $mixedExport = @(Import-Csv -Path $savedFile.FullName)
+                        $mixedExport.Count | Should -Be 1
+                        $mixedExport[0].ValueKey | Should -BeExactly $OtherCode
+                        $mixedExport[0].NewValue | Should -BeExactly $mixedRows[0].Code
+                    } else {
+                        Get-Content -Path $savedFile.FullName -Raw | Should -BeExactly $savedCsv
+                    }
+                }
             }
         }
 
