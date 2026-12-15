@@ -3098,5 +3098,179 @@ IF @saName <> @NewName EXEC (@renameSa);
                 $null = Get-DbaLogin -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Login $ownerLoginName | Remove-DbaLogin -Force -EnableException
             }
         }
+
+        It "copies a login of the source that has the name of sa on the destination" {
+            # The sa of the destination has the name of an ordinary login of the source. The copy decides by the name
+            # whether the login exists, so -SyncSaName has to rename sa first: renamed afterwards, it made the login count
+            # as existing, and then there was no login of that name on the destination at all.
+            $collisionLoginName = "dbatoolsci_sacollide_$(Get-Random)"
+            # Drops the copied login on the destination, never sa: sa keeps the name of the login when the copy failed. Only a
+            # login with the SID of the source login is the copy, so a login that had the name before keeps its place.
+            $dropCopiedLoginQuery = @"
+DECLARE @dropLogin nvarchar(max) = (SELECT N'DROP LOGIN ' + QUOTENAME(name) FROM sys.server_principals WHERE name = @LoginName AND principal_id <> 1 AND sid = @LoginSid);
+IF @dropLogin IS NOT NULL EXEC (@dropLogin);
+"@
+            # The logins of that name are dropped again only when this test created the one of the source.
+            $collisionLoginCreated = $false
+            try {
+                $splatCollisionLogin = @{
+                    SqlInstance     = $TestConfig.InstanceCopy1
+                    Query           = "CREATE LOGIN [$collisionLoginName] WITH PASSWORD = N'dbatools.IO_$(Get-Random)', CHECK_POLICY = OFF"
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatCollisionLogin
+                $collisionLoginCreated = $true
+                $splatRenameDestSa = @{
+                    SqlInstance     = $TestConfig.InstanceCopy2
+                    Query           = $renameSaQuery
+                    SqlParameter    = @{
+                        NewName = $collisionLoginName
+                    }
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatRenameDestSa
+
+                $splatCollisionCopy = @{
+                    Source      = $TestConfig.InstanceCopy1
+                    Destination = $TestConfig.InstanceCopy2
+                    Login       = $collisionLoginName
+                    SyncSaName  = $true
+                }
+                $resultsCollision = Copy-DbaLogin @splatCollisionCopy
+                $resultsCollision.Status | Should -Be "Successful"
+                $WarnVar | Should -BeNullOrEmpty
+                (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $saNameQuery).name | Should -Be $sourceSaName
+                $sourceCollisionLogin = Get-DbaLogin -SqlInstance $TestConfig.InstanceCopy1 -Login $collisionLoginName
+                $destCollisionLogin = Get-DbaLogin -SqlInstance $TestConfig.InstanceCopy2 -Login $collisionLoginName
+                $destCollisionLogin.ID | Should -Not -Be 1
+                [System.BitConverter]::ToString($destCollisionLogin.Sid) | Should -Be ([System.BitConverter]::ToString($sourceCollisionLogin.Sid))
+            } finally {
+                if ($collisionLoginCreated) {
+                    $splatDropCopiedLogin = @{
+                        SqlInstance     = $TestConfig.InstanceCopy2
+                        Query           = $dropCopiedLoginQuery
+                        SqlParameter    = @{
+                            LoginName = $collisionLoginName
+                            LoginSid  = (Get-DbaLogin -SqlInstance $TestConfig.InstanceCopy1 -Login $collisionLoginName).Sid
+                        }
+                        EnableException = $true
+                    }
+                    $null = Invoke-DbaQuery @splatDropCopiedLogin
+                }
+                $null = Invoke-DbaQuery @splatRestoreSa
+                if ($collisionLoginCreated) {
+                    $null = Get-DbaLogin -SqlInstance $TestConfig.InstanceCopy1 -Login $collisionLoginName | Remove-DbaLogin -Force -EnableException
+                }
+            }
+        }
+
+        It "never updates sa in place with the password of a source login that has its name" {
+            # -UpdateExisting -NewSid compares no SIDs, so a login of the source that has the name of sa on the destination
+            # gave sa its password and its settings. Everything that the update in place can change is read before and put
+            # back when it changed, so that a run against a command with that defect leaves sa as it was.
+            $guardLoginName = "dbatoolsci_saguard_$(Get-Random)"
+            $saStateQuery = @"
+SELECT CONVERT(varchar(514), password_hash, 1) AS PasswordHash, is_policy_checked AS PolicyChecked, is_expiration_checked AS ExpirationChecked,
+    default_database_name AS DefaultDatabase, default_language_name AS DefaultLanguage, is_disabled AS IsDisabled
+FROM sys.sql_logins
+WHERE principal_id = 1
+"@
+            $restoreSaStateQuery = @"
+DECLARE @saName nvarchar(258) = QUOTENAME((SELECT name FROM sys.server_principals WHERE principal_id = 1));
+DECLARE @restoreSa nvarchar(max) = N'ALTER LOGIN ' + @saName + N' WITH CHECK_POLICY = OFF, CHECK_EXPIRATION = OFF; '
+    + N'ALTER LOGIN ' + @saName + N' WITH PASSWORD = ' + @PasswordHash + N' HASHED, DEFAULT_DATABASE = ' + QUOTENAME(@DefaultDatabase) + N', DEFAULT_LANGUAGE = ' + QUOTENAME(@DefaultLanguage) + N'; '
+    + N'ALTER LOGIN ' + @saName + N' WITH CHECK_POLICY = ' + CASE WHEN @PolicyChecked = 1 THEN N'ON' ELSE N'OFF' END + N', CHECK_EXPIRATION = ' + CASE WHEN @ExpirationChecked = 1 THEN N'ON' ELSE N'OFF' END + N'; '
+    + N'ALTER LOGIN ' + @saName + CASE WHEN @IsDisabled = 1 THEN N' DISABLE;' ELSE N' ENABLE;' END;
+EXEC (@restoreSa);
+"@
+            $splatSaState = @{
+                SqlInstance     = $TestConfig.InstanceCopy2
+                Query           = $saStateQuery
+                EnableException = $true
+            }
+            $saStateBefore = Invoke-DbaQuery @splatSaState
+            $guardLoginCreated = $false
+            try {
+                $splatGuardLogin = @{
+                    SqlInstance     = $TestConfig.InstanceCopy1
+                    Query           = "CREATE LOGIN [$guardLoginName] WITH PASSWORD = N'dbatools.IO_$(Get-Random)', CHECK_POLICY = OFF"
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatGuardLogin
+                $guardLoginCreated = $true
+                $splatRenameDestSa = @{
+                    SqlInstance     = $TestConfig.InstanceCopy2
+                    Query           = $renameSaQuery
+                    SqlParameter    = @{
+                        NewName = $guardLoginName
+                    }
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatRenameDestSa
+
+                $splatGuardCopy = @{
+                    Source         = $TestConfig.InstanceCopy1
+                    Destination    = $TestConfig.InstanceCopy2
+                    Login          = $guardLoginName
+                    UpdateExisting = $true
+                    NewSid         = $true
+                }
+                $resultsGuard = Copy-DbaLogin @splatGuardCopy
+                $saStateAfter = Invoke-DbaQuery @splatSaState
+                $resultsGuard.Status | Should -Be "Skipped"
+                $resultsGuard.Notes | Should -Be "Name of sa (principal 1) on destination"
+                # Compared first, so that a failure does not write the password hash of sa into the test output.
+                ($saStateAfter.PasswordHash -ceq $saStateBefore.PasswordHash) | Should -BeTrue -Because "the password of sa stays as it was"
+                $saStateAfter.IsDisabled | Should -Be $saStateBefore.IsDisabled
+            } finally {
+                $saStateNow = Invoke-DbaQuery @splatSaState
+                $saStateChanged = $false
+                foreach ($stateColumn in "PasswordHash", "PolicyChecked", "ExpirationChecked", "DefaultDatabase", "DefaultLanguage", "IsDisabled") {
+                    if ("$($saStateNow.$stateColumn)" -cne "$($saStateBefore.$stateColumn)") {
+                        $saStateChanged = $true
+                    }
+                }
+                if ($saStateChanged) {
+                    $splatRestoreSaState = @{
+                        SqlInstance     = $TestConfig.InstanceCopy2
+                        Query           = $restoreSaStateQuery
+                        SqlParameter    = @{
+                            PasswordHash      = $saStateBefore.PasswordHash
+                            PolicyChecked     = $saStateBefore.PolicyChecked
+                            ExpirationChecked = $saStateBefore.ExpirationChecked
+                            DefaultDatabase   = $saStateBefore.DefaultDatabase
+                            DefaultLanguage   = $saStateBefore.DefaultLanguage
+                            IsDisabled        = $saStateBefore.IsDisabled
+                        }
+                        EnableException = $true
+                    }
+                    $null = Invoke-DbaQuery @splatRestoreSaState
+                }
+                $null = Invoke-DbaQuery @splatRestoreSa
+                if ($guardLoginCreated) {
+                    $null = Get-DbaLogin -SqlInstance $TestConfig.InstanceCopy1 -Login $guardLoginName | Remove-DbaLogin -Force -EnableException
+                }
+            }
+        }
+
+        It "renames sa on the destination for logins that come through the pipeline" {
+            try {
+                $splatRenameDestSa = @{
+                    SqlInstance     = $TestConfig.InstanceCopy2
+                    Query           = $renameSaQuery
+                    SqlParameter    = @{
+                        NewName = $renamedSaName
+                    }
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatRenameDestSa
+
+                $resultsPiped = Get-DbaLogin -SqlInstance $TestConfig.InstanceCopy1 -Login $skippedLoginName | Copy-DbaLogin -Destination $TestConfig.InstanceCopy2 -SyncSaName
+                $resultsPiped.Status | Should -Be "Skipped"
+                (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $saNameQuery).name | Should -Be $sourceSaName
+            } finally {
+                $null = Invoke-DbaQuery @splatRestoreSa
+            }
+        }
     }
 }

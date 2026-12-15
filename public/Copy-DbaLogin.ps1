@@ -53,6 +53,7 @@ function Copy-DbaLogin {
     .PARAMETER SyncSaName
         Renames the destination sa account to match the source sa account name if they differ.
         Use this during migrations when your organization has renamed the sa account for security purposes and you need consistent naming across instances.
+        The rename runs once per destination, before its logins are copied, so that the copy sees the names the logins of the destination have after it. The sa of the destination (principal 1) is never replaced by a login of the source, whatever its name.
 
     .PARAMETER OutFile
         Exports login creation scripts to a T-SQL file instead of copying directly to a destination instance.
@@ -225,6 +226,7 @@ function Copy-DbaLogin {
         [switch]$ExcludeSystemLogins,
         [parameter(ParameterSetName = "Live")]
         [parameter(ParameterSetName = "SqlInstance")]
+        [parameter(ParameterSetName = "InputObject")]
         [switch]$SyncSaName,
         [parameter(ParameterSetName = "File", Mandatory)]
         [string]$OutFile,
@@ -343,6 +345,21 @@ function Copy-DbaLogin {
                     }
                     Write-Message -Level Verbose -Message "Skipping local login $($Login.Name) since the source and destination server reside on the same machine."
                 }
+            }
+
+            # sa, principal 1 of the destination, is never the copy of a login of the source, whatever its name. Found by
+            # its name, it was dropped with -Force, which fails, and with -UpdateExisting -NewSid it got the password of
+            # the source login. A login of the source can have that name from the start, through -LoginRenameHashtable,
+            # or because -SyncSaName gave sa the name of the sa of the source.
+            $existingDestLogin = $destServer.Logins.Item($newUserName)
+            if ($null -ne $existingDestLogin -and $existingDestLogin.ID -eq 1) {
+                if ($Pscmdlet.ShouldProcess($destinstance, "Skipping $newUserName because it is the name of sa (principal 1) on the destination")) {
+                    Write-Message -Level Verbose -Message "$newUserName is the name of sa (principal 1) on $destinstance, which is not replaced by a login of the source. Skipping."
+                    $copyLoginStatus.Status = "Skipped"
+                    $copyLoginStatus.Notes = "Name of sa (principal 1) on destination"
+                    $copyLoginStatus | Select-DefaultView -Property DateTime, SourceServer, DestinationServer, Name, Type, Status, Notes -TypeName MigrationObject
+                }
+                return
             }
 
             if ($null -ne $destServer.Logins.Item($newUserName) -and !$force -and !$UpdateExisting) {
@@ -703,7 +720,8 @@ function Copy-DbaLogin {
                         if ($resultPending) {
                             $copyLoginStatus | Select-DefaultView -Property DateTime, SourceServer, DestinationServer, Name, Type, Status, Notes -TypeName MigrationObject
                         }
-                        # Return, not continue: like a created login, the destination goes on with -SyncSaName.
+                        # Return, not continue: like a created login, the destination goes on, and a continue would look for
+                        # its loop in the caller (rule 1 of the command invariants).
                         return
                     }
                 }
@@ -716,8 +734,8 @@ function Copy-DbaLogin {
 
                     try {
                         # The databases and jobs of the login go to sa, principal 1, under the name it has now. It can have
-                        # another name than sa, from the start or because -SyncSaName renamed it after the first login of
-                        # this destination, and an owner of a name that no login has made the copy fail.
+                        # another name than sa, from the start or because -SyncSaName renamed it before the logins of this
+                        # destination were copied, and an owner of a name that no login has made the copy fail.
                         $destSaName = ($destServer.Logins | Where-Object Id -eq 1).Name
                         $ownedDbs = $destServer.Databases | Where-Object Owner -eq $newUserName
 
@@ -898,11 +916,11 @@ function Copy-DbaLogin {
                             }
                         }
 
-                        Write-Message -Level Verbose -Message "Attempting Login Migration."
-                        Copy-Login -sourceserver $sourceServer -destserver $destServer -Login $loginObject -Exclude $ExcludeLogin
-
                         # Keyed by the destination as it was given. DomainInstanceName is the name the server reports, and
                         # two containers with the same host name report the same one behind two ports.
+                        # Before the first login of the destination is copied: the copy decides by the name whether a login
+                        # exists there, and the sa of the destination can have the name of a login of the source. Renamed
+                        # afterwards, it made that login count as existing, and then took another name (#10927).
                         $saSyncKey = $destinstance.FullSmoName
                         if ($SyncSaName -and -not $saSyncedDestinations[$saSyncKey]) {
                             $saSyncedDestinations[$saSyncKey] = $true
@@ -918,9 +936,22 @@ function Copy-DbaLogin {
                                     } catch {
                                         Write-Message -Level Warning -Message "Could not change sa username to match source ($saName) on $destinstance" -ErrorRecord $PSItem -Target $destinstance
                                     }
+                                    # After a Rename, Logins.Item() of SMO did not find some logins that exist, which ones
+                                    # depending on where the old name sorted, and the copy below tried to create them again.
+                                    # Refresh reads the logins anew.
+                                    $destServer.Logins.Refresh()
                                 }
                             }
                         }
+
+                        Write-Message -Level Verbose -Message "Attempting Login Migration."
+                        $splatCopyLogin = @{
+                            SourceServer = $sourceServer
+                            DestServer   = $destServer
+                            Login        = $loginObject
+                            Exclude      = $ExcludeLogin
+                        }
+                        Copy-Login @splatCopyLogin
                     } finally {
                         Restore-DatabaseContext -Server $destServer -Database $destCallerDatabase
                     }
