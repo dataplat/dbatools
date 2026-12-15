@@ -60,7 +60,8 @@ Describe $CommandName -Tag UnitTests {
                 "ExcludePercent",
                 "Id",
                 "ParentId",
-                "Completed"
+                "Completed",
+                "Owned"
             )
             Compare-Object -ReferenceObject $expectedParameters -DifferenceObject $hasParameters | Should -BeNullOrEmpty
         }
@@ -145,6 +146,97 @@ Describe $CommandName -Tag UnitTests {
             }
             $result.Errors | Should -BeNullOrEmpty
             $result.Records[0].PercentComplete | Should -Be 0
+        }
+    }
+
+    Context "Bars that belong to the calling invocation" {
+        It "Gives a nested command an Id of its own under the bar of its caller, and leaves that bar running" {
+            $result = Invoke-ProgressScript -ScriptBlock {
+                function Invoke-OwnedInner {
+                    [CmdletBinding()]
+                    param()
+                    process {
+                        try {
+                            Write-ProgressHelper -Owned -Activity "Inner" -ExcludePercent -Message "Inner step"
+                        } finally {
+                            Write-ProgressHelper -Owned -Completed
+                        }
+                    }
+                }
+                function Invoke-OwnedOuter {
+                    [CmdletBinding()]
+                    param()
+                    process {
+                        try {
+                            Write-ProgressHelper -Owned -Activity "Outer" -ExcludePercent -Message "Before"
+                            Invoke-OwnedInner
+                            Write-ProgressHelper -Owned -Activity "Outer" -ExcludePercent -Message "After"
+                        } finally {
+                            Write-ProgressHelper -Owned -Completed
+                        }
+                    }
+                }
+                Invoke-OwnedOuter
+            }
+            $result.Errors | Should -BeNullOrEmpty
+            ($result.Records | ForEach-Object { "$($PSItem.Activity) $($PSItem.RecordType)" }) -join ", " | Should -Be "Outer Processing, Inner Processing, Inner Completed, Outer Processing, Outer Completed"
+            $outerIds = @($result.Records | Where-Object Activity -eq "Outer" | Select-Object -ExpandProperty ActivityId -Unique)
+            $innerRecords = @($result.Records | Where-Object Activity -eq "Inner")
+            $outerIds | Should -HaveCount 1
+            $innerRecords.ActivityId | Should -Not -Contain $outerIds[0]
+            ($innerRecords | Where-Object RecordType -eq "Processing").ParentActivityId | Should -Be $outerIds[0]
+        }
+
+        It "Completes a bar that a nested command left behind at the next call of its caller" {
+            $result = Invoke-ProgressScript -ScriptBlock {
+                function Invoke-OwnedLeaver {
+                    [CmdletBinding()]
+                    param()
+                    process {
+                        Write-ProgressHelper -Owned -Activity "Left" -ExcludePercent -Message "Never completed"
+                    }
+                }
+                function Invoke-OwnedCaller {
+                    [CmdletBinding()]
+                    param()
+                    process {
+                        try {
+                            Write-ProgressHelper -Owned -Activity "Caller" -ExcludePercent -Message "Step 1"
+                            Invoke-OwnedLeaver
+                            Write-ProgressHelper -Owned -Activity "Caller" -ExcludePercent -Message "Step 2"
+                        } finally {
+                            Write-ProgressHelper -Owned -Completed
+                        }
+                    }
+                }
+                Invoke-OwnedCaller
+            }
+            $result.Errors | Should -BeNullOrEmpty
+            # The bar is completed when the caller draws its next step, not only when the caller completes its own bar
+            ($result.Records | ForEach-Object { "$($PSItem.Activity) $($PSItem.RecordType)" }) -join ", " | Should -Be "Caller Processing, Left Processing, Left Completed, Caller Processing, Caller Completed"
+        }
+
+        It "Keeps one Id for begin, process and end of an invocation, and frees it at the completion" {
+            $result = Invoke-ProgressScript -ScriptBlock {
+                function Invoke-OwnedSpan {
+                    [CmdletBinding()]
+                    param([Parameter(ValueFromPipeline)]$Item)
+                    begin {
+                        Write-ProgressHelper -Owned -Activity "Span" -ExcludePercent -Message "Begin"
+                    }
+                    process {
+                        $Item | ForEach-Object { Write-ProgressHelper -Owned -Activity "Span" -ExcludePercent -Message "Item $PSItem" }
+                    }
+                    end {
+                        Write-ProgressHelper -Owned -Completed
+                    }
+                }
+                1..3 | Invoke-OwnedSpan
+                1 | Invoke-OwnedSpan
+            }
+            $result.Errors | Should -BeNullOrEmpty
+            ($result.Records | ForEach-Object { $PSItem.RecordType }) -join ", " | Should -Be "Processing, Processing, Processing, Processing, Completed, Processing, Processing, Completed"
+            @($result.Records | Select-Object -ExpandProperty ActivityId -Unique) | Should -HaveCount 1
         }
     }
 }
