@@ -586,3 +586,130 @@ try {
         }
     }
 }
+
+Describe $CommandName -Tag IntegrationTests {
+    BeforeDiscovery {
+        # Databases whose names differ only in case exist on a case sensitive instance only. No CI environment has such an
+        # instance, so InstanceCaseSensitive comes from a lab configuration, as for the tests of Copy-DbaLogin, and these
+        # tests skip themselves everywhere else. The value decides a Skip, so it has to exist at discovery time.
+        $hasCaseSensitive = -not [string]::IsNullOrWhiteSpace($TestConfig.InstanceCaseSensitive)
+    }
+
+    Context "When a name is given in another case on an instance that is not case sensitive" {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $ciDbName = "dbatoolsci_removecase_$(Get-Random)"
+            # A database whose name is a number, which PowerShell passes on as a number when it is given without quotes.
+            $ciNumericDbName = "$(Get-Random -Minimum 100000000 -Maximum 999999999)"
+            # Only the databases this test created may be dropped, not one that had the name before.
+            $ciCreatedDbs = @()
+            foreach ($ciNewDb in $ciDbName, $ciNumericDbName) {
+                $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $ciNewDb
+                $ciCreatedDbs += $ciNewDb
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            foreach ($ciDb in $ciCreatedDbs) {
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "IF DB_ID(N'$ciDb') IS NOT NULL DROP DATABASE [$ciDb]"
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Removes the database" {
+            $result = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $ciDbName.ToUpperInvariant()
+            # Before the query below, which sets the warning variable of its own.
+            $WarnVar | Should -BeNullOrEmpty
+            $result.Database | Should -BeExactly $ciDbName
+            $result.Status | Should -Be "Dropped"
+            (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "SELECT name FROM sys.databases").name | Should -Not -Contain $ciDbName
+        }
+
+        It "Removes a database named like a number that is given as a number" {
+            # -Database takes objects, so the number reaches the comparison as a number.
+            $result = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database ([int]$ciNumericDbName)
+            # Before the query below, which sets the warning variable of its own.
+            $WarnVar | Should -BeNullOrEmpty
+            $result.Database | Should -BeExactly $ciNumericDbName
+            $result.Status | Should -Be "Dropped"
+            (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "SELECT name FROM sys.databases").name | Should -Not -Contain $ciNumericDbName
+        }
+    }
+
+    Context "When databases differ only in case on a case sensitive instance" -Skip:(-not $hasCaseSensitive) {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $csRandom = Get-Random
+            $csInstance = $TestConfig.InstanceCaseSensitive
+            $csUpperDb = "dbatoolsci_CaseDb_$csRandom"
+            $csLowerDb = $csUpperDb.ToLowerInvariant()
+            # A user database can be named MSDB only where names are compared with case.
+            $csMsdbTmp = "dbatoolsci_MSDB_$csRandom"
+
+            $csServer = Connect-DbaInstance -SqlInstance $csInstance
+            $csBehaviour = $csServer.Query("SELECT CASE WHEN N'A' = N'a' THEN 0 ELSE 1 END AS IsCaseSensitive")
+            if ($csBehaviour.IsCaseSensitive -ne 1) {
+                throw "$csInstance does not compare names with case, so it cannot hold the databases of these tests"
+            }
+
+            # The file names follow the database name, and the file system ignores case. So the other databases get a name
+            # of their own first and are then renamed.
+            $null = New-DbaDatabase -SqlInstance $csServer -Name $csUpperDb
+            $null = New-DbaDatabase -SqlInstance $csServer -Name "$($csLowerDb)_tmp"
+            $null = $csServer.Query("ALTER DATABASE [$($csLowerDb)_tmp] MODIFY NAME = [$csLowerDb]")
+            $null = New-DbaDatabase -SqlInstance $csServer -Name $csMsdbTmp
+            # Only the database this test renamed may be dropped as MSDB, not one that was there before or came later.
+            $csMsdbGuid = $csServer.Query("SELECT service_broker_guid FROM sys.databases WHERE name = N'$csMsdbTmp'").service_broker_guid
+            $null = $csServer.Query("ALTER DATABASE [$csMsdbTmp] MODIFY NAME = [MSDB]")
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            foreach ($csDb in $csUpperDb, $csLowerDb, "$($csLowerDb)_tmp", $csMsdbTmp) {
+                $null = $csServer.Query("IF DB_ID(N'$csDb') IS NOT NULL DROP DATABASE [$csDb]")
+            }
+            # Only on an instance that compares names with case does [MSDB] name the user database and not msdb.
+            if ($csMsdbGuid -and $csBehaviour.IsCaseSensitive -eq 1) {
+                $null = $csServer.Query("IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'MSDB' AND service_broker_guid = N'$csMsdbGuid') DROP DATABASE [MSDB]")
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Removes only the database of the name given" {
+            $result = Remove-DbaDatabase -SqlInstance $csInstance -Database $csUpperDb
+            @($result).Count | Should -Be 1
+            $result.Database | Should -BeExactly $csUpperDb
+            $result.Status | Should -Be "Dropped"
+            $names = $csServer.Query("SELECT name FROM sys.databases").name
+            $names -ccontains $csUpperDb | Should -BeFalse
+            $names -ccontains $csLowerDb | Should -BeTrue
+            $WarnVar | Should -BeNullOrEmpty
+        }
+
+        It "Removes a user database named MSDB and keeps msdb" {
+            $result = Remove-DbaDatabase -SqlInstance $csInstance -Database MSDB
+            @($result).Count | Should -Be 1
+            $result.Database | Should -BeExactly "MSDB"
+            $result.Status | Should -Be "Dropped"
+            $names = $csServer.Query("SELECT name FROM sys.databases").name
+            $names -ccontains "MSDB" | Should -BeFalse
+            $names -ccontains "msdb" | Should -BeTrue
+            $WarnVar | Should -BeNullOrEmpty
+        }
+    }
+}

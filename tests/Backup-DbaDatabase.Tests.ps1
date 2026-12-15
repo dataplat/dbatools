@@ -820,3 +820,153 @@ go
         }
     }
 }
+
+Describe $CommandName -Tag IntegrationTests {
+    BeforeDiscovery {
+        # Databases whose names differ only in case exist on a case sensitive instance only. No CI environment has such an
+        # instance, so InstanceCaseSensitive comes from a lab configuration, as for the tests of Copy-DbaLogin, and these
+        # tests skip themselves everywhere else. The value decides a Skip, so it has to exist at discovery time.
+        $hasCaseSensitive = -not [string]::IsNullOrWhiteSpace($TestConfig.InstanceCaseSensitive)
+    }
+
+    Context "When a name is given in another case on an instance that is not case sensitive" {
+        It "Backs up the database" {
+            $splatOtherCase = @{
+                SqlInstance = $TestConfig.InstanceCopy1
+                Database    = "MASTER"
+                FilePath    = "NUL"
+            }
+            $results = Backup-DbaDatabase @splatOtherCase
+            @($results).Count | Should -Be 1
+            $results.Database | Should -BeExactly "master"
+            $WarnVar | Should -BeNullOrEmpty
+        }
+
+        It "Backs up the piped database" {
+            # Every piped database that -Database leaves out warns that no database matches, as in the tests of #5044.
+            $splatPipedOtherCase = @{
+                Database      = "MSDB"
+                FilePath      = "NUL"
+                WarningAction = "SilentlyContinue"
+            }
+            $results = Get-DbaDatabase -SqlInstance $TestConfig.InstanceCopy1 -Database master, msdb | Backup-DbaDatabase @splatPipedOtherCase
+            @($results).Count | Should -Be 1
+            $results.Database | Should -BeExactly "msdb"
+        }
+    }
+
+    Context "When -Database matches no database and -ExcludeDatabase is given as well" {
+        It "Warns that no database matches, without an error" {
+            # The exclusion gets no database to filter, which must not fail to bind.
+            $splatNoMatch = @{
+                SqlInstance     = $TestConfig.InstanceCopy1
+                Database        = "dbatoolsci_nosuchdatabase"
+                ExcludeDatabase = "master"
+                FilePath        = "NUL"
+                WarningAction   = "SilentlyContinue"
+                ErrorVariable   = "noMatchError"
+                ErrorAction     = "SilentlyContinue"
+            }
+            $results = Backup-DbaDatabase @splatNoMatch
+            $results | Should -BeNullOrEmpty
+            $noMatchError | Should -BeNullOrEmpty
+            @($WarnVar | Where-Object { "$PSItem" -like "*No databases match the request for backups*" }) | Should -HaveCount 1
+        }
+    }
+
+    Context "When databases differ only in case on a case sensitive instance" -Skip:(-not $hasCaseSensitive) {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $csRandom = Get-Random
+            $csInstance = $TestConfig.InstanceCaseSensitive
+            $csUpperDb = "dbatoolsci_CaseDb_$csRandom"
+            $csLowerDb = $csUpperDb.ToLowerInvariant()
+            # A user database can be named TempDB only where names are compared with case.
+            $csTempDbTmp = "dbatoolsci_TempDB_$csRandom"
+
+            $csServer = Connect-DbaInstance -SqlInstance $csInstance
+            $csBehaviour = $csServer.Query("SELECT CASE WHEN N'A' = N'a' THEN 0 ELSE 1 END AS IsCaseSensitive")
+            if ($csBehaviour.IsCaseSensitive -ne 1) {
+                throw "$csInstance does not compare names with case, so it cannot hold the databases of these tests"
+            }
+
+            # The file names follow the database name, and the file system ignores case. So the other databases get a name
+            # of their own first and are then renamed.
+            $null = New-DbaDatabase -SqlInstance $csServer -Name $csUpperDb
+            $null = New-DbaDatabase -SqlInstance $csServer -Name "$($csLowerDb)_tmp"
+            $null = $csServer.Query("ALTER DATABASE [$($csLowerDb)_tmp] MODIFY NAME = [$csLowerDb]")
+            $null = New-DbaDatabase -SqlInstance $csServer -Name $csTempDbTmp
+            # Only the database this test renamed may be dropped as TempDB, not one that was there before or came later.
+            $csTempDbGuid = $csServer.Query("SELECT service_broker_guid FROM sys.databases WHERE name = N'$csTempDbTmp'").service_broker_guid
+            $null = $csServer.Query("ALTER DATABASE [$csTempDbTmp] MODIFY NAME = [TempDB]")
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            foreach ($csDb in $csUpperDb, $csLowerDb, "$($csLowerDb)_tmp", $csTempDbTmp) {
+                $null = $csServer.Query("IF DB_ID(N'$csDb') IS NOT NULL DROP DATABASE [$csDb]")
+            }
+            # Only on an instance that compares names with case does [TempDB] name the user database and not tempdb.
+            if ($csTempDbGuid -and $csBehaviour.IsCaseSensitive -eq 1) {
+                $null = $csServer.Query("IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'TempDB' AND service_broker_guid = N'$csTempDbGuid') DROP DATABASE [TempDB]")
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Backs up only the database of the name given" {
+            $splatUpperDb = @{
+                SqlInstance = $csInstance
+                Database    = $csUpperDb
+                FilePath    = "NUL"
+            }
+            $results = Backup-DbaDatabase @splatUpperDb
+            @($results).Count | Should -Be 1
+            $results.Database | Should -BeExactly $csUpperDb
+            $WarnVar | Should -BeNullOrEmpty
+        }
+
+        It "Excludes only the database of the name given" {
+            $splatExcludeLowerDb = @{
+                SqlInstance     = $csInstance
+                Database        = $csUpperDb, $csLowerDb
+                ExcludeDatabase = $csLowerDb
+                FilePath        = "NUL"
+            }
+            $results = Backup-DbaDatabase @splatExcludeLowerDb
+            @($results).Count | Should -Be 1
+            $results.Database | Should -BeExactly $csUpperDb
+            $WarnVar | Should -BeNullOrEmpty
+        }
+
+        It "Backs up only the piped database of the name given" {
+            # Every piped database that -Database leaves out warns that no database matches, as in the tests of #5044.
+            $splatPipedLowerDb = @{
+                Database      = $csLowerDb
+                FilePath      = "NUL"
+                WarningAction = "SilentlyContinue"
+            }
+            $results = Get-DbaDatabase -SqlInstance $csInstance -Database $csUpperDb, $csLowerDb | Backup-DbaDatabase @splatPipedLowerDb
+            @($results).Count | Should -Be 1
+            $results.Database | Should -BeExactly $csLowerDb
+        }
+
+        It "Backs up a user database named TempDB" {
+            $splatUserTempDb = @{
+                SqlInstance = $csInstance
+                Database    = "TempDB"
+                FilePath    = "NUL"
+            }
+            $results = Backup-DbaDatabase @splatUserTempDb
+            @($results).Count | Should -Be 1
+            $results.Database | Should -BeExactly "TempDB"
+            $WarnVar | Should -BeNullOrEmpty
+        }
+    }
+}

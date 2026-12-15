@@ -1091,6 +1091,34 @@ INSERT dbo.Customers (Name) SELECT TOP (1000) REPLICATE(N'x', 100) FROM sys.all_
             (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName).Status | Should -Be "Normal"
         }
 
+        It "Refuses the pages of a dropped database before it takes a tail-log backup" {
+            # Get-DbaSuspectPage names no database for the pages of a dropped database: DB_NAME gives NULL, which comes as
+            # DBNull. Such a page is not one of this database.
+            $droppedPages = @($suspectPage | Select-Object -Property *)
+            foreach ($droppedPage in $droppedPages) {
+                $droppedPage.Database = [System.DBNull]::Value
+            }
+            $filesBefore = @((Get-ChildItem -Path $pageBackupPath -File).Name)
+            $splatDroppedPages = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                PageRestore           = $droppedPages
+                PageRestoreTailFolder = $pageBackupPath
+                TrustDbBackupHistory  = $true
+                WarningAction         = "SilentlyContinue"
+            }
+            $splatPageHistory = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $pageDbName
+                Last        = $true
+            }
+            $droppedResult = Get-DbaDbBackupHistory @splatPageHistory | Restore-DbaDatabase @splatDroppedPages
+
+            $droppedResult | Should -BeNullOrEmpty
+            @($WarnVar | Where-Object { "$PSItem" -like "*The pages to restore belong to*, but the backups are of $pageDbName*" }) | Should -HaveCount 1
+            @(Get-ChildItem -Path $pageBackupPath -File | Where-Object Name -notin $filesBefore) | Should -BeNullOrEmpty
+            (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $pageDbName).Status | Should -Be "Normal"
+        }
+
         Context "Backup history that an earlier test verified, with a backup file gone since" {
             BeforeAll {
                 $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
@@ -1725,6 +1753,136 @@ COMMIT TRAN dbatoolstest
             $results.BackupFile | Should -Be "https://dbatools.blob.core.windows.net/legacy/dbatoolsci_azure.bak"
             $results.Script -match "CREDENTIAL" | Should -Be $true
             $results.RestoreComplete | Should -Be $true
+        }
+    }
+}
+
+Describe $CommandName -Tag IntegrationTests {
+    BeforeDiscovery {
+        # Databases whose names differ only in case exist on a case sensitive instance only. No CI environment has such an
+        # instance, so InstanceCaseSensitive comes from a lab configuration, as for the tests of Copy-DbaLogin, and these
+        # tests skip themselves everywhere else. The value decides a Skip, so it has to exist at discovery time.
+        $hasCaseSensitive = -not [string]::IsNullOrWhiteSpace($TestConfig.InstanceCaseSensitive)
+    }
+
+    Context "Page level restores of databases whose names differ only in case on a case sensitive instance" -Skip:(-not $hasCaseSensitive) {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $csRandom = Get-Random
+            $csInstance = $TestConfig.InstanceCaseSensitive
+            $csUpperDb = "dbatoolsci_CasePage_$csRandom"
+            $csLowerDb = $csUpperDb.ToLowerInvariant()
+            $csBackupPath = "$($TestConfig.Temp)\$CommandName-cs-$csRandom"
+            $null = New-Item -Path $csBackupPath -ItemType Directory
+
+            $csServer = Connect-DbaInstance -SqlInstance $csInstance
+            $csBehaviour = $csServer.Query("SELECT CASE WHEN N'A' = N'a' THEN 0 ELSE 1 END AS IsCaseSensitive")
+
+            # The file names follow the database name, and the file system ignores case. So the second database gets a name
+            # of its own first and is then renamed.
+            foreach ($csNewDb in $csUpperDb, "$($csLowerDb)_tmp") {
+                $splatCsDatabase = @{
+                    SqlInstance   = $csServer
+                    Name          = $csNewDb
+                    RecoveryModel = "Full"
+                }
+                $null = New-DbaDatabase @splatCsDatabase
+            }
+            $null = $csServer.Query("ALTER DATABASE [$($csLowerDb)_tmp] MODIFY NAME = [$csLowerDb]")
+            # A new connection, because the databases that $csServer has loaded do not know the rename.
+            foreach ($csBackupDb in $csUpperDb, $csLowerDb) {
+                $splatCsFullBackup = @{
+                    SqlInstance = $csInstance
+                    Database    = $csBackupDb
+                    Type        = "Full"
+                    Path        = $csBackupPath
+                    FilePath    = "$csBackupDb.bak"
+                }
+                $null = Backup-DbaDatabase @splatCsFullBackup
+            }
+
+            # One suspect page for each of the two databases, as SQL Server writes them for a page with a bad checksum.
+            $csInsert = "INSERT msdb.dbo.suspect_pages (database_id, file_id, page_id, event_type, error_count, last_update_date) VALUES (DB_ID(N'$csUpperDb'), 1, 100, 2, 1, GETDATE()), (DB_ID(N'$csLowerDb'), 1, 200, 2, 1, GETDATE())"
+            $null = $csServer.Query($csInsert)
+            $csUpperPages = Get-DbaSuspectPage -SqlInstance $csInstance -Database $csUpperDb
+            $csLowerPages = Get-DbaSuspectPage -SqlInstance $csInstance -Database $csLowerDb
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = $csServer.Query("DELETE msdb.dbo.suspect_pages WHERE database_id IN (DB_ID(N'$csUpperDb'), DB_ID(N'$csLowerDb'))")
+            foreach ($csDb in $csUpperDb, $csLowerDb, "$($csLowerDb)_tmp") {
+                $null = $csServer.Query("IF DB_ID(N'$csDb') IS NOT NULL DROP DATABASE [$csDb]")
+            }
+            $splatRemoveCsBackups = @{
+                Path        = $csBackupPath
+                Recurse     = $true
+                ErrorAction = "SilentlyContinue"
+            }
+            Remove-Item @splatRemoveCsBackups
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Runs on an instance that compares names with case" {
+            # On any other instance the tests below would pass without proving anything.
+            $csBehaviour.IsCaseSensitive | Should -Be 1
+            @($csUpperPages).Count | Should -Be 1
+            @($csLowerPages).Count | Should -Be 1
+        }
+
+        It "Refuses the pages of the other database before it takes a tail-log backup" {
+            # The tail-log backup WITH NORECOVERY took both databases, and the pages of the other one were restored in this one.
+            $filesBefore = @((Get-ChildItem -Path $csBackupPath -File).Name)
+            $splatForeignCasePages = @{
+                SqlInstance           = $csInstance
+                PageRestore           = $csLowerPages
+                PageRestoreTailFolder = $csBackupPath
+                TrustDbBackupHistory  = $true
+                WarningAction         = "SilentlyContinue"
+            }
+            $splatUpperHistory = @{
+                SqlInstance = $csInstance
+                Database    = $csUpperDb
+                Last        = $true
+            }
+            $result = Get-DbaDbBackupHistory @splatUpperHistory | Restore-DbaDatabase @splatForeignCasePages
+
+            $result | Should -BeNullOrEmpty
+            @($WarnVar | Where-Object { "$PSItem" -clike "*belong to $csLowerDb, but the backups are of $csUpperDb*" }) | Should -HaveCount 1
+            @(Get-ChildItem -Path $csBackupPath -File | Where-Object Name -notin $filesBefore) | Should -BeNullOrEmpty
+            @($csServer.Query("SELECT name FROM sys.databases WHERE state_desc = N'ONLINE'").name) -ccontains $csUpperDb | Should -BeTrue
+            @($csServer.Query("SELECT name FROM sys.databases WHERE state_desc = N'ONLINE'").name) -ccontains $csLowerDb | Should -BeTrue
+        }
+
+        It "Refuses the backups of both databases before it takes a tail-log backup" {
+            $filesBefore = @((Get-ChildItem -Path $csBackupPath -File).Name)
+            $splatBothCaseDatabases = @{
+                SqlInstance           = $csInstance
+                PageRestore           = $csUpperPages
+                PageRestoreTailFolder = $csBackupPath
+                TrustDbBackupHistory  = $true
+                WarningAction         = "SilentlyContinue"
+            }
+            # Select-DbaBackupInformation takes the two for one database, so the backups are checked as they were passed in.
+            $splatBothHistories = @{
+                SqlInstance = $csInstance
+                Database    = $csUpperDb, $csLowerDb
+                Last        = $true
+            }
+            $result = Get-DbaDbBackupHistory @splatBothHistories | Restore-DbaDatabase @splatBothCaseDatabases
+
+            $result | Should -BeNullOrEmpty
+            @($WarnVar | Where-Object { "$PSItem" -like "*Must only 1 database passed in for Page Restore*" }) | Should -HaveCount 1
+            @(Get-ChildItem -Path $csBackupPath -File | Where-Object Name -notin $filesBefore) | Should -BeNullOrEmpty
+            @($csServer.Query("SELECT name FROM sys.databases WHERE state_desc = N'ONLINE'").name) -ccontains $csUpperDb | Should -BeTrue
+            @($csServer.Query("SELECT name FROM sys.databases WHERE state_desc = N'ONLINE'").name) -ccontains $csLowerDb | Should -BeTrue
         }
     }
 }

@@ -29,6 +29,12 @@
     .PARAMETER Collation
         Name of the collation to use for comparison
 
+    .PARAMETER Comparer
+        The string comparer to use for comparison instead of a collation, usually the one of a connected server from
+        $server.GetStringComparer(). SMO uses that comparer for the collections of the server, so the names match as the
+        server matches them. A collation that SMO does not know makes the comparer of a collation fail, because SMO then
+        asks a server for it and the comparer of a collation has none to ask.
+
 
     .NOTES
         Tags: Database
@@ -51,11 +57,19 @@
 
         Returns only the databases on the local default SQL Server instance without a Full Backup, using the collation of the SqlInstance
 
+    .EXAMPLE
+        PS C:\> $server = Connect-DbaInstance -SqlInstance localhost
+        PS C:\> $server.Databases | Compare-DbaCollationSensitiveObject -Property Name -In -Value "AppDb" -Comparer $server.GetStringComparer()
+
+        Returns the database AppDb as the server finds it: on a case sensitive server only AppDb, on any other one also appdb
+
 #>
 Function Compare-DbaCollationSensitiveObject {
     [CmdletBinding()]
     param(
-        [parameter(Mandatory, ValueFromPipeline = $true)]
+        # A filter that leaves nothing hands on $null, which passes nothing, as Where-Object does.
+        [parameter(Mandatory, ValueFromPipeline)]
+        [AllowNull()]
         [psObject]$InputObject,
         [parameter(Mandatory)]
         [string]$Property,
@@ -68,24 +82,44 @@ Function Compare-DbaCollationSensitiveObject {
         [parameter(Mandatory, ParameterSetName = 'Ne')]
         [switch]$Ne,
         [object]$Value,
-        [parameter(Mandatory)]
-        [String]$Collation)
+        [String]$Collation,
+        [object]$Comparer)
     begin {
         #If InputObject is passed in by name, change it to a pipeline, so we can use the process block
-        if ($PSBoundParameters['InputObject']) {
+        if ($PSBoundParameters["InputObject"]) {
             $newParamaters = $PSBoundParameters
-            $null = $newParamaters.Remove('InputObject')
+            $null = $newParamaters.Remove("InputObject")
             return $InputObject | Compare-DbaCollationSensitiveObject @newParamaters
         }
-        $stringComparer = (New-Object -TypeName Microsoft.SqlServer.Management.Smo.Server).getStringComparer($Collation)
+        if ($Comparer) {
+            $stringComparer = $Comparer
+        } elseif ($Collation) {
+            $stringComparer = (New-Object -TypeName Microsoft.SqlServer.Management.Smo.Server).getStringComparer($Collation)
+        } else {
+            throw "Compare-DbaCollationSensitiveObject needs a Comparer or a Collation"
+        }
+        # Both sides are compared as strings. A NULL of a query comes as DBNull, which the comparer cannot cast to a string,
+        # and for a number PowerShell picks the overload of the comparer that takes objects, which cannot cast it either.
+        # DBNull and $null are no name, which matches no name, as with -in and -eq.
+        $valueNames = @(
+            foreach ($dif in $Value) {
+                if ($null -ne $dif -and $dif -isnot [System.DBNull]) { [string]$dif }
+            }
+        )
     }
     process {
         $obj = $_
         if (-not $obj) { return }
+        $propertyValue = $obj.$Property
+        if ($null -eq $propertyValue -or $propertyValue -is [System.DBNull]) {
+            $propertyName = $null
+        } else {
+            $propertyName = [string]$propertyValue
+        }
         switch ($PsCmdlet.ParameterSetName) {
             "In" {
-                foreach ($dif in $Value) {
-                    if ($stringComparer.Compare($obj.$Property, $dif) -eq 0) {
+                foreach ($valueName in $valueNames) {
+                    if ($null -ne $propertyName -and $stringComparer.Compare($propertyName, $valueName) -eq 0) {
                         return $obj
                     }
                 }
@@ -93,8 +127,8 @@ Function Compare-DbaCollationSensitiveObject {
             }
             "NotIn" {
                 $matchFound = $false
-                foreach ($dif in $Value) {
-                    if ($stringComparer.Compare($obj.$Property, $dif) -eq 0) {
+                foreach ($valueName in $valueNames) {
+                    if ($null -ne $propertyName -and $stringComparer.Compare($propertyName, $valueName) -eq 0) {
                         $matchFound = $true
                     }
                 }
@@ -104,13 +138,13 @@ Function Compare-DbaCollationSensitiveObject {
                 break
             }
             "Eq" {
-                if ($stringComparer.Compare($obj.$Property, $Value) -eq 0) {
+                if ($null -ne $propertyName -and $stringComparer.Compare($propertyName, $valueNames[0]) -eq 0) {
                     return $obj
                 }
                 break
             }
             "Ne" {
-                if ($stringComparer.Compare($obj.$Property, $Value) -ne 0) {
+                if ($null -eq $propertyName -or $stringComparer.Compare($propertyName, $valueNames[0]) -ne 0) {
                     return $obj
                 }
                 break

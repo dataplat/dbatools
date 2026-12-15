@@ -19,6 +19,7 @@ function Get-DbaSuspectPage {
     .PARAMETER Database
         Filters suspect page results to a specific database name. When omitted, returns suspect pages from all databases on the instance.
         Use this when investigating corruption issues in a particular database or when you need to focus troubleshooting efforts on a single database.
+        The name is compared as the server compares names: with case on a case sensitive server, where AppDb and appdb are two databases, and without case on any other.
 
     .PARAMETER EnableException
         By default, when something goes wrong we try to catch it, interpret it and give you a friendly warning message.
@@ -103,21 +104,30 @@ function Get-DbaSuspectPage {
             }
 
             if ($Database) {
-                $results = $results | Where-Object DBName -EQ $Database
+                # The names are compared as the server compares them. On a case sensitive server dbatoolsci_CaseDb and
+                # dbatoolsci_casedb are two databases, and -eq took both.
+                $splatDatabaseFilter = @{
+                    Property = "DBName"
+                    In       = $true
+                    Value    = $Database
+                    Comparer = $server.GetStringComparer()
+                }
+                $results = $results | Compare-DbaCollationSensitiveObject @splatDatabaseFilter
             }
 
-        }
-        foreach ($row in $results) {
-            [PSCustomObject]@{
-                ComputerName   = $server.ComputerName
-                InstanceName   = $server.ServiceName
-                SqlInstance    = $server.DomainInstanceName
-                Database       = $row.DBName
-                FileId         = $row.file_id
-                PageId         = $row.page_id
-                EventType      = $row.EventType
-                ErrorCount     = $row.error_count
-                LastUpdateDate = $row.last_update_date
+            # Inside the loop, so every instance gets its own rows, named with its own server.
+            foreach ($row in $results) {
+                [PSCustomObject]@{
+                    ComputerName   = $server.ComputerName
+                    InstanceName   = $server.ServiceName
+                    SqlInstance    = $server.DomainInstanceName
+                    Database       = $row.DBName
+                    FileId         = $row.file_id
+                    PageId         = $row.page_id
+                    EventType      = $row.EventType
+                    ErrorCount     = $row.error_count
+                    LastUpdateDate = $row.last_update_date
+                }
             }
         }
     }

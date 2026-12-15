@@ -19,8 +19,9 @@ function Remove-DbaDatabase {
         For MFA support, please use Connect-DbaInstance.
 
     .PARAMETER Database
-        Specifies the user database(s) to remove from the SQL Server instance. Accepts multiple database names and supports wildcards for pattern matching.
+        Specifies the user database(s) to remove from the SQL Server instance. Accepts multiple database names, without wildcards.
         Use this when you need to remove specific databases rather than all user databases. System databases (master, model, msdb, tempdb, resource) are automatically excluded and cannot be removed.
+        The names are compared as the server compares them: with case on a case sensitive server, where AppDb and appdb are two databases, and without case on any other.
 
     .PARAMETER InputObject
         Accepts database objects from the pipeline, typically from Get-DbaDatabase or other dbatools database commands.
@@ -110,12 +111,22 @@ function Remove-DbaDatabase {
             } catch {
                 Stop-Function -Message "Failure" -Category ConnectionError -ErrorRecord $_ -Target $instance -Continue
             }
-            $InputObject += $server.Databases | Where-Object { $_.Name -in $Database }
+            # The names are compared as the server compares them. On a case sensitive server dbatoolsci_CaseDb and
+            # dbatoolsci_casedb are two databases, and -in dropped both. The comparer of the server is the one SMO uses
+            # for the collections of the server.
+            $splatDatabaseFilter = @{
+                Property = "Name"
+                In       = $true
+                Value    = $Database
+                Comparer = $server.GetStringComparer()
+            }
+            $InputObject += $server.Databases | Compare-DbaCollationSensitiveObject @splatDatabaseFilter
         }
 
         # Excludes system databases as these cannot be deleted
+        # Their names are always in lower case. On a case sensitive server a user database can be named MSDB.
         $system_dbs = @( "master", "model", "tempdb", "resource", "msdb" )
-        $InputObject = $InputObject | Where-Object { $_.Name -notin $system_dbs }
+        $InputObject = $InputObject | Where-Object { $_.Name -cnotin $system_dbs }
 
         foreach ($db in $InputObject) {
             $server = $db.Parent

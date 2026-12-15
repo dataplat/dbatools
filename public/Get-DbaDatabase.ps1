@@ -24,10 +24,12 @@ function Get-DbaDatabase {
     .PARAMETER Database
         Specifies one or more databases to include in the results using exact name matching.
         Use this when you need to retrieve specific databases instead of all databases on the instance.
+        The names are compared as the server compares them: with case on a case sensitive server, where AppDb and appdb are two databases, and without case on any other.
 
     .PARAMETER ExcludeDatabase
         Specifies one or more databases to exclude from the results using exact name matching.
         Use this to filter out specific databases like test or staging environments from your inventory.
+        The names are compared as the server compares them, as for Database.
 
     .PARAMETER Pattern
         Specifies a pattern for filtering databases using regular expressions.
@@ -57,7 +59,8 @@ function Get-DbaDatabase {
     .PARAMETER Owner
         Filters databases by their database owner (the principal listed as the database owner).
         Use this to find databases owned by specific accounts for security auditing or ownership cleanup.
-        Accepts login names like 'sa', 'DOMAIN\user', or service account names.
+        Accepts login names like "sa", "DOMAIN\user", or service account names.
+        The names are compared as the server compares them, as for Database.
 
     .PARAMETER Encrypted
         Returns only databases with Transparent Data Encryption (TDE) enabled.
@@ -369,11 +372,27 @@ function Get-DbaDatabase {
                 return $false
             }
 
+            # -Database, -ExcludeDatabase and -Owner take the names as the server compares them. On a case sensitive server
+            # dbatoolsci_CaseDb and dbatoolsci_casedb are two databases, and -in took both. The comparer of the server is
+            # the one SMO uses for the collections of the server.
+            $nameComparer = $server.GetStringComparer()
+            $matchesName = {
+                param($name, $names)
+                # Both sides are compared as strings. The owner of a database whose owner has no login is NULL, a DBNull
+                # that the comparer cannot cast to a string, and for a database named like a number PowerShell picks the
+                # overload of the comparer that takes objects, which cannot cast it either. No name matches no name, as before.
+                if ($null -eq $name -or $name -is [System.DBNull]) { return $false }
+                foreach ($candidate in $names) {
+                    if ($null -ne $candidate -and $nameComparer.Compare([string]$name, [string]$candidate) -eq 0) { return $true }
+                }
+                return $false
+            }
+
             $backed_info = $backed_info | Where-Object {
-                ($_.name -in $Database -or !$Database) -and
-                ($_.name -notin $ExcludeDatabase -or !$ExcludeDatabase) -and
+                (!$Database -or (& $matchesName $_.name $Database)) -and
+                (!$ExcludeDatabase -or -not (& $matchesName $_.name $ExcludeDatabase)) -and
                 (& $matchesPattern $_.name $Pattern) -and
-                ($_.Owner -in $Owner -or !$Owner) -and
+                (!$Owner -or (& $matchesName $_.Owner $Owner)) -and
                 ($_.state -ne 6 -or !$OnlyAccessible)
             }
 
@@ -434,20 +453,20 @@ function Get-DbaDatabase {
             if ($server.isAzure) {
                 $inputObject = $inputObject |
                     Where-Object {
-                        ($_.Name -in $Database -or !$Database) -and
-                        ($_.Name -notin $ExcludeDatabase -or !$ExcludeDatabase) -and
+                        (!$Database -or (& $matchesName $_.Name $Database)) -and
+                        (!$ExcludeDatabase -or -not (& $matchesName $_.Name $ExcludeDatabase)) -and
                         (& $matchesPattern $_.Name $Pattern) -and
-                        ($_.Owner -in $Owner -or !$Owner) -and
+                        (!$Owner -or (& $matchesName $_.Owner $Owner)) -and
                         ($_.RecoveryModel -in $RecoveryModel -or !$_.RecoveryModel) -and
                         $_.EncryptionEnabled -in $Encrypt
                     }
             } else {
                 $inputObject = $inputObject |
                     Where-Object {
-                        ($_.Name -in $Database -or !$Database) -and
-                        ($_.Name -notin $ExcludeDatabase -or !$ExcludeDatabase) -and
+                        (!$Database -or (& $matchesName $_.Name $Database)) -and
+                        (!$ExcludeDatabase -or -not (& $matchesName $_.Name $ExcludeDatabase)) -and
                         (& $matchesPattern $_.Name $Pattern) -and
-                        ($_.Owner -in $Owner -or !$Owner) -and
+                        (!$Owner -or (& $matchesName $_.Owner $Owner)) -and
                         $_.ReadOnly -in $Readonly -and
                         $_.IsAccessible -in $AccessibleFilter -and
                         $_.IsSystemObject -in $DBType -and
@@ -464,9 +483,21 @@ function Get-DbaDatabase {
                     $lastCopyOnlyBackups = $lastCopyOnlyBackups | Where-Object End -gt $NoFullBackupSince
                 }
 
-                $hasCopyOnly = $inputObject | Compare-DbaCollationSensitiveObject -Property Name -In -Value $lastCopyOnlyBackups.Database -Collation $server.Collation
-                $inputObject = $inputObject | Where-Object Name -cne 'tempdb'
-                $inputObject = $inputObject | Compare-DbaCollationSensitiveObject -Property Name -NotIn -Value $lastFullBackups.Database -Collation $server.Collation
+                $splatCopyOnlyBackupFilter = @{
+                    Property = "Name"
+                    In       = $true
+                    Value    = $lastCopyOnlyBackups.Database
+                    Comparer = $nameComparer
+                }
+                $hasCopyOnly = $inputObject | Compare-DbaCollationSensitiveObject @splatCopyOnlyBackupFilter
+                $inputObject = $inputObject | Where-Object Name -cne "tempdb"
+                $splatNoFullBackupFilter = @{
+                    Property = "Name"
+                    NotIn    = $true
+                    Value    = $lastFullBackups.Database
+                    Comparer = $nameComparer
+                }
+                $inputObject = $inputObject | Compare-DbaCollationSensitiveObject @splatNoFullBackupFilter
             }
             if ($NoLogBackup -or $NoLogBackupSince) {
                 if (!$NoLogBackupSince) {
