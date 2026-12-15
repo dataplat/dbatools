@@ -43,13 +43,13 @@ function Get-DbaManagementObject {
         - Version: Version number of the assembly or module
         - Loaded: Boolean indicating if the assembly/module is currently loaded in the PowerShell session
         - Path: File path to the assembly or module; null for Global Assembly Cache (GAC) assemblies
-        - LoadTemplate: Ready-to-use PowerShell command to load the assembly/module via Add-Type
+        - LoadTemplate: Ready-to-use PowerShell command to load the assembly via Add-Type; empty for an SNI module, which is a native library that Microsoft.Data.SqlClient loads itself
 
         Multiple output types may be included:
         - Local SMO assemblies from PowerShell installation directories (with file paths)
         - Global Assembly Cache (GAC) assemblies (without file paths, using AssemblyName)
         - Loaded assemblies currently in the AppDomain (with location information)
-        - SNI modules with corresponding SqlClient assembly references
+        - SNI modules loaded in the process, the native libraries of Microsoft.Data.SqlClient, with an empty LoadTemplate
 
         Use the LoadTemplate property to quickly load discovered assemblies in PowerShell scripts.
 
@@ -272,43 +272,16 @@ function Get-DbaManagementObject {
                     # Ignore version extraction errors
                 }
 
-                # Find the corresponding SqlClient assembly for this SNI module by matching directory structure
-                $sqlClientPath = ""
-                $sniPath = $sniModule.FileName
-
-                # Look for SqlClient in the same directory tree (usually parent of runtimes folder)
-                # Only Microsoft.Data.SqlClient itself: the other assemblies of its package, as
-                # Microsoft.Data.SqlClient.Extensions.Abstractions, lie in the same folder, and the template takes one path.
-                $sqlClientAssembly = $loadedassemblies | Where-Object {
-                    $_.FullName -like "Microsoft.Data.SqlClient,*" -and
-                    $sniPath -like "*$([System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName($_.Location))))*"
-                } | Select-Object -First 1
-
-                if (-not $sqlClientAssembly) {
-                    # Fallback: try to find SqlClient in parent directories of SNI path
-                    $sniDir = [System.IO.Path]::GetDirectoryName($sniPath)
-                    while ($sniDir -and -not $sqlClientAssembly) {
-                        $sniDir = [System.IO.Path]::GetDirectoryName($sniDir)
-                        # Above the root of the drive there is no folder left, and Join-Path refuses $null.
-                        if (-not $sniDir) {
-                            break
-                        }
-                        $potentialSqlClientPath = Join-Path $sniDir "Microsoft.Data.SqlClient.dll"
-                        $sqlClientAssembly = $loadedassemblies | Where-Object { $_.Location -eq $potentialSqlClientPath }
-                    }
-                }
-
-                if ($sqlClientAssembly) {
-                    $sqlClientPath = $sqlClientAssembly.Location
-                }
-
                 if ($VersionNumber -eq 0 -or $moduleVersion.StartsWith("$VersionNumber.")) {
+                    # An SNI module is a native library, which Add-Type cannot load: Microsoft.Data.SqlClient loads it itself,
+                    # and the row of a loaded SqlClient assembly has a template of its own. The template of the SqlClient
+                    # assembly with the module as a referenced assembly loaded SqlClient only, not the module of this row (#10928).
                     [PSCustomObject]@{
                         ComputerName = [string]$env:COMPUTERNAME
                         Version      = [string]$moduleVersion
                         Loaded       = $true
                         Path         = [string]$sniModule.FileName
-                        LoadTemplate = if ($sqlClientPath) { [string]("Add-Type -Path '" + (([string]$sqlClientPath) -replace $singleQuoteChars, "`$0`$0") + "' -ReferencedAssemblies '" + (([string]$sniModule.FileName) -replace $singleQuoteChars, "`$0`$0") + "'") } else { "" }
+                        LoadTemplate = ""
                     }
                 }
             }
