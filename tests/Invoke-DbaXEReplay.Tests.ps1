@@ -363,6 +363,44 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
         }
     }
 
+    Context "When the command that sends the events fails" {
+        BeforeAll {
+            # PowerShell does not run the end block of a command whose upstream command fails, so the captured statements
+            # must not be on disk before the end block. The source sends one event and then fails. The event names a
+            # column that no other replay names, by which the test finds a replay file of its own, as above.
+            $upstreamColumn = "dbatoolsci_replay_upstream_$(Get-Random)"
+            $upstreamTempPath = ([System.IO.Path]::GetTempPath()).TrimEnd("\")
+            $failingSource = {
+                [PSCustomObject]@{
+                    Name       = "sql_batch_completed"
+                    batch_text = "SELECT 1 AS $upstreamColumn"
+                }
+                throw "dbatoolsci_source_failed"
+            }
+            $upstreamError = $null
+            try {
+                $null = & $failingSource | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle
+            } catch {
+                $upstreamError = $PSItem
+            }
+            $upstreamFilesLeft = @(Get-ChildItem -Path $upstreamTempPath -Filter "dbatools-replay-*.sql" | Where-Object { Test-OwnReplayFile -Path $PSItem.FullName -Name $upstreamColumn })
+        }
+
+        AfterAll {
+            if ($upstreamFilesLeft) {
+                Remove-Item -Path $upstreamFilesLeft.FullName -ErrorAction SilentlyContinue
+            }
+        }
+
+        It "passes on the failure of the source" {
+            $upstreamError.Exception.Message | Should -BeLike "*dbatoolsci_source_failed*"
+        }
+
+        It "leaves no file with the statements it received" {
+            $upstreamFilesLeft | Should -BeNullOrEmpty
+        }
+    }
+
     Context "Reporting a replay that sqlcmd cannot run" {
         BeforeAll {
             # Connect-DbaInstance does not open the database, sqlcmd does, so a database that does not exist lets the

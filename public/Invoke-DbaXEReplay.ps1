@@ -8,6 +8,8 @@ function Invoke-DbaXEReplay {
 
         The function works by collecting SQL queries from the Extended Event stream, writing them to a temporary SQL file with proper batch separators, then executing the file using sqlcmd to ensure batches run correctly. This approach allows you to replay production workloads in test environments to validate performance changes, test capacity, or troubleshoot query behavior under realistic conditions.
 
+        The queries are kept in memory until the last event has arrived. The temporary file is written only then and removed after the replay, also when the replay fails. When the command that sends the events stops with a terminating error, nothing of them is written to disk.
+
         By default, it processes sql_batch_completed and rpc_completed events, but you can filter to specific event types. The replay maintains the original SQL structure while allowing you to redirect the workload to different databases or instances as needed.
 
     .PARAMETER SqlInstance
@@ -151,18 +153,11 @@ function Invoke-DbaXEReplay {
             $parts -join " "
         }
 
-        # The random part keeps two replays that start in the same minute from sharing one file. Path.Combine and not a
-        # backslash: on Linux and macOS the file methods of .NET below keep a backslash as a character of the file name.
-        $timestamp = (Get-Date -Format yyyyMMddHHmm)
-        $filename = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "dbatools-replay-$timestamp-$(Get-Random).sql")
-
-        # The file starts with the byte order mark of UTF-8. Without a mark every sqlcmd reads the file in an encoding
-        # of its own: the ODBC sqlcmd in the ANSI code page, the Go sqlcmd as UTF-8. Add-Content writes the ANSI code page
-        # in Windows PowerShell and UTF-8 without a mark in PowerShell 7, so one of the two would break the characters
-        # outside ASCII. With the mark the ODBC sqlcmd 17 and 18 and the Go sqlcmd all read the file as UTF-8. The Go
-        # sqlcmd does not know the -f option, so the code page cannot be passed instead.
-        $fileEncoding = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllBytes($filename, (New-Object System.Text.UTF8Encoding($true)).GetPreamble())
+        # The statements stay in memory until the end block writes the replay file. PowerShell does not run the end block
+        # of a command whose upstream command fails, so a file written here and in the process block stayed in the temp
+        # folder then, with the captured statements in it (#10926). A clean block, which would run, cannot be parsed by
+        # Windows PowerShell. Read-DbaXEFile holds all events of a file with all their fields in memory anyway.
+        $statements = New-Object System.Text.StringBuilder
     }
     process {
         if (Test-FunctionInterrupt) { return }
@@ -174,11 +169,11 @@ function Invoke-DbaXEReplay {
 
         if ($InputObject.statement) {
             if ($InputObject.statement -notmatch "ALTER EVENT SESSION") {
-                [System.IO.File]::AppendAllText($filename, "$($InputObject.statement)`r`nGO`r`n", $fileEncoding)
+                $null = $statements.Append("$($InputObject.statement)`r`nGO`r`n")
             }
         } else {
             if ($InputObject.batch_text -notmatch "ALTER EVENT SESSION") {
-                [System.IO.File]::AppendAllText($filename, "$($InputObject.batch_text)`r`nGO`r`n", $fileEncoding)
+                $null = $statements.Append("$($InputObject.batch_text)`r`nGO`r`n")
             }
         }
     }
@@ -187,6 +182,30 @@ function Invoke-DbaXEReplay {
         # early or throws under -EnableException.
         try {
             if (Test-FunctionInterrupt) { return }
+
+            # The random part keeps two replays that start in the same minute from sharing one file. Path.Combine and not a
+            # backslash: on Linux and macOS the file methods of .NET below keep a backslash as a character of the file name.
+            $timestamp = (Get-Date -Format yyyyMMddHHmm)
+            $filename = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "dbatools-replay-$timestamp-$(Get-Random).sql")
+
+            # The file starts with the byte order mark of UTF-8. Without a mark every sqlcmd reads the file in an encoding
+            # of its own: the ODBC sqlcmd in the ANSI code page, the Go sqlcmd as UTF-8. Add-Content writes the ANSI code page
+            # in Windows PowerShell and UTF-8 without a mark in PowerShell 7, so one of the two would break the characters
+            # outside ASCII. With the mark the ODBC sqlcmd 17 and 18 and the Go sqlcmd all read the file as UTF-8. The Go
+            # sqlcmd does not know the -f option, so the code page cannot be passed instead.
+            # The StreamWriter writes the mark of its encoding first. The statements go to it in parts: as one string, a
+            # replay of more than about a billion characters exceeded the largest string that .NET allows.
+            $replayWriter = New-Object System.IO.StreamWriter($filename, $false, (New-Object System.Text.UTF8Encoding($true)))
+            try {
+                $replayPart = New-Object char[] 1048576
+                for ($partStart = 0; $partStart -lt $statements.Length; $partStart += $replayPart.Length) {
+                    $partLength = [Math]::Min($replayPart.Length, $statements.Length - $partStart)
+                    $statements.CopyTo($partStart, $replayPart, 0, $partLength)
+                    $replayWriter.Write($replayPart, 0, $partLength)
+                }
+            } finally {
+                $replayWriter.Dispose()
+            }
 
             foreach ($instance in $SqlInstance) {
                 try {
