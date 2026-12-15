@@ -1669,4 +1669,33 @@ WHERE host_process_id = $PID
             $openIds | Should -BeNullOrEmpty
         }
     }
+
+    Context "When the pipeline brings no instance" {
+        BeforeAll {
+            # An empty pipeline runs begin and end, but never process. The bar for -ReplaceExisting must not be
+            # drawn where only process can complete it. -WhatIf keeps begin from downloading the solution. The
+            # runspace without a host is the one of the context above.
+            $emptyRunspace = [runspacefactory]::CreateRunspace()
+            $emptyRunspace.Open()
+            $importShell = [powershell]::Create()
+            $importShell.Runspace = $emptyRunspace
+            $manifestPath = Join-Path -Path (Get-Module -Name $ModuleName | Where-Object ModuleType -eq "Script" | Select-Object -First 1).ModuleBase -ChildPath "$ModuleName.psd1"
+            $null = $importShell.AddCommand("Import-Module").AddParameter("Name", $manifestPath).Invoke()
+            $importShell.Dispose()
+
+            $emptyShell = [powershell]::Create()
+            $emptyShell.Runspace = $emptyRunspace
+            $null = $emptyShell.AddScript("@() | Install-DbaMaintenanceSolution -Database master -ReplaceExisting -WhatIf").Invoke()
+            $emptyRecords = @($emptyShell.Streams.Progress)
+            $emptyErrors = @($emptyShell.Streams.Error)
+            $emptyShell.Dispose()
+            $emptyRunspace.Dispose()
+        }
+
+        It "Leaves no progress bar behind" {
+            $emptyErrors | Should -BeNullOrEmpty
+            $openIds = $emptyRecords | Group-Object -Property ActivityId | Where-Object { @($PSItem.Group)[-1].RecordType -ne "Completed" } | Select-Object -ExpandProperty Name
+            $openIds | Should -BeNullOrEmpty
+        }
+    }
 }
