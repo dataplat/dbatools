@@ -169,7 +169,8 @@ function Sync-DbaLoginPermission {
                             Notes             = $null
                             DateTime          = [DbaDateTime](Get-Date)
                         }
-                        Write-ProgressHelper -Activity "Executing Sync-DbaLoginPermission to sync login permissions from $($sourceServer.Name)" -StepNumber ($stepCounter++) -Message "Updating permissions for $loginName on $($destServer.Name)" -TotalSteps $allLogins.Count
+                        # Owned, so the bar is shown under the bar of a calling command such as Sync-DbaAvailabilityGroup instead of replacing it (#10548)
+                        Write-ProgressHelper -Owned -Activity "Executing Sync-DbaLoginPermission to sync login permissions from $($sourceServer.Name)" -StepNumber ($stepCounter++) -Message "Updating permissions for $loginName on $($destServer.Name)" -TotalSteps $allLogins.Count
                         try {
                             Update-SqlPermission -SourceServer $sourceServer -SourceLogin $sourceLogin -DestServer $destServer -DestLogin $destLogin -EnableException
                             $copyLoginPermissionStatus.Status = "Successful"
@@ -184,7 +185,7 @@ function Sync-DbaLoginPermission {
                         }
                     }
                 } finally {
-                    Write-ProgressHelper -Completed
+                    Write-ProgressHelper -Owned -Completed
                     Restore-DatabaseContext -Server $destServer -Database $destCallerDatabase
                 }
             }

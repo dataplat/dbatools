@@ -744,4 +744,105 @@ WHERE e.is_admin_endpoint = 1
             $dacSessions | Should -Be 0
         }
     }
+
+    Context "When Sync-DbaLoginPermission runs under the bar of the command" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            # A login on both instances, so Sync-DbaLoginPermission has one to sync and draws its bar
+            $permissionLoginName = "dbatoolsci_syncag_perm_$(Get-Random)"
+            $splatPermissionLogin = @{
+                SqlInstance    = $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2
+                Login          = $permissionLoginName
+                SecurePassword = (ConvertTo-SecureString -String "dbatools.IO.Perm1" -AsPlainText -Force)
+            }
+            $null = New-DbaLogin @splatPermissionLogin
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            # Both commands draw their bar with Write-ProgressHelper. Without separate Ids the bar of
+            # Sync-DbaLoginPermission replaced the one of Sync-DbaAvailabilityGroup, and its completion ended it.
+            # Only the test login and every object type except LoginPermissions, so nothing else is synced and no
+            # DAC is opened. The command runs in a runspace of its own, created by the PowerShell API without a host,
+            # where Write-Progress puts every record into Streams.Progress.
+            $splatPermissionSync = @{
+                Primary   = $TestConfig.InstanceCopy1
+                Secondary = $TestConfig.InstanceCopy2
+                Login     = $permissionLoginName
+                Exclude   = @(
+                    "AgentAlert",
+                    "AgentCategory",
+                    "AgentJob",
+                    "AgentOperator",
+                    "AgentProxy",
+                    "AgentSchedule",
+                    "Credentials",
+                    "CustomErrors",
+                    "DatabaseMail",
+                    "DatabaseOwner",
+                    "LinkedServers",
+                    "Logins",
+                    "SpConfigure",
+                    "SystemTriggers"
+                )
+            }
+            if ($TestConfig.SqlCred) {
+                $splatPermissionSync.PrimarySqlCredential = $TestConfig.SqlCred
+                $splatPermissionSync.SecondarySqlCredential = $TestConfig.SqlCred
+            }
+            $permissionRunspace = [runspacefactory]::CreateRunspace()
+            $permissionRunspace.Open()
+            $importShell = [powershell]::Create()
+            $importShell.Runspace = $permissionRunspace
+            $manifestPath = Join-Path -Path (Get-Module -Name $ModuleName | Where-Object ModuleType -eq "Script" | Select-Object -First 1).ModuleBase -ChildPath "$ModuleName.psd1"
+            $null = $importShell.AddCommand("Import-Module").AddParameter("Name", $manifestPath).Invoke()
+            $importShell.Dispose()
+
+            $permissionShell = [powershell]::Create()
+            $permissionShell.Runspace = $permissionRunspace
+            $permissionResult = $permissionShell.AddCommand("Sync-DbaAvailabilityGroup").AddParameters($splatPermissionSync).Invoke()
+            $permissionRecords = @($permissionShell.Streams.Progress)
+            $permissionWarnings = @($permissionShell.Streams.Warning)
+            $permissionShell.Dispose()
+            $permissionRunspace.Dispose()
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $splatRemovePermissionLogin = @{
+                SqlInstance = $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2
+                Login       = $permissionLoginName
+                ErrorAction = "SilentlyContinue"
+            }
+            $null = Remove-DbaLogin @splatRemovePermissionLogin
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Syncs the permissions of the login" {
+            $permissionWarnings | Should -BeNullOrEmpty
+            ($permissionResult | Where-Object Name -eq $permissionLoginName).Status | Should -Be "Successful"
+        }
+
+        It "Shows the bar of Sync-DbaLoginPermission under its own bar and keeps its own bar until the end" {
+            $syncIds = @($permissionRecords | Where-Object Activity -like "Syncing availability group*" | Select-Object -ExpandProperty ActivityId -Unique)
+            $loginRecords = @($permissionRecords | Where-Object Activity -like "Executing Sync-DbaLoginPermission*")
+            $syncIds | Should -HaveCount 1
+            $loginRecords | Should -Not -BeNullOrEmpty
+            $loginRecords.ActivityId | Should -Not -Contain $syncIds[0]
+            $loginRecords | Where-Object RecordType -eq "Processing" | Should -Not -BeNullOrEmpty
+            $loginRecords | Where-Object { $PSItem.RecordType -eq "Processing" -and $PSItem.ParentActivityId -ne $syncIds[0] } | Should -BeNullOrEmpty
+            # Only the last record of the bar of the command completes it, and that comes after every record of the child
+            $syncRecords = @($permissionRecords | Where-Object ActivityId -eq $syncIds[0])
+            @($syncRecords | Where-Object RecordType -eq "Completed") | Should -HaveCount 1
+            $syncRecords[-1].RecordType | Should -Be "Completed"
+            $recordPositions = 0..($permissionRecords.Count - 1)
+            $lastLoginPosition = ($recordPositions | Where-Object { $permissionRecords[$PSItem].Activity -like "Executing Sync-DbaLoginPermission*" } | Measure-Object -Maximum).Maximum
+            $syncCompletedPosition = ($recordPositions | Where-Object { $permissionRecords[$PSItem].ActivityId -eq $syncIds[0] -and $permissionRecords[$PSItem].RecordType -eq "Completed" } | Measure-Object -Maximum).Maximum
+            $lastLoginPosition | Should -BeLessThan $syncCompletedPosition
+        }
+
+        It "Leaves no bar behind" {
+            # An Id stays on screen when its last record is not a completed one
+            $openIds = $permissionRecords | Group-Object -Property ActivityId | Where-Object { @($PSItem.Group)[-1].RecordType -ne "Completed" } | Select-Object -ExpandProperty Name
+            $openIds | Should -BeNullOrEmpty
+        }
+    }
 }
