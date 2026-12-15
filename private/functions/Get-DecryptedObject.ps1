@@ -17,7 +17,7 @@ function Get-DecryptedObject {
         The configuration commands.passworddecryption.dac brings that back as an option (#10549). Set to Local, the callers open no DAC and pass in a normal connection. This function then runs the password query over a DAC on the host, through Invoke-Command2 like the service master key, and at the DAC port that SQL Server writes to the registry when it starts:
         - tcp:127.0.0.1,<port> for a standalone instance. A DAC over the loopback address needs neither remote admin connections nor SQL Browser.
         - tcp:<virtual network name>,<port> for a failover cluster instance, on the node that owns it. Its DAC does not listen on the loopback address, so remote admin connections must be enabled.
-        That DAC uses Windows authentication as the remoting identity, and it is the only DAC of the whole operation. A DAC that is passed in is always used, because SQL Server allows only one per instance.
+        That DAC uses Windows authentication as the remoting identity, and it is the only DAC of the whole operation. On the host itself, Invoke-Command2 opens no remoting session and does not use -Credential, so there the DAC opens as the current user, as the service master key is read. A DAC that is passed in is always used, because SQL Server allows only one per instance.
 
         This function is used by the following public functions:
         - Copy-DbaCredential
