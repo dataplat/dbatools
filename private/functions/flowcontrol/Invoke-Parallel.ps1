@@ -555,9 +555,6 @@ function Invoke-Parallel {
             Write-Verbose ( "Finish processing the remaining runspace jobs: {0}" -f ( @($runspaces | Where-Object { $_.Runspace -ne $Null }).Count) )
 
             Get-RunspaceData -wait
-            if (-not $quiet) {
-                Write-Progress -Id $ProgressId -Activity $Activity -Status $Status -Completed
-            }
         } finally {
             #Close the runspace pool, unless we specified no close on timeout and something timed out
             if ( ($timedOutTasks -eq $false) -or ( ($timedOutTasks -eq $true) -and ($noCloseOnTimeout -eq $false) ) ) {
@@ -566,6 +563,11 @@ function Invoke-Parallel {
             }
             #collect garbage
             [gc]::Collect()
+            # Get-RunspaceData draws the bar, and a throw or Ctrl+C leaves the try early, so it is completed here.
+            # Last, so that a completion that throws ($ProgressPreference = "Stop") cannot skip the cleanup above.
+            if (-not $quiet) {
+                Write-Progress -Id $ProgressId -Activity $Activity -Status $Status -Completed
+            }
         }
         [System.Management.Automation.Runspaces.Runspace]::DefaultRunspace = $defaultrunspace
     }
