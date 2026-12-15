@@ -288,9 +288,16 @@ function Write-DbaDbTableData {
                     }
                 }
 
-                $bulkCopy.WriteToServer($DataTable)
-                if ($rowCount) {
-                    Write-Progress -Id 1 -Activity "Inserting $rowCount rows" -Status "Complete" -Completed
+                $script:rowsCopiedBarDrawn = $false
+                try {
+                    $bulkCopy.WriteToServer($DataTable)
+                } finally {
+                    # The row handler registered in begin draws the bar while WriteToServer runs. A failed import
+                    # and a stopped pipeline leave the call early, so the bar is completed here and not after it,
+                    # and only when the handler drew it during this call.
+                    if ($script:rowsCopiedBarDrawn) {
+                        Write-Progress -Id 1 -Activity "Inserting $rowCount rows" -Status "Complete" -Completed
+                    }
                 }
             }
         }
@@ -631,6 +638,8 @@ function Write-DbaDbTableData {
                 $percent = [int](($script:totalRowsCopied / $rowCount) * 100)
                 $timeTaken = [math]::Round($elapsed.Elapsed.TotalSeconds, 1)
                 Write-Progress -Id 1 -Activity "Inserting $rowCount rows." -PercentComplete $percent -Status ([System.String]::Format("Progress: {0} rows ({1}%) in {2} seconds", $script:totalRowsCopied, $percent, $timeTaken))
+                # Invoke-BulkCopy completes the bar after WriteToServer only when it was drawn
+                $script:rowsCopiedBarDrawn = $true
 
                 # save the previous count of rows copied to be used on the next event notification
                 $script:prevRowsCopied = $args[1].RowsCopied
