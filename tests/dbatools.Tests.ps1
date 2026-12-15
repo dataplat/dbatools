@@ -1036,8 +1036,9 @@ Describe "$ModuleName command structure" -Tag Compliance {
     private\functions\. Rule 1: a Stop-Function that can continue has a loop or switch to continue in
     the same function or scriptblock. Rule 3: a begin block that can set the interrupt flag is followed
     by if (Test-FunctionInterrupt) { return } as the first statement of process. Next to them: no
-    Query() call writes its value into the output, unless it is listed as meant (#10794). The analyzer
-    is in dbatools.CommandStructure.ps1, its own fixtures are in the next Describe.
+    Query() call writes its value into the output, unless it is listed as meant (#10794), and every
+    progress bar is completed in a finally of the block that draws it, unless it is listed (#10548).
+    The analyzer is in dbatools.CommandStructure.ps1, its own fixtures are in the next Describe.
     #>
     BeforeAll {
         $ModulePath = Split-Path $PSScriptRoot -Parent
@@ -1207,6 +1208,30 @@ Describe "$ModuleName command structure" -Tag Compliance {
             }
         )
 
+        # Progress bars that are completed outside the block that draws them. The check sees only the
+        # block of the drawing function, so each entry states where the finally that completes the bar
+        # is, with the exact number of sites, as above.
+        $progressCompletionExceptions = @(
+            [PSCustomObject]@{
+                File     = "Invoke-Parallel.ps1"
+                Function = "Get-RunspaceData"
+                Sites    = 1
+                Reason   = "nested helper of Invoke-Parallel; the finally of the end block of Invoke-Parallel completes the bar"
+            },
+            [PSCustomObject]@{
+                File     = "Write-DbaDbTableData.ps1"
+                Function = "Write-DbaDbTableData"
+                Sites    = 1
+                Reason   = "the row handler is registered in begin and draws the bar while Invoke-BulkCopy runs WriteToServer, whose finally completes it"
+            },
+            [PSCustomObject]@{
+                File     = "Write-ProgressHelper.ps1"
+                Function = "Write-ProgressHelper"
+                Sites    = 2
+                Reason   = "draws the bars of its callers, and each caller completes its own"
+            }
+        )
+
         $parseErrorFiles = @()
         $functionFiles = Get-ChildItem -Path "$ModulePath\public", "$ModulePath\private\functions" -Filter "*.ps1" -Recurse | Sort-Object -Property Name
         $allFindings = foreach ($functionFile in $functionFiles) {
@@ -1218,6 +1243,7 @@ Describe "$ModuleName command structure" -Tag Compliance {
             }
             Get-DbaCommandStructureFinding -Ast $functionAst -File $functionFile.Name -StopFunctionParameter $stopFunctionParameter
             Get-DbaBareQueryFinding -Ast $functionAst -File $functionFile.Name
+            Get-DbaProgressCompletionFinding -Ast $functionAst -File $functionFile.Name
         }
 
         $formatFinding = {
@@ -1251,6 +1277,7 @@ Describe "$ModuleName command structure" -Tag Compliance {
 
         $continueFindings = @(& $getUncoveredFinding @($allFindings | Where-Object Rule -eq "1") $dynamicContinueExceptions "dynamic continue sites")
         $queryFindings = @(& $getUncoveredFinding @($allFindings | Where-Object Rule -eq "Query") $queryOutputExceptions "Query() sites with output")
+        $progressFindings = @(& $getUncoveredFinding @($allFindings | Where-Object Rule -eq "Progress") $progressCompletionExceptions "progress bars completed elsewhere")
     }
 
     It "every command file can be parsed" {
@@ -1271,6 +1298,10 @@ Describe "$ModuleName command structure" -Tag Compliance {
 
     It "every Query() call whose value goes to the output is listed as meant" {
         $queryFindings | Should -BeNullOrEmpty -Because "Query() returns `$null for a batch without a result set, and a call whose value nothing takes writes it into the output of the command; put `$null = in front of it (#10794)"
+    }
+
+    It "every progress bar is completed in a finally of the block that draws it" {
+        $progressFindings | Should -BeNullOrEmpty -Because "a throw, Ctrl+C and Select-Object -First skip a completion on the success path, an empty pipeline skips process, and the bar then stays on the screen of the user (#10548)"
     }
 }
 
@@ -1295,6 +1326,12 @@ Describe "$ModuleName command structure analyzer" -Tag Compliance {
             param($Code)
             $fixtureAst = [System.Management.Automation.Language.Parser]::ParseInput($Code, [ref]$null, [ref]$null)
             @(Get-DbaBareQueryFinding -Ast $fixtureAst -File "fixture.ps1")
+        }
+
+        $progressFindingsOf = {
+            param($Code)
+            $fixtureAst = [System.Management.Automation.Language.Parser]::ParseInput($Code, [ref]$null, [ref]$null)
+            @(Get-DbaProgressCompletionFinding -Ast $fixtureAst -File "fixture.ps1")
         }
     }
 
@@ -1974,6 +2011,227 @@ function Get-Fixture {
             $findings = & $queryFindingsOf $code
             $findings | Should -HaveCount 1
             $findings[0].Function | Should -Be "Invoke-FixtureHelper"
+        }
+    }
+
+    Context "Progress bars completed in a finally of the block that draws them" {
+        It "reports a bar that is completed only on the success path, with the line and function" {
+            $code = @'
+function Get-Fixture {
+    process {
+        Write-Progress -Id 1 -Activity "Working"
+        Invoke-Work
+        Write-Progress -Id 1 -Activity "Working" -Completed
+    }
+}
+'@
+            $findings = & $progressFindingsOf $code
+            $findings | Should -HaveCount 1
+            $findings[0].Line | Should -Be 3
+            $findings[0].Function | Should -Be "Get-Fixture"
+            $findings[0].Message | Should -BeLike "*Id 1 in process*"
+        }
+
+        It "accepts bars completed in a finally of the same block, in any spelling" {
+            $code = @'
+function Get-Fixture {
+    begin {
+        try {
+            Write-Progress -Activity "Default"
+        } finally {
+            Write-Progress -Activity "Default" -Complete
+        }
+    }
+    process {
+        try {
+            Write-Progress -id 2 -Activity "Two"
+            Write-ProgressHelper -Id:3 -Message "Three"
+            Write-ProgressHelper -Message "Zero"
+        } finally {
+            Write-Progress -Id:2 -Activity "Other text" -Completed
+            Write-ProgressHelper -Id 3 -Comp
+            Write-ProgressHelper -Completed
+        }
+    }
+}
+'@
+            & $progressFindingsOf $code | Should -BeNullOrEmpty
+        }
+
+        It "reports a bar that begin draws and only a finally of process completes" {
+            $code = @'
+function Get-Fixture {
+    begin {
+        Write-ProgressHelper -ExcludePercent -Message "Preparing"
+    }
+    process {
+        try {
+            Invoke-Work
+        } finally {
+            Write-ProgressHelper -Completed
+        }
+    }
+}
+'@
+            $findings = & $progressFindingsOf $code
+            $findings | Should -HaveCount 1
+            $findings[0].Line | Should -Be 3
+            $findings[0].Message | Should -BeLike "*Id 0 in begin*"
+        }
+
+        It "matches the Id and not the text, and does not take -Completed:`$false for a completion" {
+            $code = @'
+function Get-Fixture {
+    process {
+        try {
+            Write-Progress -Id 1 -Activity "Outer"
+            Write-Progress -Id 2 -ParentId 1 -Activity "Inner"
+            Write-Progress -Activity "Zero"
+        } finally {
+            Write-Progress -Id 1 -Activity "Something else" -Completed
+            Write-Progress -Id 2 -Activity "Inner" -Completed:$false
+        }
+    }
+}
+'@
+            $findings = & $progressFindingsOf $code
+            $findings.Line -join ", " | Should -Be "5, 6, 9"
+        }
+
+        It "accepts a draw right before the try that completes it, and reports a draw after its finally" {
+            $code = @'
+function Get-Fixture {
+    process {
+        foreach ($item in $InputObject) {
+            Write-Progress -Id 1 -Activity "Item"
+
+            try {
+                Invoke-Work
+            } finally {
+                Write-Progress -Id 1 -Activity "Item" -Completed
+            }
+            Write-Progress -Id 1 -Activity "Item" -Status "Again"
+            Invoke-Work
+        }
+    }
+}
+'@
+            $findings = & $progressFindingsOf $code
+            $findings | Should -HaveCount 1
+            $findings[0].Line | Should -Be 11
+        }
+
+        It "requires every Id that a splat can carry" {
+            $code = @'
+function Get-Fixture {
+    process {
+        $splatBar = @{
+            Id       = 1
+            Activity = "Bar"
+        }
+        if ($Nested) {
+            $splatBar.Id = 2
+        }
+        try {
+            Write-Progress @splatBar
+        } finally {
+            Write-Progress -Id 1 -Activity "Bar" -Completed
+        }
+    }
+}
+'@
+            $findings = & $progressFindingsOf $code
+            $findings | Should -HaveCount 1
+            $findings[0].Line | Should -Be 11
+            $findings[0].Message | Should -BeLike "*Id 1 and 2*"
+        }
+
+        It "reads a positional Id, and takes only a certain -Completed for a completion" {
+            $code = @'
+function Get-Fixture {
+    process {
+        try {
+            Write-Progress "Working" "Busy" 2
+            Write-ProgressHelper 1 "Helper" "Step" 3 5
+            Write-Progress -Id 3 -Activity "Maybe"
+        } finally {
+            Write-Progress -Activity "Working" -Completed
+            Write-ProgressHelper -Id 5 -Completed
+            Write-Progress -Id 3 -Activity "Maybe" -Completed:$done
+        }
+    }
+}
+'@
+            $findings = & $progressFindingsOf $code
+            $findings.Line -join ", " | Should -Be "4, 6, 10"
+        }
+
+        It "reads the Id of a splat from a literal and from an assignment to its Id key" {
+            $code = @'
+function Get-Fixture {
+    process {
+        $splatOuter = @{
+            Id       = $outerId
+            Activity = "Outer"
+        }
+        $splatInner = [ordered]@{
+            Activity = "Inner"
+        }
+        $splatInner["Id"] = $innerId
+        $splatMember = @{
+            Activity = "Member"
+        }
+        $splatMember.Id = $memberId
+        $splatZero = @{
+            Message = "Zero"
+        }
+        try {
+            Write-Progress @splatOuter
+            Write-Progress @splatInner
+            Write-Progress @splatMember
+            Write-ProgressHelper @splatZero
+            Write-Progress -Activity "Other" -Id $otherId
+        } finally {
+            Write-Progress @splatOuter -Completed
+            Write-Progress -Id $innerId -Activity "Inner" -Completed
+            Write-Progress -Id $memberId -Activity "Member" -Completed
+            Write-ProgressHelper -Completed
+            Write-Progress -Id $outerId -Activity "Other" -Completed
+        }
+    }
+}
+'@
+            $findings = & $progressFindingsOf $code
+            $findings | Should -HaveCount 1
+            $findings[0].Line | Should -Be 23
+        }
+
+        It "counts a bar of a scriptblock for the block of its function, and one of a nested function for that function" {
+            $code = @'
+function Get-Fixture {
+    begin {
+        function Invoke-FixtureHelper {
+            Write-Progress -Id 5 -Activity "Helper"
+        }
+    }
+    process {
+        $bulkCopy.Add_SqlRowsCopied({
+                Write-Progress -Id 1 -Activity "Rows"
+            })
+        try {
+            $bulkCopy.WriteToServer($reader)
+            Invoke-FixtureHelper
+        } finally {
+            Write-Progress -Id 1 -Activity "Rows" -Completed
+            Write-Progress -Id 5 -Activity "Helper" -Completed
+        }
+    }
+}
+'@
+            $findings = & $progressFindingsOf $code
+            $findings | Should -HaveCount 1
+            $findings[0].Function | Should -Be "Invoke-FixtureHelper"
+            $findings[0].Line | Should -Be 4
         }
     }
 }
