@@ -275,4 +275,99 @@ Describe $CommandName -Tag IntegrationTests {
             $openAfter | Should -Be $openBefore
         }
     }
+
+    Context "When Disable-DbaDbEncryption runs under the bar of the command" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $nestedPassword = ConvertTo-SecureString "dbatools.IO" -AsPlainText -Force
+            $nestedDb = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle
+            $nestedDb | New-DbaDbMasterKey -SecurePassword $nestedPassword
+            $nestedDb | New-DbaDbCertificate
+            $nestedDb | New-DbaDbEncryptionKey -Force
+            $nestedDb | Enable-DbaDbEncryption -EncryptorName $mastercert.Name -Force
+
+            # Stop-DbaDbEncryption hands only an encrypted database to Disable-DbaDbEncryption, and SQL Server refuses
+            # to decrypt a database while it is still being encrypted.
+            $splatEncryptionState = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = "master"
+                Query       = "SELECT encryption_state FROM sys.dm_database_encryption_keys WHERE database_id = DB_ID('$($nestedDb.Name)')"
+            }
+            $waitedSeconds = 0
+            while ((Invoke-DbaQuery @splatEncryptionState).encryption_state -ne 3 -and $waitedSeconds -lt 120) {
+                Start-Sleep -Seconds 2
+                $waitedSeconds += 2
+            }
+            if ((Invoke-DbaQuery @splatEncryptionState).encryption_state -ne 3) {
+                throw "The encryption of $($nestedDb.Name) did not finish within 120 seconds"
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            # Both commands draw their bar with Write-ProgressHelper. Without separate Ids the completion of
+            # Disable-DbaDbEncryption ended the bar of Stop-DbaDbEncryption, and its bar replaced the one of the caller.
+            # The command runs in a runspace of its own, created by the PowerShell API without a host, where
+            # Write-Progress puts every record into Streams.Progress.
+            $splatNestedStop = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Confirm     = $false
+            }
+            if ($TestConfig.SqlCred) {
+                $splatNestedStop.SqlCredential = $TestConfig.SqlCred
+            }
+            $nestedRunspace = [runspacefactory]::CreateRunspace()
+            $nestedRunspace.Open()
+            $importShell = [powershell]::Create()
+            $importShell.Runspace = $nestedRunspace
+            $manifestPath = Join-Path -Path (Get-Module -Name $ModuleName | Where-Object ModuleType -eq "Script" | Select-Object -First 1).ModuleBase -ChildPath "$ModuleName.psd1"
+            $null = $importShell.AddCommand("Import-Module").AddParameter("Name", $manifestPath).Invoke()
+            $importShell.Dispose()
+
+            $nestedShell = [powershell]::Create()
+            $nestedShell.Runspace = $nestedRunspace
+            $nestedResult = $nestedShell.AddCommand("Stop-DbaDbEncryption").AddParameters($splatNestedStop).Invoke()
+            $nestedRecords = @($nestedShell.Streams.Progress)
+            $nestedWarnings = @($nestedShell.Streams.Warning)
+            $nestedShell.Dispose()
+            $nestedRunspace.Dispose()
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            if ($nestedDb) {
+                $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $nestedDb.Name
+            }
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Decrypts the database" {
+            $nestedWarnings | Should -BeNullOrEmpty
+            ($nestedResult | Where-Object DatabaseName -eq $nestedDb.Name).EncryptionEnabled | Should -BeFalse
+        }
+
+        It "Shows the bar of Disable-DbaDbEncryption under its own bar and keeps its own bar until the end" {
+            $stopIds = @($nestedRecords | Where-Object Activity -eq "Executing Stop-DbaDbEncryption" | Select-Object -ExpandProperty ActivityId -Unique)
+            $disableRecords = @($nestedRecords | Where-Object Activity -eq "Executing Disable-DbaDbEncryption")
+            $stopIds | Should -HaveCount 1
+            $disableRecords | Should -Not -BeNullOrEmpty
+            $disableRecords.ActivityId | Should -Not -Contain $stopIds[0]
+            $disableRecords | Where-Object RecordType -eq "Processing" | Should -Not -BeNullOrEmpty
+            $disableRecords | Where-Object { $PSItem.RecordType -eq "Processing" -and $PSItem.ParentActivityId -ne $stopIds[0] } | Should -BeNullOrEmpty
+            # Only the last record of the bar of the command completes it, and that comes after every record of the child
+            $stopRecords = @($nestedRecords | Where-Object ActivityId -eq $stopIds[0])
+            @($stopRecords | Where-Object RecordType -eq "Completed") | Should -HaveCount 1
+            $stopRecords[-1].RecordType | Should -Be "Completed"
+            $recordPositions = 0..($nestedRecords.Count - 1)
+            $lastDisablePosition = ($recordPositions | Where-Object { $nestedRecords[$PSItem].Activity -eq "Executing Disable-DbaDbEncryption" } | Measure-Object -Maximum).Maximum
+            $stopCompletedPosition = ($recordPositions | Where-Object { $nestedRecords[$PSItem].ActivityId -eq $stopIds[0] -and $nestedRecords[$PSItem].RecordType -eq "Completed" } | Measure-Object -Maximum).Maximum
+            $lastDisablePosition | Should -BeLessThan $stopCompletedPosition
+        }
+
+        It "Leaves no bar behind" {
+            # An Id stays on screen when its last record is not a completed one
+            $openIds = $nestedRecords | Group-Object -Property ActivityId | Where-Object { @($PSItem.Group)[-1].RecordType -ne "Completed" } | Select-Object -ExpandProperty Name
+            $openIds | Should -BeNullOrEmpty
+        }
+    }
 }
