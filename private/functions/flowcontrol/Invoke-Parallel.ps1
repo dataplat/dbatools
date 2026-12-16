@@ -10,6 +10,8 @@ function Invoke-Parallel {
             This behaviour can be changed with parameters.
 
             Worker warnings, verbose messages and information records are forwarded when each worker finishes or times out.
+            If the caller stops on an error, diagnostics already collected from other workers are also forwarded.
+            Workers determine which diagnostics are displayed. Silent information records can still be captured from the information stream.
             Only the overall progress bar is displayed.
 
     .PARAMETER ScriptFile
@@ -265,6 +267,28 @@ function Invoke-Parallel {
             $PSCmdlet.WriteInformation($Record)
         }
 
+        function Write-WorkerDiagnostics {
+            param ($Worker)
+
+            # ReadAll takes a snapshot even when a worker is still running during cleanup.
+            $streams = $Worker.PowerShell.Streams
+            foreach ($record in $streams.Warning.ReadAll()) {
+                Write-Warning -Message $record.Message -WarningAction Continue
+            }
+            foreach ($record in $streams.Verbose.ReadAll()) {
+                Write-Verbose -Message $record.Message -Verbose
+            }
+            if ($Worker.InformationHost) {
+                foreach ($record in $streams.Information.ReadAll()) {
+                    if ($Worker.InformationHost.WasDisplayed($record)) {
+                        Write-WorkerInformation -Record $record -InformationAction Continue
+                    } else {
+                        Write-WorkerInformation -Record $record -InformationAction SilentlyContinue
+                    }
+                }
+            }
+        }
+
         Function Get-RunspaceData {
             [cmdletbinding()]
             param( [switch]$Wait )
@@ -307,7 +331,6 @@ function Invoke-Parallel {
                     if ($workerCompleted -or $workerTimedOut) {
                         $script:completedCount++
                         $streams = $runspace.powershell.Streams
-                        $workerErrorPending = $true
 
                         try {
                             if ($workerTimedOut) {
@@ -335,36 +358,23 @@ function Invoke-Parallel {
                                 #everything is logged, clean up the runspace
                                 $runspace.powershell.EndInvoke($runspace.Runspace)
                             }
-                            $workerErrorPending = $false
                         } finally {
                             # EndInvoke can throw after the worker has already written diagnostics.
                             # ErrorAction Stop can also stop error replay or timeout reporting.
                             # Forward diagnostics before disposal, which can block for a timed-out worker.
                             try {
-                                foreach ($record in $streams.Warning) {
-                                    Write-Warning -Message $record.Message -WarningAction Continue
-                                }
-                                foreach ($record in $streams.Verbose) {
-                                    Write-Verbose -Message $record.Message -Verbose
-                                }
-                                if ($runspace.InformationHost) {
-                                    foreach ($record in $streams.Information) {
-                                        if ($runspace.InformationHost.WasDisplayed($record)) {
-                                            Write-WorkerInformation -Record $record -InformationAction Continue
-                                        } elseif ($workerErrorPending -and $InformationPreference -eq "Stop") {
-                                            Write-WorkerInformation -Record $record -InformationAction SilentlyContinue
-                                        } else {
-                                            Write-WorkerInformation -Record $record
-                                        }
-                                    }
-                                }
+                                Write-WorkerDiagnostics -Worker $runspace
                             } finally {
                                 #Depending on how it hangs, we could still get stuck here as dispose calls a synchronous method on the powershell instance
-                                if (-not $workerTimedOut -or -not $NoCloseOnTimeout) {
-                                    $runspace.powershell.Dispose()
+                                try {
+                                    if (-not $workerTimedOut -or -not $NoCloseOnTimeout) {
+                                        $runspace.powershell.Dispose()
+                                    }
+                                } finally {
+                                    $runspace.Runspace = $null
+                                    $runspace.powershell = $null
+                                    $runspace.InformationHost = $null
                                 }
-                                $runspace.Runspace = $null
-                                $runspace.powershell = $null
                             }
                         }
                     }
@@ -464,6 +474,11 @@ function Invoke-Parallel {
 
         #If specified, add variables and modules/snapins to session state
         $sessionstate = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+        if ($WarningPreference -in "SilentlyContinue", "Ignore") {
+            # Keep ordinary worker warnings suppressed when the caller opts out.
+            $warningDefault = New-Object -TypeName System.Management.Automation.Runspaces.SessionStateVariableEntry -ArgumentList "WarningPreference", "SilentlyContinue", $null
+            $sessionstate.Variables.Add($warningDefault)
+        }
         if ($ImportVariables -and $UserVariables.count -gt 0) {
             foreach ($Variable in $UserVariables) {
                 $sessionstate.Variables.Add((New-Object -TypeName System.Management.Automation.Runspaces.SessionStateVariableEntry -ArgumentList $Variable.Name, $Variable.Value, $null) )
@@ -537,7 +552,7 @@ namespace Dataplat.Dbatools {
             public override void Write(string value) {
                 InformationRecord record = pending;
                 pending = null;
-                if (record != null && !record.Tags.Contains("PSHOST") && record.ToString() == value) {
+                if (record != null && record.ToString() == value) {
                     Displayed.TryAdd(record, 0);
                 }
             }
@@ -688,13 +703,22 @@ namespace Dataplat.Dbatools {
                 Write-Progress -Id $ProgressId -Activity $Activity -Status $Status -Completed
             }
         } finally {
-            #Close the runspace pool, unless we specified no close on timeout and something timed out
-            if ( ($timedOutTasks -eq $false) -or ( ($timedOutTasks -eq $true) -and ($noCloseOnTimeout -eq $false) ) ) {
-                Write-Verbose "Closing the runspace pool"
-                $runspacepool.close()
+            try {
+                # A stopping error can leave other workers unprocessed. Replay what they wrote before closing the pool.
+                foreach ($worker in $runspaces) {
+                    if ($worker.Runspace) {
+                        Write-WorkerDiagnostics -Worker $worker
+                    }
+                }
+            } finally {
+                #Close the runspace pool, unless we specified no close on timeout and something timed out
+                if ( ($timedOutTasks -eq $false) -or ( ($timedOutTasks -eq $true) -and ($noCloseOnTimeout -eq $false) ) ) {
+                    Write-Verbose "Closing the runspace pool"
+                    $runspacepool.close()
+                }
+                #collect garbage
+                [gc]::Collect()
             }
-            #collect garbage
-            [gc]::Collect()
         }
         [System.Management.Automation.Runspaces.Runspace]::DefaultRunspace = $defaultrunspace
     }

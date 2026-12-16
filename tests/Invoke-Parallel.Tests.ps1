@@ -92,12 +92,21 @@ Describe $CommandName -Tag IntegrationTests {
             $commandPath = (Resolve-Path -LiteralPath $commandPath).ProviderPath.Replace("'", "''")
             $consoleScript = @"
 . '$commandPath'
-1..2 | Invoke-Parallel -Throttle 2 -ScriptBlock {
+`$workerScript = {
     Write-Verbose "Worker `$_ verbose" -Verbose
     Microsoft.PowerShell.Utility\Write-Information "Worker `$_ visible information" -InformationAction Continue
     Write-Information "Worker `$_ silent information" -InformationAction SilentlyContinue
     Write-Host "Worker `$_ host message"
 }
+1..2 | Invoke-Parallel -Throttle 2 -ScriptBlock `$workerScript
+3..4 | Invoke-Parallel -Throttle 2 -ScriptBlock `$workerScript -InformationAction Continue
+`$workerWarnings = {
+    Write-Warning "Worker `$_ ordinary warning"
+    Write-Warning "Worker `$_ explicitly enabled warning" -WarningAction Continue
+    "Worker `$_ result"
+}
+5 | Invoke-Parallel -ScriptBlock `$workerWarnings -WarningAction SilentlyContinue 3>&1
+6 | Invoke-Parallel -ScriptBlock `$workerWarnings -WarningAction Ignore 3>&1
 "@
             $encodedScript = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($consoleScript))
             $executableName = if ($PSVersionTable.PSEdition -eq "Desktop") { "powershell.exe" } else { "pwsh" }
@@ -108,12 +117,21 @@ Describe $CommandName -Tag IntegrationTests {
 
         It "shows worker-enabled diagnostics once and keeps silent information off the console" {
             $consoleExitCode | Should -Be 0
-            foreach ($worker in 1..2) {
+            foreach ($worker in 1..4) {
                 [regex]::Matches($consoleOutput, "Worker $worker verbose").Count | Should -Be 1
                 [regex]::Matches($consoleOutput, "Worker $worker visible information").Count | Should -Be 1
                 [regex]::Matches($consoleOutput, "Worker $worker host message").Count | Should -Be 1
             }
-            $consoleOutput | Should -Not -Match "silent information"
+            [regex]::Matches($consoleOutput, "silent information").Count | Should -Be 0
+        }
+
+        It "suppresses ordinary worker warnings when the caller opts out" {
+            $consoleExitCode | Should -Be 0
+            foreach ($worker in 5..6) {
+                [regex]::Matches($consoleOutput, "Worker $worker explicitly enabled warning").Count | Should -Be 1
+                [regex]::Matches($consoleOutput, "Worker $worker result").Count | Should -Be 1
+            }
+            [regex]::Matches($consoleOutput, "ordinary warning").Count | Should -Be 0
         }
     }
 
@@ -161,6 +179,63 @@ Describe $CommandName -Tag IntegrationTests {
             $information = $strictShell.Streams.Information | Where-Object MessageData -eq "Information before failure"
             @($information).Count | Should -Be 1
             $information.Tags | Should -Contain "Worker"
+        }
+    }
+
+    Context "When one worker stops the caller while a sibling is active" {
+        BeforeAll {
+            $commandPath = Join-Path -Path $PSScriptRoot -ChildPath "../private/functions/flowcontrol/Invoke-Parallel.ps1"
+            $runSiblings = {
+                param($commandPath)
+                . $commandPath
+
+                $siblingReady = New-Object System.Threading.ManualResetEventSlim
+                $job = Start-Job -ScriptBlock { Start-Sleep -Seconds 15 }
+                try {
+                    $splatParallel = @{
+                        ErrorAction = "Stop"
+                        Throttle    = 2
+                        Parameter   = @{ Ready = $siblingReady; Job = $job }
+                        ScriptBlock = {
+                            if ($PSItem -eq 1) {
+                                if (-not $Parameter.Ready.Wait(10000)) {
+                                    throw "Sibling did not issue diagnostics"
+                                }
+                                Write-Error "Stopping worker error"
+                            } else {
+                                Write-Warning "Sibling warning"
+                                Write-Verbose "Sibling verbose" -Verbose
+                                Write-Information "Sibling information" -Tags "Sibling"
+                                $Parameter.Ready.Set()
+                                $null = Wait-Job -Job $Parameter.Job
+                            }
+                        }
+                    }
+                    1..2 | Invoke-Parallel @splatParallel
+                } catch {
+                    $PSItem.Exception.Message
+                } finally {
+                    Remove-Job -Job $job -Force
+                    $siblingReady.Dispose()
+                }
+            }
+            $siblingShell = [powershell]::Create()
+            $null = $siblingShell.AddScript($runSiblings).AddArgument($commandPath)
+        }
+
+        AfterAll {
+            $siblingShell.Dispose()
+        }
+
+        It "preserves the first error and forwards diagnostics from the sibling exactly once" {
+            $result = $siblingShell.Invoke()
+            @($result).Count | Should -Be 1
+            $result[0] | Should -Be "Stopping worker error"
+            $siblingShell.Streams.Warning.Message | Should -Be "Sibling warning"
+            @($siblingShell.Streams.Verbose | Where-Object Message -eq "Sibling verbose").Count | Should -Be 1
+            $information = $siblingShell.Streams.Information | Where-Object MessageData -eq "Sibling information"
+            @($information).Count | Should -Be 1
+            $information.Tags | Should -Contain "Sibling"
         }
     }
 
