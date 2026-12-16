@@ -224,8 +224,12 @@ Describe "Fleet secret transport" -Tag UnitTests {
             $code = 200
             if ($Uri -like "*/keys/github-repo-hook*") {
                 $fixture.stage = "key"
-                $fixture.key = ($Body | ConvertFrom-Json).value
-                $data = @{ value = $fixture.key }
+                $keyInfo = ($Body | ConvertFrom-Json).properties
+                if (-not $keyInfo -or $keyInfo.name -ne "github-repo-hook" -or -not $keyInfo.value) {
+                    return @{ StatusCode = 400; Content = "{}" }
+                }
+                $fixture.key = $keyInfo.value
+                $data = @{ properties = @{ value = $fixture.key } }
             } elseif ($Uri -like "*/restart*") {
                 $fixture.stage = "restart"
                 $fixture.restarted = $true

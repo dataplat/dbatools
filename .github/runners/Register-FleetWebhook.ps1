@@ -70,10 +70,13 @@ try {
             Fleet  = $target
             Path   = "$function/keys/$keyName$api"
             Method = "Put"
-            Body   = @{ name = $keyName; value = $key }
+            Body   = @{ properties = @{ name = $keyName; value = $key } }
         }
         $stored = Invoke-FleetRequest @splatKey
-        if (-not $stored.value) {
+        if ($stored.properties) {
+            $stored = $stored.properties
+        }
+        if ($stored.value -cne $key) {
             throw "Key write was not confirmed"
         }
         $key = $stored.value
