@@ -25,6 +25,10 @@ Describe $CommandName {
         }
         Copy-Item -LiteralPath "$root/dbatools.psm1" -Destination $repo
         $null = New-Item -Path "$repo/.claude/hooks" -ItemType Directory -Force
+        foreach ($folder in @(".github/workflows", ".github/scripts", ".vscode")) {
+            $null = New-Item -Path "$repo/$folder" -ItemType Directory -Force
+        }
+        Copy-Item -LiteralPath "$root/.github/workflows/azure-migration-tests.yml" -Destination "$repo/.github/workflows"
         $fleet = Join-Path $repo ".github/runners"
         $null = New-Item -Path $fleet -ItemType Directory -Force
         foreach ($item in @("controller", "tests", "image-scripts", "runner-policy.ps1", "janitor-runbook.ps1", "azure-test-matrix.ps1", "bootstrap-runner.ps1")) {
@@ -54,6 +58,52 @@ Describe $CommandName {
             }
             $matrix = New-AzureTestMatrix @splatPlan
             $matrix | ConvertTo-Json -Depth 5 -Compress | ConvertFrom-Json
+        }
+
+        # A PR branch with two pushes and the merge commit that GitHub plans from.
+        # Returns the planner arguments with the first push as the tested head.
+        function Get-PushedChange {
+            param([string[]]$First, [string[]]$Second, [string[]]$Development)
+            $base = git -C $repo rev-parse HEAD
+            $branch = "push-$([guid]::NewGuid().ToString("N"))"
+            git -C $repo checkout -q -b $branch
+            foreach ($path in $First) {
+                Add-Content -LiteralPath (Join-Path $repo $path) -Value " "
+            }
+            git -C $repo add --all
+            git -C $repo commit -q -m "First push"
+            $tested = git -C $repo rev-parse HEAD
+            git -C $repo checkout -q --detach $base
+            if ($Development) {
+                foreach ($path in $Development) {
+                    Add-Content -LiteralPath (Join-Path $repo $path) -Value " "
+                }
+                git -C $repo add --all
+                git -C $repo commit -q -m "Development moves on"
+                $base = git -C $repo rev-parse HEAD
+                git -C $repo checkout -q $branch
+                git -C $repo merge -q --no-edit $base
+            } else {
+                git -C $repo checkout -q $branch
+            }
+            foreach ($path in $Second) {
+                Add-Content -LiteralPath (Join-Path $repo $path) -Value " "
+            }
+            git -C $repo add --all
+            if ($Second) {
+                git -C $repo commit -q -m "Second push"
+            }
+            git -C $repo checkout -q --detach $base
+            git -C $repo merge -q --no-edit --no-ff $branch
+            if ($LASTEXITCODE) {
+                throw "Could not build the merge commit."
+            }
+            @{
+                ModuleBase = $repo
+                BaseSha    = git -C $repo rev-parse "HEAD^1"
+                HeadSha    = git -C $repo rev-parse HEAD
+                TestedSha  = $tested
+            }
         }
     }
 
@@ -399,6 +449,7 @@ Describe $CommandName {
     It "leaves fleet provisioning to the fleet suite while retaining the module checks" {
         $paths = @(
             ".github/runners/Copy-FleetSecret.ps1"
+            ".github/runners/Get-AzureEnvironmentChoice.ps1"
             ".github/runners/Register-FleetWebhook.ps1"
             ".github/runners/azure-environments.json"
             ".github/runners/build-modern-image.ps1"
@@ -430,14 +481,72 @@ Describe $CommandName {
         $files | Should -Not -Contain "Get-DbaComputerCertificate.Tests.ps1"
     }
 
-    It "runs only the general module check for a Claude hook and its documentation" {
+    It "runs only the general module check for a PowerShell hook of Claude and its documentation" {
         $paths = @(
-            ".claude/hooks/stop-codex-review.sh"
+            ".claude/hooks/validate-style.ps1"
             ".claude/hooks/README.md"
         )
         $matrix = Get-PlanForChange -Paths $paths
         $matrix.include.Count | Should -Be 1
         $matrix.include[0].scenario | Should -Be "default"
+        $matrix.include[0].files | Should -Be "dbatools.Tests.ps1"
+    }
+
+    It "requests no worker for a Claude hook that the style check does not scan" {
+        $paths = @(
+            ".claude/hooks/stop-codex-review.sh"
+            ".claude/hooks/README.md"
+        )
+        $matrix = Get-PlanForChange -Paths $paths
+        $matrix.include.Count | Should -Be 0
+    }
+
+    It "requests no worker for <Unread>" -ForEach @(
+        @{ Unread = ".github/workflows/azure-migration-tests.yml" }
+        @{ Unread = ".github/workflows/ci-azure-supersede.yml" }
+        @{ Unread = ".github/scripts/Build-MinioCiImage.sh" }
+        @{ Unread = ".github/dependabot.yml" }
+        @{ Unread = ".github/runners/azure-environments.json" }
+        @{ Unread = ".vscode/settings.json" }
+        @{ Unread = ".gitignore" }
+    ) {
+        $matrix = Get-PlanForChange -Paths $Unread
+        $matrix.include.Count | Should -Be 0
+    }
+
+    It "requests no worker for a deleted workflow" {
+        $base = git -C $repo rev-parse HEAD
+        git -C $repo rm -q .github/workflows/azure-migration-tests.yml
+        $LASTEXITCODE | Should -Be 0
+        git -C $repo commit -qm "Remove a workflow"
+        $LASTEXITCODE | Should -Be 0
+        $splatPlan = @{
+            ModuleBase = $repo
+            BaseSha    = $base
+            HeadSha    = git -C $repo rev-parse HEAD
+        }
+        $matrix = New-AzureTestMatrix @splatPlan
+        @($matrix.include).Count | Should -Be 0
+    }
+
+    It "keeps the selection of the other files when a workflow changes with them" {
+        $paths = @(
+            ".github/workflows/azure-migration-tests.yml"
+            ".github/scripts/Build-MinioCiImage.sh"
+            "tests/Get-DbaAgentJob.Tests.ps1"
+        )
+        $matrix = Get-PlanForChange -Paths $paths
+        $matrix.include.Count | Should -Be 1
+        $matrix.include[0].files -split "\|" | Sort-Object | Should -Be @("dbatools.Tests.ps1", "Get-DbaAgentJob.Tests.ps1")
+    }
+
+    It "runs only the general module check for a PowerShell script of another suite" {
+        $paths = @(
+            ".github/scripts/gh-actions.ps1"
+            ".github/workflows/integration-tests.yml"
+        )
+        $matrix = Get-PlanForChange -Paths $paths
+        $matrix.include.Count | Should -Be 1
         $matrix.include[0].files | Should -Be "dbatools.Tests.ps1"
     }
 
@@ -463,6 +572,10 @@ Describe $CommandName {
             @{ SharedPath = ".github/runners/image-scripts/step1-tools.ps1" }
             @{ SharedPath = ".github/runners/tests/helper.ps1" }
             @{ SharedPath = ".github/runners/unknown.ps1" }
+            @{ SharedPath = ".github/workflows/ci-azure.yml" }
+            @{ SharedPath = ".github/scripts/install-dbatools-library.ps1" }
+            @{ SharedPath = ".github/dbatools-library-version.json" }
+            @{ SharedPath = ".github/unknown.json" }
         )
     }
 
@@ -613,5 +726,54 @@ Describe $CommandName {
         $files | Should -Contain "ConvertTo-DbaTimeline.Tests.ps1"
         $files | Should -Contain "dbatools.Tests.ps1"
         $matrix.include.Count | Should -BeLessThan 10
+    }
+
+    It "requests no worker when the push after a passed head only changes another workflow" {
+        $splatPush = @{
+            First  = "tests/Get-DbaAgentJob.Tests.ps1"
+            Second = ".github/workflows/azure-migration-tests.yml", ".github/scripts/Build-MinioCiImage.sh"
+        }
+        $splatPlan = Get-PushedChange @splatPush
+        $matrix = New-AzureTestMatrix @splatPlan
+        @($matrix.include).Count | Should -Be 0
+
+        # Without a passed head the same merge commit plans the whole PR.
+        $splatPlan.Remove("TestedSha")
+        $matrix = New-AzureTestMatrix @splatPlan
+        @($matrix.include).Count | Should -Be 1
+        $matrix.include[0].files -split "\|" | Sort-Object | Should -Be @("dbatools.Tests.ps1", "Get-DbaAgentJob.Tests.ps1")
+    }
+
+    It "plans the whole PR when the push after a passed head changes <Second>" -ForEach @(
+        @{ Second = "tests/New-DbaAgentJob.Tests.ps1" }
+        @{ Second = ".github/scripts/gh-actions.ps1" }
+    ) {
+        $splatPlan = Get-PushedChange -First "tests/Get-DbaAgentJob.Tests.ps1" -Second $Second
+        $matrix = New-AzureTestMatrix @splatPlan
+        $files = $matrix.include.files -split "\|"
+        $files | Should -Contain "Get-DbaAgentJob.Tests.ps1"
+        $files | Should -Contain "dbatools.Tests.ps1"
+    }
+
+    It "does not count the files that the branch took in from development" {
+        $splatPush = @{
+            First       = "tests/Get-DbaAgentJob.Tests.ps1"
+            Development = "tests/appveyor.common.ps1", "public/Get-DbaBuild.ps1"
+        }
+        $splatPlan = Get-PushedChange @splatPush
+        $matrix = New-AzureTestMatrix @splatPlan
+        @($matrix.include).Count | Should -Be 0
+    }
+
+    It "plans the whole PR and returns a successful native status when the passed head is <Reason>" -ForEach @(
+        @{ Reason = "unavailable"; Sha = "0" * 40 }
+        @{ Reason = "no commit id"; Sha = "--output=passed" }
+    ) {
+        $splatPlan = Get-PushedChange -First "tests/Get-DbaAgentJob.Tests.ps1" -Second ".vscode/settings.json"
+        $splatPlan.TestedSha = $Sha
+        $matrix = New-AzureTestMatrix @splatPlan 2>$null 3>$null
+        $LASTEXITCODE | Should -Be 0
+        @($matrix.include).Count | Should -Be 1
+        Test-Path -LiteralPath "$repo/passed" | Should -BeFalse
     }
 }

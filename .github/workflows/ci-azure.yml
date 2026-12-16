@@ -92,6 +92,7 @@ jobs:
     outputs:
       runner-label: ${{ steps.fleet.outputs.runner-label }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      jobs: ${{ steps.plan.outputs.jobs }}
       run-ci: ${{ steps.policy.outputs.run-ci }}
     steps:
       - name: Check whether this run needs Azure workers
@@ -102,6 +103,8 @@ jobs:
           CI_POOL_USER: ${{ inputs.pool_user }}
           CI_PR: ${{ github.event.pull_request.number }}
           CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          CI_ACTION: ${{ github.event.action }}
+          CI_BEFORE: ${{ github.event.before }}
           CI_MESSAGE: ${{ github.event.head_commit.message || github.event.pull_request.title || inputs.message }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -170,7 +173,30 @@ jobs:
               echo "::warning::Could not look for a newer run, so this one runs the suite."
             fi
           fi
+          # A push to a PR that touches nothing a test reads (another workflow, a script
+          # of another suite, a merge of development) cannot change the result of the
+          # head before it. Name that head for the planner, but only when this workflow
+          # finished green for it: a failed, cancelled or missing run is no result, and
+          # the planner then plans the whole PR. A run that skipped its tests this way is
+          # green as well, and it stands for the tested head before it. A re-run is
+          # deliberate and plans the whole PR.
+          tested_sha=""
+          if [ "$CI_EVENT" = "pull_request" ] && [ "$GITHUB_RUN_ATTEMPT" = "1" ] && [ "$CI_ACTION" = "synchronize" ] && [[ "$CI_BEFORE" =~ ^[0-9a-f]{40}$ ]]; then
+            if passed=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci-azure.yml/runs" \
+              -f event=pull_request -f head_sha="$CI_BEFORE" -f per_page=50 \
+              --jq '[.workflow_runs[] | select(.event == "pull_request" and .head_sha == env.CI_BEFORE)]
+                | max_by(.run_number)
+                | select(.status == "completed" and .conclusion == "success")
+                | .head_sha // empty'); then
+              if [ "$passed" = "$CI_BEFORE" ]; then
+                tested_sha="$CI_BEFORE"
+              fi
+            else
+              echo "::warning::Could not look for the run of the previous head, so this one plans the whole PR."
+            fi
+          fi
           echo "run-ci=$run_ci" >> "$GITHUB_OUTPUT"
+          echo "tested-sha=$tested_sha" >> "$GITHUB_OUTPUT"
 
       - name: Choose the Azure runner fleet
         id: fleet
@@ -246,6 +272,9 @@ jobs:
       - name: Select tests before requesting Azure runners
         if: steps.policy.outputs.run-ci == 'true'
         id: plan
+        env:
+          CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          CI_TESTED_SHA: ${{ steps.policy.outputs.tested-sha }}
         shell: pwsh
         run: |
           . ./.github/runners/azure-test-matrix.ps1
@@ -255,6 +284,20 @@ jobs:
               $splatPlan.BaseSha = git rev-parse --verify "HEAD^1"
               if ($LASTEXITCODE) { throw "Cannot identify the PR base." }
               $splatPlan.HeadSha = $env:DBATOOLS_BUILD_SHA
+              if ($env:CI_TESTED_SHA) {
+                  # The checkout holds the merge commit and its parents only. Without the
+                  # tested head the planner has nothing to compare and plans the whole PR.
+                  $head = git rev-parse --verify --quiet "HEAD^2"
+                  if ($head -eq $env:CI_PR_HEAD) {
+                      git fetch --quiet --depth=1 origin $env:CI_TESTED_SHA
+                  }
+                  if ($head -eq $env:CI_PR_HEAD -and -not $LASTEXITCODE) {
+                      $splatPlan.TestedSha = $env:CI_TESTED_SHA
+                  } else {
+                      Write-Host "::warning::Could not fetch the previous head, so this run plans the whole PR."
+                  }
+                  $global:LASTEXITCODE = 0
+              }
           } elseif ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch" -and $env:DBATOOLS_COMMIT_MESSAGE -match "\(do [^)]+\)") {
               # Only explicit dispatch filters still need the module on the worker.
               $splatPlan.UseCommitMessage = $true
@@ -262,11 +305,13 @@ jobs:
           $matrix = New-AzureTestMatrix @splatPlan
           $json = $matrix | ConvertTo-Json -Depth 5 -Compress
           "matrix=$json" >> $env:GITHUB_OUTPUT
+          # A change that no test reads plans no job, and an empty matrix is an error.
+          "jobs=$(@($matrix.include).Count)" >> $env:GITHUB_OUTPUT
 
   test:
     name: test (${{ matrix.label }})
     needs: authorize
-    if: needs.authorize.outputs.run-ci == 'true'
+    if: needs.authorize.outputs.run-ci == 'true' && needs.authorize.outputs.jobs != '0'
     runs-on:
       - self-hosted
       - ${{ needs.authorize.outputs.runner-label || 'dbatools-modern' }}

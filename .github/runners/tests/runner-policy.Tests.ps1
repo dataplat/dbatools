@@ -1250,6 +1250,30 @@ Describe "Runner workflow policy wiring" {
         $script:CiWorkflow | Should -Match ([regex]::Escape('select(.status != "completed")'))
     }
 
+    It "names a previous PR head for the planner only when its latest run finished green" {
+        # A failed or cancelled run is no result. Trusting it would let a push that only
+        # touches a workflow turn a red PR green without running a single test.
+        $script:CiWorkflow | Should -Match "\`$CI_ACTION`" = `"synchronize`" \] && \[\[ `"\`$CI_BEFORE`" =~ \^\[0-9a-f\]\{40\}\`$ \]\]"
+        $script:CiWorkflow | Should -Match "max_by\(\.run_number\)\s+\| select\(\.status == `"completed`" and \.conclusion == `"success`"\)"
+        # The name starts empty and has one assignment, inside the comparison with the
+        # head that the lookup returned. The exported value is that variable.
+        $guarded = "(?s)tested_sha=`"`"\r?\n.*if \[ `"\`$passed`" = `"\`$CI_BEFORE`" \]; then\s+tested_sha=`"\`$CI_BEFORE`"\s+fi\r?\n"
+        $script:CiWorkflow | Should -Match $guarded
+        [regex]::Matches($script:CiWorkflow, "(?m)^\s*tested_sha=").Count | Should -Be 2
+        $exported = [regex]::Matches($script:CiWorkflow, "tested-sha=[^`"\r\n]*")
+        $exported.Count | Should -Be 1
+        $exported[0].Value | Should -Be "tested-sha=`$tested_sha"
+        $script:CiWorkflow | Should -Match "echo `"tested-sha=\`$tested_sha`" >> `"\`$GITHUB_OUTPUT`""
+        $script:CiWorkflow | Should -Match "CI_TESTED_SHA: \`$\{\{ steps\.policy\.outputs\.tested-sha \}\}"
+    }
+
+    It "starts no test job for an empty plan" {
+        # \x27 is the single quote of the workflow expression.
+        $script:CiWorkflow | Should -Match "(?m)^\s+if: needs\.authorize\.outputs\.run-ci == \x27true\x27 && needs\.authorize\.outputs\.jobs != \x270\x27\r?$"
+        $script:CiWorkflow | Should -Match "(?m)^\s+jobs: \`$\{\{ steps\.plan\.outputs\.jobs \}\}\r?$"
+        $script:CiWorkflow | Should -Match "`"jobs=\`$\(@\(\`$matrix\.include\)\.Count\)`" >> \`$env:GITHUB_OUTPUT"
+    }
+
     It "defines all four pool labels" {
         foreach ($pool in @("potatoqualitee", "andreasjordan", "niphlod", "community")) {
             $script:CiWorkflow | Should -Match ([regex]::Escape("'$pool'"))

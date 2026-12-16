@@ -132,17 +132,36 @@ limited to the PR while using the merged checkout to discover new callers.
 The PR title does not narrow coverage.
 
 The Windows runner fleet workflow covers controller, runner policy, janitor,
-fleet tests and the provisioning tools listed in `Get-AzureRelatedTest`.
-For those files and for additions and edits
-under `.claude/`, the Azure matrix keeps one worker running `dbatools.Tests.ps1`.
-That check scans PowerShell files for byte order marks and tabs.
+fleet tests and the provisioning tools listed in `Get-AzureUnreadScope`.
+The same function lists what no Azure job reads at all: the other workflows,
+the scripts and images of the other suites under `.github/scripts/` and
+`.github/docker/`, `.claude/`, editor and repository settings.
+For a PowerShell file among all of these, the Azure matrix keeps one worker
+running `dbatools.Tests.ps1`.
+That check scans PowerShell files for byte order marks, tabs and trailing spaces.
+Any other file among them selects nothing, whether it is added, edited or,
+outside the fleet, deleted.
 A mixed PR also runs the tests selected by its other files.
+A PR that changes nothing else plans no job: `authorize` ends green with a
+notice and `test` is skipped, so no VM starts.
+`ci-azure.yml`, `install-dbatools-library.ps1` and the library pin reach the
+worker and keep the full suite, like every path under `.github/` that the
+function does not list.
 The image build driver is a provisioning tool. The scripts it installs, the
 bootstrap and the matrix planner still run all scenarios. Deletions and renames
 also keep the full suite, even for fleet files. Unmapped shared changes, unknown
 sources and unavailable diffs retain full coverage. Check the hosted planning
 log for the path or command that caused a fallback.
 Dynamic invocation can escape static caller discovery.
+
+A later push to the same PR plans no job either when it touches nothing that
+a test reads and the head before it finished this workflow green. The policy
+step finds that run through the `before` commit of the `synchronize` event,
+and the planner compares it with the new head. Only files of the PR diff
+count, so a merge of development into the branch is no change. A failed,
+cancelled or missing run, a re-run and a head that cannot be fetched all plan
+the whole PR. A push that touches one file that counts also plans the whole
+PR, not only that file.
 
 Only nonempty scenarios request VMs on a planned run. The planner uses
 `Get-TestsForScenario` from `tests/appveyor.common.ps1` and the instance markers
