@@ -84,6 +84,28 @@ Describe "Fleet environments" -Tag UnitTests {
         $passwordCount | Should -Be 2
     }
 
+    It "recognizes the Automation schedule service's top-level NotFound only on an optional read" {
+        . "$script:root/fleet-request.ps1"
+        function az {
+            $global:LASTEXITCODE = 0
+            [guid]::NewGuid().ToString()
+        }
+        $reply = @{ StatusCode = 404; Content = "{""code"":""NotFound""}" }
+        function Invoke-WebRequest { $reply }
+        $splatSchedule = @{
+            Fleet = Get-FleetEnvironment -Name msdn
+            Path  = "Microsoft.Automation/automationAccounts/dbatools-ci-janitor/schedules/every-1-hours?api-version=2024-10-23"
+        }
+        Invoke-FleetRequest @splatSchedule -AllowMissing | Should -BeNullOrEmpty
+        { Invoke-FleetRequest @splatSchedule } | Should -Throw "*HTTP 404*"
+        { Invoke-FleetRequest @splatSchedule -Vault -AllowMissing } | Should -Throw "*HTTP 404*"
+        $reply.Content = "{""code"":""AccessDenied""}"
+        { Invoke-FleetRequest @splatSchedule -AllowMissing } | Should -Throw "*HTTP 404*"
+        $reply.StatusCode = 403
+        $reply.Content = "{""code"":""NotFound""}"
+        { Invoke-FleetRequest @splatSchedule -AllowMissing } | Should -Throw "*HTTP 403*"
+    }
+
     It "routes the MSDN budget to Owners with no email address under SkipVmss" {
         $fixture = @{ bodies = @(); budgetStatus = 200 }
         function az {
