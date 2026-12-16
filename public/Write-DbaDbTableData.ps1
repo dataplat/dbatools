@@ -146,7 +146,7 @@ function Write-DbaDbTableData {
 
     .EXAMPLE
         PS C:\> $passwd = (Get-Credential NoUsernameNeeded).Password
-        PS C:\> $AzureCredential = New-Object System.Management.Automation.PSCredential("AzureAccount"),$passwd)
+        PS C:\> $AzureCredential = New-Object System.Management.Automation.PSCredential("AzureAccount", $passwd)
         PS C:\> $DataTable = Import-Csv C:\temp\customers.csv
         PS C:\> Write-DbaDbTableData -SqlInstance AzureDB.database.windows.net -InputObject $DataTable -Database mydb -Table customers -KeepNulls -SqlCredential $AzureCredential -BulkCopyTimeOut 300
 
