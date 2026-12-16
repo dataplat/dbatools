@@ -9,7 +9,7 @@ function Invoke-Parallel {
             Note that each runspace will not have access to variables and commands loaded in your session or in other runspaces by default.
             This behaviour can be changed with parameters.
 
-            Worker warnings, verbose messages and information records are forwarded when each worker finishes.
+            Worker warnings, verbose messages and information records are forwarded when each worker finishes or times out.
             Only the overall progress bar is displayed.
 
     .PARAMETER ScriptFile
@@ -294,64 +294,65 @@ function Invoke-Parallel {
                     $log.Runtime = "$runMin minutes"
 
                     #If runspace completed, end invoke, dispose, recycle, counter++
-                    If ($runspace.Runspace.isCompleted) {
-
-                        $script:completedCount++
-
-                        $streams = $runspace.powershell.Streams
-                        #check if there were errors
-                        if ($streams.Error.Count -gt 0) {
-                            #set the logging info and move the file to completed
-                            $log.status = "CompletedWithErrors"
-                            Write-Verbose ($log | ConvertTo-Csv @splatLogCsv)[1]
-                            foreach ($ErrorRecord in $streams.Error) {
-                                Write-Error -ErrorRecord $ErrorRecord
-                            }
-                        } else {
-                            #add logging details and cleanup
-                            $log.status = "Completed"
-                            Write-Verbose ($log | ConvertTo-Csv @splatLogCsv)[1]
-                        }
-
-                        #everything is logged, clean up the runspace
-                        try {
-                            $runspace.powershell.EndInvoke($runspace.Runspace)
-                        } finally {
-                            $runspace.powershell.Dispose()
-                            $runspace.Runspace = $null
-                            $runspace.powershell = $null
-
-                            # EndInvoke can throw after the worker has already written diagnostics.
-                            foreach ($record in $streams.Warning) {
-                                Write-Warning -Message $record.Message
-                            }
-                            foreach ($record in $streams.Verbose) {
-                                Write-Verbose -Message $record.Message
-                            }
-                            if ($PSVersionTable.PSVersion.Major -ge 5) {
-                                foreach ($record in $streams.Information) {
-                                    $PSCmdlet.WriteInformation($record)
-                                }
-                            }
-                        }
-                    }
+                    $workerCompleted = $runspace.Runspace.IsCompleted
                     #If runtime exceeds max, dispose the runspace
-                    ElseIf ( $runspaceTimeout -ne 0 -and $runtime.totalseconds -gt $runspaceTimeout) {
+                    $workerTimedOut = -not $workerCompleted -and $RunspaceTimeout -ne 0 -and $runtime.TotalSeconds -gt $RunspaceTimeout
+                    if ($workerCompleted -or $workerTimedOut) {
                         $script:completedCount++
-                        $timedOutTasks = $true
+                        $streams = $runspace.powershell.Streams
 
-                        #add logging details and cleanup
-                        $log.status = "TimedOut"
-                        Write-Verbose ($log | ConvertTo-Csv @splatLogCsv)[1]
-                        Write-Error "Runspace timed out at $($runtime.totalseconds) seconds for the object:`n$($runspace.object | Out-String)"
+                        try {
+                            if ($workerTimedOut) {
+                                $timedOutTasks = $true
 
-                        #Depending on how it hangs, we could still get stuck here as dispose calls a synchronous method on the powershell instance
-                        if (!$noCloseOnTimeout) { $runspace.powershell.dispose() }
-                        $runspace.Runspace = $null
-                        $runspace.powershell = $null
-                        $completedCount++
+                                #add logging details and cleanup
+                                $log.status = "TimedOut"
+                                Write-Verbose ($log | ConvertTo-Csv @splatLogCsv)[1]
+                                Write-Error "Runspace timed out at $($runtime.totalseconds) seconds for the object:`n$($runspace.object | Out-String)"
+                            } else {
+                                #check if there were errors
+                                if ($streams.Error.Count -gt 0) {
+                                    #set the logging info and move the file to completed
+                                    $log.status = "CompletedWithErrors"
+                                    Write-Verbose ($log | ConvertTo-Csv @splatLogCsv)[1]
+                                    foreach ($ErrorRecord in $streams.Error) {
+                                        Write-Error -ErrorRecord $ErrorRecord
+                                    }
+                                } else {
+                                    #add logging details and cleanup
+                                    $log.status = "Completed"
+                                    Write-Verbose ($log | ConvertTo-Csv @splatLogCsv)[1]
+                                }
+
+                                #everything is logged, clean up the runspace
+                                $runspace.powershell.EndInvoke($runspace.Runspace)
+                            }
+                        } finally {
+                            # EndInvoke can throw after the worker has already written diagnostics.
+                            # ErrorAction Stop can also stop error replay or timeout reporting.
+                            # Forward diagnostics before disposal, which can block for a timed-out worker.
+                            try {
+                                foreach ($record in $streams.Warning) {
+                                    Write-Warning -Message $record.Message
+                                }
+                                foreach ($record in $streams.Verbose) {
+                                    Write-Verbose -Message $record.Message
+                                }
+                                if ($PSVersionTable.PSVersion.Major -ge 5) {
+                                    foreach ($record in $streams.Information) {
+                                        $PSCmdlet.WriteInformation($record)
+                                    }
+                                }
+                            } finally {
+                                #Depending on how it hangs, we could still get stuck here as dispose calls a synchronous method on the powershell instance
+                                if (-not $workerTimedOut -or -not $NoCloseOnTimeout) {
+                                    $runspace.powershell.Dispose()
+                                }
+                                $runspace.Runspace = $null
+                                $runspace.powershell = $null
+                            }
+                        }
                     }
-
                     #If runspace isn't null set more to true
                     ElseIf ($runspace.Runspace -ne $null ) {
                         $log = $null

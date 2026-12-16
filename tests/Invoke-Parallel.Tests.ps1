@@ -85,4 +85,95 @@ Describe $CommandName -Tag IntegrationTests {
             $apiShell.Streams.Progress.Activity | Should -Not -Contain "Worker progress"
         }
     }
+
+    Context "When a worker error stops the caller" {
+        BeforeAll {
+            $commandPath = Join-Path -Path $PSScriptRoot -ChildPath "../private/functions/flowcontrol/Invoke-Parallel.ps1"
+            $runStrict = {
+                param($commandPath)
+                . $commandPath
+
+                $splatStrict = @{
+                    ErrorAction = "Stop"
+                    Verbose     = $true
+                    ScriptBlock = {
+                        $jobResult = Start-Job -ScriptBlock { "Job output" } | Receive-Job -Wait -AutoRemoveJob
+                        Write-Warning "Worker received $jobResult"
+                        Write-Verbose "Verbose before failure"
+                        Write-Information "Information before failure" -Tags "Worker"
+                        Write-Error "First worker error"
+                        throw "Later worker failure"
+                    }
+                }
+                try {
+                    1 | Invoke-Parallel @splatStrict
+                    "Caller continued"
+                } catch {
+                    $PSItem.Exception.Message
+                }
+            }
+            $strictShell = [powershell]::Create()
+            $null = $strictShell.AddScript($runStrict).AddArgument($commandPath)
+        }
+
+        AfterAll {
+            $strictShell.Dispose()
+        }
+
+        It "preserves the first stopping error and forwards diagnostics issued before it" {
+            $strictResult = $strictShell.Invoke()
+            @($strictResult).Count | Should -Be 1
+            $strictResult[0] | Should -Be "First worker error"
+            $strictShell.Streams.Warning.Message | Should -Be "Worker received Job output"
+            $strictShell.Streams.Verbose.Message | Should -Contain "Verbose before failure"
+            $information = $strictShell.Streams.Information | Where-Object MessageData -eq "Information before failure"
+            @($information).Count | Should -Be 1
+            $information.Tags | Should -Contain "Worker"
+        }
+    }
+
+    Context "When a worker times out waiting for a background job" {
+        BeforeAll {
+            $commandPath = Join-Path -Path $PSScriptRoot -ChildPath "../private/functions/flowcontrol/Invoke-Parallel.ps1"
+            $runTimeout = {
+                param($commandPath)
+                . $commandPath
+
+                $backgroundJob = Start-Job -ScriptBlock { Start-Sleep -Seconds 30 }
+                try {
+                    $splatTimeout = @{
+                        RunspaceTimeout = 4
+                        Parameter       = $backgroundJob
+                        Verbose         = $true
+                        ScriptBlock     = {
+                            Write-Warning "Worker waiting for its job"
+                            Write-Verbose "Verbose before timeout"
+                            Write-Information "Information before timeout" -Tags "Worker"
+                            $null = Wait-Job -Job $Parameter
+                        }
+                    }
+                    1 | Invoke-Parallel @splatTimeout
+                } finally {
+                    Remove-Job -Job $backgroundJob -Force
+                }
+            }
+            $timeoutShell = [powershell]::Create()
+            $null = $timeoutShell.AddScript($runTimeout).AddArgument($commandPath)
+        }
+
+        AfterAll {
+            $timeoutShell.Dispose()
+        }
+
+        It "reports the timeout and forwards diagnostics already issued by the worker" {
+            $null = $timeoutShell.Invoke()
+            @($timeoutShell.Streams.Error).Count | Should -Be 1
+            $timeoutShell.Streams.Error[0].Exception.Message | Should -BeLike "Runspace timed out*"
+            $timeoutShell.Streams.Warning.Message | Should -Be "Worker waiting for its job"
+            $timeoutShell.Streams.Verbose.Message | Should -Contain "Verbose before timeout"
+            $information = $timeoutShell.Streams.Information | Where-Object MessageData -eq "Information before timeout"
+            @($information).Count | Should -Be 1
+            $information.Tags | Should -Contain "Worker"
+        }
+    }
 }
