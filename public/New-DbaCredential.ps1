@@ -89,7 +89,7 @@ function New-DbaCredential {
     .EXAMPLE
         PS C:\> New-DbaCredential -SqlInstance Server1 -Name MyCredential -Identity "ad\user" -SecurePassword (Get-Credential NoUsernameNeeded).Password
 
-        It will create a credential named "MyCredential" that as "ad\user" as identity and a password on server1 if it does not exist.
+        It will create a credential named "MyCredential" that has "ad\user" as identity and a password on server1 if it does not exist.
 
     .EXAMPLE
         PS C:\> New-DbaCredential -SqlInstance Server1 -Identity "MyIdentity"
