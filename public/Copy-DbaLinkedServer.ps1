@@ -16,6 +16,8 @@ function Copy-DbaLinkedServer {
 
         The service master key is read and unprotected on the source Windows host. When the source host is remote, this uses PowerShell remoting. When the command runs directly on the source host, everything runs locally, so remote admin connections and PowerShell remoting are not required.
 
+        To do without remote admin connections and a reachable DAC port, set the configuration commands.passworddecryption.dac to Local (Set-DbatoolsConfig -FullName commands.passworddecryption.dac -Value Local). The command then opens no DAC itself, and the passwords are read over a DAC on the source host, through PowerShell remoting like the service master key. That DAC uses Windows authentication as the remoting identity (-Credential, or the current user), which must be sysadmin on the source instance; -SourceSqlCredential is not used for it. When the command runs on the source host itself, nothing goes through PowerShell remoting and -Credential is not used: the DAC opens as the current user, as the service master key is read. To open it there with -SourceSqlCredential, keep the default Remote, which on the source host itself uses ADMIN:localhost and needs no remote admin connections either. A failover cluster instance still needs remote admin connections enabled. A DAC that is passed in as -Source is used either way.
+
         Use -ExcludePassword to skip password decryption entirely; no DAC is opened and the Windows host is not accessed then.
 
         Credit: Password decryption techniques provided by Antti Rantasaari (NetSPI, 2014) - https://blog.netspi.com/decrypting-mssql-database-link-server-passwords/
@@ -163,7 +165,19 @@ function Copy-DbaLinkedServer {
                     }
                 }
             } else {
-                $sourcelogins = Get-DecryptedObject -SqlInstance $sourceServer -Credential $Credential -Type LinkedServer -EnableException:$EnableException
+                # Without the passwords, -Force would replace a working linked server on the destination with one whose logins
+                # have none, so nothing is copied when they cannot be read.
+                try {
+                    $sourcelogins = Get-DecryptedObject -SqlInstance $sourceServer -Credential $Credential -Type LinkedServer -EnableException
+                } catch {
+                    $splatDecryptFailure = @{
+                        Message     = "Failed to decrypt the linked server passwords on $($sourceServer.Name), so no linked server is copied. Use -ExcludePassword to copy them without the passwords."
+                        ErrorRecord = $_
+                        Target      = $sourceServer
+                    }
+                    Stop-Function @splatDecryptFailure
+                    return
+                }
             }
 
             $serverlist = $sourceServer.LinkedServers
@@ -350,17 +364,35 @@ function Copy-DbaLinkedServer {
                 # Do we have a dedicated admin connection already?
                 $dacConnected = Test-DacConnection -InputObject $Source
 
+                # With the configuration commands.passworddecryption.dac set to Local, Get-DecryptedObject reads the passwords over a
+                # dedicated admin connection on the host, so none is opened here. One that is passed in is still used.
+                if ($dacNeeded -and -not $dacConnected -and (Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac") -eq "Local") {
+                    Write-Message -Level Verbose -Message "The passwords are read over a dedicated admin connection on the host."
+                    $dacNeeded = $false
+                }
+
                 if ($dacNeeded) {
                     if ($dacConnected) {
                         Write-Message -Level Verbose -Message "Reusing dedicated admin connection for password retrieval."
                         $sourceServer = $Source.InputObject
                     } else {
                         Write-Message -Level Verbose -Message "Opening dedicated admin connection for password retrieval."
-                        $sourceServer = Connect-DbaInstance -SqlInstance $Source -SqlCredential $SourceSqlCredential -DedicatedAdminConnection -WarningAction SilentlyContinue
+                        try {
+                            $sourceServer = Connect-DbaInstance -SqlInstance $Source -SqlCredential $SourceSqlCredential -DedicatedAdminConnection -WarningAction SilentlyContinue
+                        } catch {
+                            $splatDacFailure = @{
+                                Message     = (Get-DacFailureMessage -SqlInstance $Source)
+                                Category    = "ConnectionError"
+                                ErrorRecord = $_
+                                Target      = $Source
+                            }
+                            Stop-Function @splatDacFailure
+                            return
+                        }
                         $dacOpened = $true
                     }
                 } else {
-                    Write-Message -Level Verbose -Message "Opening or reusing normal connection because passwords are excluded."
+                    Write-Message -Level Verbose -Message "Opening or reusing normal connection because passwords are excluded or read on the host."
                     $sourceServer = Connect-DbaInstance -SqlInstance $Source -SqlCredential $SourceSqlCredential
                 }
             } catch {

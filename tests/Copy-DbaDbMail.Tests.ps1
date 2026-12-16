@@ -248,4 +248,109 @@ RAISERROR (N'dbatoolsci: the configuration cannot be changed', 16, 1);
             ($resultsWithGlobals | Where-Object Type -eq "Mail Server").Status | Should -Be "Successful"
         }
     }
+
+    Context "When the dedicated admin connection cannot be opened" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # SQL Server allows only one dedicated admin connection per instance, so the command cannot open its own while
+            # the test holds it. A blocked DAC port or remote admin connections switched off fail on the same line.
+            $heldDac = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy1 -DedicatedAdminConnection
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $null = $heldDac | Disconnect-DbaInstance
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Warns that the passwords need the dedicated admin connection" {
+            $dacResult = Copy-DbaDbMail -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 -WarningAction SilentlyContinue
+            $dacResult | Should -BeNullOrEmpty
+            # The warning variable also holds the warning of Connect-DbaInstance, which the command keeps off the console.
+            @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to $($TestConfig.InstanceCopy1), which is needed to decrypt the passwords.*Use -ExcludePassword to skip the passwords, or read them over a DAC on the host*commands.passworddecryption.dac -Value Local*" }) | Should -HaveCount 1
+        }
+
+        Context "With the configuration commands.passworddecryption.dac set to Local" {
+            BeforeAll {
+                $previousDacLocation = Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac"
+                Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value "Local"
+            }
+
+            AfterAll {
+                Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value $previousDacLocation
+            }
+
+            It "Opens no dedicated admin connection of its own" {
+                # The command opens no DAC of its own, so it runs while the test holds the DAC. The configuration values need
+                # no password, so nothing has to be decrypted.
+                $splatLocalDacCopy = @{
+                    Source      = $TestConfig.InstanceCopy1
+                    Destination = $TestConfig.InstanceCopy2
+                    Type        = "ConfigurationValues"
+                }
+                $localDacResult = Copy-DbaDbMail @splatLocalDacCopy
+                $localDacResult | Should -Not -BeNullOrEmpty
+                $WarnVar | Should -BeNullOrEmpty
+            }
+
+            Context "When a mail server of the source has a password" {
+                BeforeAll {
+                    $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                    # The same account on both instances, each with a mail server that logs in with its own password.
+                    $authAccountName = "dbatoolsci_auth_$(Get-Random)"
+                    $authUserName = "dbatoolsci_smtpuser_$(Get-Random)"
+                    foreach ($authInstance in $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2) {
+                        $createAuthAccount = @"
+EXEC msdb.dbo.sysmail_add_account_sp @account_name = N'$authAccountName', @email_address = N'dbatoolssci@dbatools.io', @mailserver_name = N'smtp.dbatools.io', @username = N'$authUserName', @password = N'dbatools.IO-$(Get-Random)';
+"@
+                        $null = Invoke-DbaQuery -SqlInstance $authInstance -Query $createAuthAccount
+                    }
+
+                    $authStateQuery = @"
+SELECT a.account_id, s.credential_id, c.modify_date
+FROM msdb.dbo.sysmail_account AS a
+INNER JOIN msdb.dbo.sysmail_server AS s ON s.account_id = a.account_id
+INNER JOIN sys.credentials AS c ON c.credential_id = s.credential_id
+WHERE a.name = N'$authAccountName'
+"@
+                    $authStateBefore = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $authStateQuery
+
+                    $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+                }
+
+                AfterAll {
+                    $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                    $dropAuthAccount = @"
+IF EXISTS (SELECT 1 FROM msdb.dbo.sysmail_account WHERE name = N'$authAccountName') EXEC msdb.dbo.sysmail_delete_account_sp @account_name = N'$authAccountName';
+"@
+                    $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Query $dropAuthAccount
+
+                    $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+                }
+
+                It "Copies nothing when the passwords cannot be read, also with -Force" {
+                    # Without the passwords, -Force replaced the account on the destination with one whose mail server had an
+                    # empty password, and reported it as copied. A replaced account gets a new account_id.
+                    $splatForcedCopy = @{
+                        Source        = $TestConfig.InstanceCopy1
+                        Destination   = $TestConfig.InstanceCopy2
+                        Force         = $true
+                        WarningAction = "SilentlyContinue"
+                    }
+                    $forcedResult = Copy-DbaDbMail @splatForcedCopy
+                    $forcedResult | Should -BeNullOrEmpty
+                    @($WarnVar | Where-Object { "$PSItem" -like "*Failed to decrypt the passwords of the mail servers on *, so no Database Mail object is copied.*Could not open the dedicated admin connection on * over tcp:*" }) | Should -HaveCount 1
+                    $authStateBefore | Should -Not -BeNullOrEmpty
+                    $authStateAfter = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $authStateQuery
+                    $authStateAfter.account_id | Should -Be $authStateBefore.account_id
+                    $authStateAfter.credential_id | Should -Be $authStateBefore.credential_id
+                    $authStateAfter.modify_date | Should -Be $authStateBefore.modify_date
+                }
+            }
+        }
+    }
 }

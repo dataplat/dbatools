@@ -47,7 +47,7 @@ function Export-DbaInstance {
         1. Default behavior creates new timestamped folders for historical archiving
         2. Using -Force overwrites files in the same location, ideal for scheduled exports that feed into version control systems
 
-        Exporting credentials and linked servers includes their stored passwords. Decrypting those requires a dedicated admin connection (DAC) to the instance and Windows administrator access to its host; when this command runs on a different machine than the instance, that means remote admin connections enabled on the instance, its DAC TCP port reachable, and PowerShell remoting to its host. As SQL Server only allows one DAC per instance, this command opens a single one and hands it to both export operations instead of letting each open its own. See Export-DbaCredential and Export-DbaLinkedServer for the details and prerequisites.
+        Exporting credentials and linked servers includes their stored passwords. Decrypting those requires a dedicated admin connection (DAC) to the instance and Windows administrator access to its host; when this command runs on a different machine than the instance, that means remote admin connections enabled on the instance, its DAC TCP port reachable, and PowerShell remoting to its host. As SQL Server only allows one DAC per instance, this command opens a single one and hands it to both export operations instead of letting each open its own. See Export-DbaCredential and Export-DbaLinkedServer for the details and prerequisites. With the configuration commands.passworddecryption.dac set to Local, this command opens no DAC, and both export operations read the passwords over a DAC on the host of the instance instead; see Export-DbaCredential.
 
         Use -ExcludePassword, or exclude both Credentials and LinkedServers, if no DAC should be opened at all.
 
@@ -290,17 +290,35 @@ function Export-DbaInstance {
                     # Do we have a dedicated admin connection already?
                     $dacConnected = Test-DacConnection -InputObject $instance
 
+                    # With the configuration commands.passworddecryption.dac set to Local, Export-DbaCredential and Export-DbaLinkedServer read
+                    # the passwords over a dedicated admin connection on the host, so none is opened here. One that is passed in is still used.
+                    if ($dacNeeded -and -not $dacConnected -and (Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac") -eq "Local") {
+                        Write-Message -Level Verbose -Message "The passwords are read over a dedicated admin connection on the host."
+                        $dacNeeded = $false
+                    }
+
                     if ($dacNeeded) {
                         if ($dacConnected) {
                             Write-Message -Level Verbose -Message "Reusing dedicated admin connection for password retrieval."
                             $server = $instance.InputObject
                         } else {
                             Write-Message -Level Verbose -Message "Opening dedicated admin connection for password retrieval."
-                            $server = Connect-DbaInstance -SqlInstance $instance -SqlCredential $SqlCredential -MinimumVersion 10 -DedicatedAdminConnection -WarningAction SilentlyContinue
+                            try {
+                                $server = Connect-DbaInstance -SqlInstance $instance -SqlCredential $SqlCredential -MinimumVersion 10 -DedicatedAdminConnection -WarningAction SilentlyContinue
+                            } catch {
+                                $splatDacFailure = @{
+                                    Message     = (Get-DacFailureMessage -SqlInstance $instance)
+                                    Category    = "ConnectionError"
+                                    ErrorRecord = $_
+                                    Target      = $instance
+                                    Continue    = $true
+                                }
+                                Stop-Function @splatDacFailure
+                            }
                             $dacOpened = $true
                         }
                     } else {
-                        Write-Message -Level Verbose -Message "Opening or reusing normal connection because passwords are excluded."
+                        Write-Message -Level Verbose -Message "Opening or reusing normal connection because passwords are excluded or read on the host."
                         $server = Connect-DbaInstance -SqlInstance $instance -SqlCredential $SqlCredential -MinimumVersion 10
                     }
                 } catch {
@@ -364,8 +382,17 @@ function Export-DbaInstance {
                     if ($Exclude -notcontains 'Credentials') {
                         Write-Message -Level Verbose -Message "Exporting SQL credentials"
                         Write-ProgressHelper -StepNumber ($stepCounter++) -Message "Exporting SQL credentials"
-                        $null = Export-DbaCredential -SqlInstance $server -Credential $Credential -FilePath "$exportPath\credentials.sql" -ExcludePassword:$ExcludePassword -EnableException:$EnableException
-                        Get-ChildItem -ErrorAction Ignore -Path "$exportPath\credentials.sql"
+                        # With Local, the passwords can fail to be read inside Export-DbaCredential, which then writes and returns
+                        # no file, while -Force keeps the file of an earlier export here. So its own output is returned.
+                        $splatExportCredential = @{
+                            SqlInstance     = $server
+                            Credential      = $Credential
+                            FilePath        = "$exportPath\credentials.sql"
+                            ExcludePassword = $ExcludePassword
+                            Passthru        = $false
+                            EnableException = $EnableException
+                        }
+                        Export-DbaCredential @splatExportCredential
                     }
 
                     if ($Exclude -notcontains 'Logins') {
