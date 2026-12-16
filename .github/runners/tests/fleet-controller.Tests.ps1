@@ -1078,7 +1078,9 @@ Describe "fail-closed settings" {
             REPO                   = "dataplat/dbatools"
             RG                     = "dbatools-ci"
             VMSS                   = "dbatools-runners"
-            SUBSCRIPTION_ID        = "00000000-0000-0000-0000-000000000000"
+            SUBSCRIPTION_ID        = ((Get-FleetConfig).FLEETS -split "\s+")[0].Split("=")[0]
+            RUNNER_LABEL           = ""
+            FLEETS                 = ""
             GITHUB_APP_ID          = "1234567"
             GITHUB_INSTALLATION_ID = "7654321"
             GITHUB_APP_PRIVATE_KEY = "not-a-real-key"
@@ -1101,7 +1103,28 @@ Describe "fail-closed settings" {
 
     BeforeEach {
         $env:DRY_RUN = "true"
+        $env:RUNNER_LABEL = ""
+        $env:FLEETS = ""
+        $env:SUBSCRIPTION_ID = $script:RequiredForInit.SUBSCRIPTION_ID
         $env:DEMAND_POOLS = ""
+    }
+
+    It "binds labels to subscriptions regardless of app overrides" {
+        $env:FLEETS = "unknown=dbatools-modern"
+        (Initialize-FleetContext).SingletonDuties | Should -BeTrue
+        $env:SUBSCRIPTION_ID = "unknown"
+        { Initialize-FleetContext } | Should -Throw "*unknown*dbatools-modern*"
+        $env:SUBSCRIPTION_ID = $script:RequiredForInit.SUBSCRIPTION_ID
+        $env:RUNNER_LABEL = "dbatools-modern-msdn"
+        { Initialize-FleetContext } | Should -Throw "*RUNNER_LABEL*msdn*"
+    }
+
+    It "supports the original configuration without a list" {
+        $path = Join-Path $TestDrive "single.psd1"
+        Set-Content -Path $path -Value "@{ RUNNER_LABEL = ""single"" }"
+        $context = Initialize-FleetContext -ConfigPath $path
+        $context.RunnerLabels | Should -Be @("single")
+        $context.SingletonDuties | Should -BeTrue
     }
 
     It "enables only the named pools and ignores duplicate names" {

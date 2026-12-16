@@ -172,6 +172,73 @@ Describe "Pool selection and reconciliation" -Tag UnitTests {
         }
     }
 
+    BeforeDiscovery {
+        $directions = @(
+            @{ Own = "dbatools-modern"; Other = "dbatools-modern-msdn" }
+            @{ Own = "dbatools-modern-msdn"; Other = "dbatools-modern" }
+        )
+    }
+
+    It "keeps <Own> responsive while <Other> is running" -ForEach $directions {
+        InModuleScope FleetCore -Parameters $PSItem {
+            param($Own, $Other)
+            $script:Fleet.RunnerLabel = $Own
+            $script:Fleet.RunnerLabels = @($Own, $Other)
+            Mock Get-ReleasedCiRun { @{ id = 42; run_attempt = 1 } }
+            Mock Get-FleetGitHubItem {
+                @{
+                    id          = 10
+                    run_id      = 42
+                    run_attempt = 1
+                    status      = "in_progress"
+                    runner_id   = 7
+                    labels      = @("self-hosted", $script:Fleet.RunnerLabels[1], "dbatools-pool-community")
+                }
+                @{
+                    id          = 11
+                    run_id      = 42
+                    run_attempt = 1
+                    status      = "queued"
+                    labels      = @("self-hosted", $script:Fleet.RunnerLabel, "dbatools-pool-community")
+                }
+            }
+            $plan = Read-FleetPoolPlan -Desired $script:splatPlan.Desired -State $script:splatPlan.State
+            $plan.UncertainPools | Should -BeNullOrEmpty
+            $plan.Desired.community | Should -Be 1
+            @(Get-ReleasedCiJob).id | Should -Be 11
+        }
+    }
+
+    It "holds <Own> on ambiguous and unknown labels" -ForEach $directions {
+        InModuleScope FleetCore -Parameters $PSItem {
+            param($Own, $Other)
+            $script:Fleet.RunnerLabel = $Own
+            $script:Fleet.RunnerLabels = @($Own, $Other)
+            $job = $script:splatPlan.Jobs[0]
+            $script:splatPlan.Jobs = @($job)
+            $job.labels = @("self-hosted", $Other, "dbatools-pool-community")
+            (Get-FleetPoolPlan @script:splatPlan).UncertainPools | Should -Contain "community"
+            $job.labels = @("self-hosted", $Own, $Other, "dbatools-pool-community")
+            (Get-FleetPoolPlan @script:splatPlan).UncertainPools | Should -Contain "community"
+            $job.labels = @("self-hosted", "dbatools-modern-typo", "dbatools-pool-community")
+            (Get-FleetPoolPlan @script:splatPlan).UncertainPools | Should -Contain "community"
+        }
+    }
+
+    It "classifies only explicitly known base labels" {
+        InModuleScope FleetCore {
+            $splatOwner = @{
+                RunnerLabel  = "one"
+                RunnerLabels = @("one", "two")
+            }
+            Get-FleetJobOwner @splatOwner -Labels "one" | Should -Be "own"
+            Get-FleetJobOwner @splatOwner -Labels "two" | Should -Be "foreign"
+            Get-FleetJobOwner @splatOwner -Labels "one", "two" | Should -Be "malformed"
+            Get-FleetJobOwner @splatOwner -Labels "other" | Should -Be "none"
+            Get-FleetJobOwner -RunnerLabel "one" -Labels "two" | Should -Be "none"
+        }
+    }
+
     It "leaves every legacy target intact by default" {
         $defaults = Import-PowerShellDataFile -Path "$PSScriptRoot/../controller/fleet-config.psd1"
         $defaults["DEMAND_POOLS"] | Should -BeNullOrEmpty
@@ -979,6 +1046,7 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
                 CommunityCount  = 5
                 MaxRunners      = 35
                 GitHubToken     = $env:GITHUB_TOKEN
+                RunnerLabels    = @((Get-FleetConfig).FLEETS -split "\s+" | ForEach-Object { $PSItem.Split("=")[1] })
                 DemandPools     = @("potatoqualitee", "andreasjordan", "niphlod", "community")
             }
             $script:emptyState = @{
@@ -1053,13 +1121,16 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
                     PageSize   = 5
                 }
                 $jobs = @(Get-FleetGitHubItem @splatPages)
-                $matrix = @($jobs | Where-Object { $PSItem.labels -contains "dbatools-modern" -and $PSItem.runner_id })
+                $base = $jobs.labels | Where-Object { $PSItem -in $script:Fleet.RunnerLabels } | Select-Object -First 1
+                $matrix = @($jobs | Where-Object { $base -and $PSItem.labels -contains $base -and $PSItem.runner_id })
                 if ($matrix.Count -ge 2 -and $jobs.Count -gt $splatPages.PageSize) {
                     break
                 }
             }
             $jobs.Count | Should -BeGreaterThan $splatPages.PageSize
             $matrix.Count | Should -BeGreaterThan 1
+            $base | Should -Not -BeNullOrEmpty
+            $script:Fleet.RunnerLabel = $base
             $pageRequests = New-Object -TypeName System.Collections.Queue
             $shortJobs = @{
                 Collection = "jobs"
