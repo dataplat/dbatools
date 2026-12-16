@@ -308,7 +308,7 @@ Describe "bootstrap-runner.ps1 contract" {
         $buildAst = [System.Management.Automation.Language.Parser]::ParseFile($buildScriptPath, [ref]$parseTokens, [ref]$parseErrors)
         $parseErrors | Should -BeNullOrEmpty
         $azWrites = @($buildAst.FindAll({
-                    $args[0] -is [System.Management.Automation.Language.CommandAst] -and $args[0].GetCommandName() -eq "az" -and $args[0].Extent.Text -match "\b(create|delete|deallocate|generalize|list-usage)\b|@(launchArgs|createArgs|definitionArgs|versionArgs)\b"
+                    $args[0] -is [System.Management.Automation.Language.CommandAst] -and $args[0].GetCommandName() -eq "az" -and $args[0].Extent.Text -match "\b(create|delete|deallocate|generalize|list-usage)\b|@splat(LaunchArgs|CreateArgs|DefinitionArgs|VersionArgs)\b"
                 }, $true))
         $azWrites.Count | Should -Be 9
         foreach ($azWrite in $azWrites) {
@@ -534,6 +534,12 @@ Describe "build-modern-image.ps1 against a stand-in az" {
                 $global:LASTEXITCODE = 1
                 return
             }
+            if ($azLine -like "group exists *") {
+                return "false"
+            }
+            if ($azLine -like "group show *--query tags.purpose*") {
+                return "modern-image-build"
+            }
             if ($azLine -like "vm list-usage*") {
                 $usedCores = 65 - $global:FakeAzFreeCores
                 return "[{`"name`":`"cores`",`"current`":$usedCores,`"limit`":65},{`"name`":`"standardDDSv5Family`",`"current`":$usedCores,`"limit`":65}]"
@@ -580,6 +586,12 @@ Describe "build-modern-image.ps1 against a stand-in az" {
         $global:FakeAzFreeCores = 1
         { & $script:BuildScriptPath -ImageVersion "9.9.9" 6>$null } | Should -Throw "*has 1 free cores core(s) of 65 and the build VM needs 4*"
         @($global:FakeAzCalls | Where-Object { $PSItem -like "group create*" -or $PSItem -like "vm create*" }).Count | Should -Be 0
+    }
+
+    It "stops before creating a group when the scratch group read fails" {
+        $global:FakeAzFailOn = "group exists *"
+        { & $script:BuildScriptPath -ImageVersion "9.9.9" 6>$null } | Should -Throw "*check scratch resource group*"
+        @($global:FakeAzCalls | Where-Object { $PSItem -like "group create*" }).Count | Should -Be 0
     }
 
     It "runs no step when the build VM cannot be created" {

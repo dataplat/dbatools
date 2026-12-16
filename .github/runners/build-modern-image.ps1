@@ -54,10 +54,32 @@ param(
     [string]$ImageDefinition = "dbatools-modern-image",
     [int]$ReplicaCount = 2,
     [switch]$SkipVmCreate,
-    [switch]$KeepBuildVm
+    [switch]$KeepBuildVm,
+    [string]$Environment = "sponsorship"
 )
 
 $ErrorActionPreference = "Stop"
+
+. "$PSScriptRoot/fleet-environment.ps1"
+$fleetEnvironment = Get-FleetEnvironment -Name $Environment
+if (-not $PSBoundParameters.ContainsKey("Location")) {
+    $Location = $fleetEnvironment.location
+}
+if (-not $PSBoundParameters.ContainsKey("GalleryResourceGroup")) {
+    $GalleryResourceGroup = $fleetEnvironment.galleryResourceGroup
+}
+if (-not $PSBoundParameters.ContainsKey("GalleryName")) {
+    $GalleryName = $fleetEnvironment.gallery
+}
+$subscriptionId = $fleetEnvironment.subscriptionId
+
+function Assert-BuildResourceGroup {
+    if ($ResourceGroup.Trim() -in @($fleetEnvironment.resourceGroup, $fleetEnvironment.galleryResourceGroup, $GalleryResourceGroup)) {
+        throw "Refusing to use protected resource group $ResourceGroup as a scratch group"
+    }
+}
+
+Assert-BuildResourceGroup
 $rawBase = "https://raw.githubusercontent.com/dataplat/dbatools/$Branch"
 
 function Assert-AzSuccess {
@@ -102,7 +124,7 @@ function Invoke-BuildStep {
         [switch]$NoWaitForStatus
     )
     Write-Host "== launching $Step" -ForegroundColor Cyan
-    $launchArgs = @(
+    $splatLaunchArgs = @(
         "vm", "run-command", "invoke",
         "--resource-group", $ResourceGroup,
         "--name", $VmName,
@@ -115,9 +137,9 @@ function Invoke-BuildStep {
         # az.cmd, and pwsh hands a batch file its arguments without escaping the inner
         # quotes, so the build VM received {instance:SQL2017,...} and step2 could not parse it
         $argsBase64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($ArgsJson))
-        $launchArgs += "ArgsBase64=$argsBase64"
+        $splatLaunchArgs += "ArgsBase64=$argsBase64"
     }
-    $null = az @launchArgs --only-show-errors
+    $null = az @splatLaunchArgs --subscription $subscriptionId --only-show-errors
     Assert-AzSuccess -Action "launch $Step on $VmName"
     if ($NoWaitForStatus) {
         return
@@ -125,7 +147,7 @@ function Invoke-BuildStep {
     $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Seconds 60
-        $pollArgs = @(
+        $splatPollArgs = @(
             "vm", "run-command", "invoke",
             "--resource-group", $ResourceGroup,
             "--name", $VmName,
@@ -135,7 +157,11 @@ function Invoke-BuildStep {
             "--query", "value[0].message",
             "--output", "tsv"
         )
-        $status = az @pollArgs --only-show-errors
+        $status = az @splatPollArgs --subscription $subscriptionId --only-show-errors
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Unable to poll $Step. Retrying until the build step deadline."
+            continue
+        }
         $firstLine = ($status -split "\r?\n")[0]
         Write-Host "   $Step : $firstLine"
         if ($firstLine -match "STATUS: done") {
@@ -153,7 +179,7 @@ if (-not $SkipVmCreate) {
     Write-Host "== checking cores in $Location" -ForegroundColor Cyan
     # Standard_D4ds_v5 counts against both the regional total and the DDSv5 family; the
     # CI fleet runs on the same size, so a busy fleet can hold every core
-    $usage = az vm list-usage --location $Location --query "[?name.value=='cores' || name.value=='standardDDSv5Family'].{name:name.value, current:currentValue, limit:limit}" --output json --only-show-errors | ConvertFrom-Json
+    $usage = az vm list-usage --location $Location --query "[?name.value=='cores' || name.value=='standardDDSv5Family'].{name:name.value, current:currentValue, limit:limit}" --output json --subscription $subscriptionId --only-show-errors | ConvertFrom-Json
     Assert-AzSuccess -Action "read the core usage in $Location"
     foreach ($quota in $usage) {
         $freeCores = [int]$quota.limit - [int]$quota.current
@@ -163,24 +189,29 @@ if (-not $SkipVmCreate) {
     }
 
     Write-Host "== creating build RG + VM" -ForegroundColor Cyan
-    $null = az group create --name $ResourceGroup --location $Location --tags purpose=modern-image-build --output none --only-show-errors
+    $groupExists = az group exists --subscription $subscriptionId --name $ResourceGroup --output tsv --only-show-errors
+    Assert-AzSuccess -Action "check scratch resource group"
+    if ($groupExists -ne "false") {
+        throw "Refusing to overwrite an existing scratch group. Inspect it before resuming with -SkipVmCreate."
+    }
+    $null = az group create --name $ResourceGroup --location $Location --tags purpose=modern-image-build --output none --subscription $subscriptionId --only-show-errors
     Assert-AzSuccess -Action "create resource group $ResourceGroup"
     $password = "Db" + (-join ((65..90) + (97..122) + (48..57) | Get-Random -Count 16 | ForEach-Object { [char]$_ })) + "!7q"
-    $createArgs = @(
+    $splatCreateArgs = @(
         "vm", "create",
         "--resource-group", $ResourceGroup,
         "--name", $VmName,
         "--image", "MicrosoftWindowsServer:WindowsServer:2022-datacenter-smalldisk:latest",
         "--size", "Standard_D4ds_v5",
         "--admin-username", "dbatools",
-        "--admin-password", $password,
+        "--admin-password", "@-",
         "--nsg-rule", "NONE",
         "--public-ip-sku", "Standard",
         "--os-disk-size-gb", "64",
         "--storage-sku", "StandardSSD_LRS",
         "--output", "none"
     )
-    az @createArgs --only-show-errors
+    $password | az @splatCreateArgs --subscription $subscriptionId --only-show-errors 2>$null
     Assert-AzSuccess -Action "create the build VM $VmName"
 }
 
@@ -200,7 +231,8 @@ Write-Host "== waiting for sysprep shutdown" -ForegroundColor Cyan
 $deadline = (Get-Date).AddMinutes(20)
 do {
     Start-Sleep -Seconds 30
-    $powerState = az vm show -d --resource-group $ResourceGroup --name $VmName --query powerState --output tsv --only-show-errors
+    $powerState = az vm show -d --resource-group $ResourceGroup --name $VmName --query powerState --output tsv --subscription $subscriptionId --only-show-errors
+    Assert-AzSuccess -Action "read power state"
     Write-Host "   power state: $powerState"
 } while ($powerState -ne "VM stopped" -and (Get-Date) -lt $deadline)
 if ($powerState -ne "VM stopped") {
@@ -208,14 +240,14 @@ if ($powerState -ne "VM stopped") {
 }
 
 Write-Host "== deallocate + generalize + capture" -ForegroundColor Cyan
-az vm deallocate --resource-group $ResourceGroup --name $VmName --only-show-errors
+az vm deallocate --resource-group $ResourceGroup --name $VmName --subscription $subscriptionId --only-show-errors
 Assert-AzSuccess -Action "deallocate $VmName"
-az vm generalize --resource-group $ResourceGroup --name $VmName --only-show-errors
+az vm generalize --resource-group $ResourceGroup --name $VmName --subscription $subscriptionId --only-show-errors
 Assert-AzSuccess -Action "generalize $VmName"
 
-$definitionExists = az sig image-definition show --resource-group $GalleryResourceGroup --gallery-name $GalleryName --gallery-image-definition $ImageDefinition --only-show-errors 2>$null
+$definitionExists = Get-FleetResourceId -SubscriptionId $subscriptionId -Command @("sig", "image-definition", "show", "--resource-group", $GalleryResourceGroup, "--gallery-name", $GalleryName, "--gallery-image-definition", $ImageDefinition)
 if (-not $definitionExists) {
-    $definitionArgs = @(
+    $splatDefinitionArgs = @(
         "sig", "image-definition", "create",
         "--resource-group", $GalleryResourceGroup,
         "--gallery-name", $GalleryName,
@@ -228,13 +260,13 @@ if (-not $definitionExists) {
         "--hyper-v-generation", "V1",
         "--output", "none"
     )
-    az @definitionArgs --only-show-errors
+    az @splatDefinitionArgs --subscription $subscriptionId --only-show-errors
     Assert-AzSuccess -Action "create the image definition $ImageDefinition"
 }
 
-$vmId = az vm show --resource-group $ResourceGroup --name $VmName --query id --output tsv --only-show-errors
+$vmId = az vm show --resource-group $ResourceGroup --name $VmName --query id --output tsv --subscription $subscriptionId --only-show-errors
 Assert-AzSuccess -Action "read the id of $VmName"
-$versionArgs = @(
+$splatVersionArgs = @(
     "sig", "image-version", "create",
     "--resource-group", $GalleryResourceGroup,
     "--gallery-name", $GalleryName,
@@ -245,9 +277,9 @@ $versionArgs = @(
     "--storage-account-type", "Standard_LRS",
     "--output", "none"
 )
-az @versionArgs --only-show-errors
+az @splatVersionArgs --subscription $subscriptionId --only-show-errors
 Assert-AzSuccess -Action "create image version $ImageVersion"
-$versionState = az sig image-version show --resource-group $GalleryResourceGroup --gallery-name $GalleryName --gallery-image-definition $ImageDefinition --gallery-image-version $ImageVersion --query provisioningState --output tsv --only-show-errors
+$versionState = az sig image-version show --resource-group $GalleryResourceGroup --gallery-name $GalleryName --gallery-image-definition $ImageDefinition --gallery-image-version $ImageVersion --query provisioningState --output tsv --subscription $subscriptionId --only-show-errors
 Assert-AzSuccess -Action "read image version $ImageVersion"
 if ($versionState -ne "Succeeded") {
     throw "image version $ImageVersion is $versionState, not Succeeded; the build VM in $ResourceGroup is kept"
@@ -256,6 +288,12 @@ if ($versionState -ne "Succeeded") {
 Write-Host "== image published: $ImageDefinition $ImageVersion" -ForegroundColor Green
 if (-not $KeepBuildVm) {
     Write-Host "== deleting build RG" -ForegroundColor Cyan
-    az group delete --name $ResourceGroup --yes --no-wait --only-show-errors
+    Assert-BuildResourceGroup
+    $purpose = az group show --subscription $subscriptionId --name $ResourceGroup --query tags.purpose --output tsv --only-show-errors
+    Assert-AzSuccess -Action "verify scratch group tag"
+    if ($purpose -ne "modern-image-build") {
+        throw "Refusing to delete an unrecognized scratch group"
+    }
+    az group delete --name $ResourceGroup --yes --no-wait --subscription $subscriptionId --only-show-errors
     Assert-AzSuccess -Action "start deleting $ResourceGroup (the image is published)"
 }

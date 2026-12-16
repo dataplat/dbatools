@@ -129,6 +129,31 @@ function Test-MaintainerActivityEvent {
     return Test-CiMarker -Message $message -Marker $Marker
 }
 
+function Get-FleetJobOwner {
+    param(
+        [string[]]$Labels = @(),
+        [Parameter(Mandatory)]
+        [string]$RunnerLabel,
+        [string[]]$RunnerLabels = @()
+    )
+    # Which fleet a job belongs to, by the known base labels it asks for.
+    # Without a list, only this controller's own label is known.
+    if (-not $RunnerLabels) {
+        $RunnerLabels = @($RunnerLabel)
+    }
+    $known = @($Labels | Where-Object { $PSItem -in $RunnerLabels })
+    if ($known.Count -eq 0) {
+        return "none"
+    }
+    if ($known.Count -gt 1) {
+        return "malformed"
+    }
+    if ($known[0] -eq $RunnerLabel) {
+        return "own"
+    }
+    "foreign"
+}
+
 function Get-ReleasedRunnerCount {
     [CmdletBinding()]
     param(
@@ -139,7 +164,8 @@ function Get-ReleasedRunnerCount {
         [int]$Limit,
         [string]$RunnerLabel = "dbatools-modern",
         [string]$PoolLabelPrefix = "dbatools-pool-",
-        [string[]]$BusyRunnerId
+        [string[]]$BusyRunnerId,
+        [string[]]$RunnerLabels = @()
     )
 
     # Count released jobs once, including assignments. Copied successes on a
@@ -151,6 +177,14 @@ function Get-ReleasedRunnerCount {
             continue
         }
         if ($job.status -notin @("queued", "in_progress") -or -not $job.id -or -not $job.labels) {
+            return $null
+        }
+        $splatOwner = @{
+            Labels       = $job.labels
+            RunnerLabel  = $RunnerLabel
+            RunnerLabels = $RunnerLabels
+        }
+        if ((Get-FleetJobOwner @splatOwner) -eq "malformed") {
             return $null
         }
         $poolLabels = @($job.labels | Where-Object { $PSItem -like "$PoolLabelPrefix*" })
@@ -822,7 +856,7 @@ $urgency
 **To fix**
 
 $fixStep
-2. Merge, then deploy the controller with ``.github/runners/deploy-controller.ps1``. The bootstrap ships inside the controller, so the fleet keeps installing $Version until that deploy.
+2. Merge, then deploy the controller to every environment, MSDN first, as described in the README under "Two Azure environments", with ``.github/runners/deploy-controller.ps1``. The bootstrap ships inside the controller, so the fleet keeps installing $Version until that deploy.
 3. Rebuild the golden image with ``.github/runners/build-modern-image.ps1`` and point the VMSS at it. CI works without this step; it only saves each VM the runner download at boot.
 
 The fleet controller checks this every day. It closes this issue once the deployed bootstrap installs another version. Closed by hand while the bootstrap still installs $Version, it opens a new one the next day.

@@ -96,7 +96,11 @@ function Get-FleetConfig {
     $config = Import-PowerShellDataFile -Path $ConfigPath
     $resolved = @{ }
     foreach ($key in $config.Keys) {
-        $resolved[$key] = Get-FleetSetting -Config $config -Name $key
+        if ($key -eq "FLEETS") {
+            $resolved[$key] = $config[$key]
+        } else {
+            $resolved[$key] = Get-FleetSetting -Config $config -Name $key
+        }
     }
     $resolved
 }
@@ -142,7 +146,54 @@ function Initialize-FleetContext {
         }
     }
 
+    $runnerLabel = [string]$config["RUNNER_LABEL"]
+    $bindings = @{}
+    $runnerLabels = @(
+        foreach ($entry in ([string]$config["FLEETS"] -split "\s+")) {
+            if (-not $entry) {
+                continue
+            }
+            if ($entry -notmatch "^([^=]+)=([^=]+)$" -or $bindings.ContainsKey($Matches[1]) -or $bindings.ContainsValue($Matches[2].ToLowerInvariant())) {
+                throw "Invalid or duplicate FLEETS entry '$entry'"
+            }
+            $bindings[$Matches[1]] = $Matches[2].ToLowerInvariant()
+            $Matches[2]
+        }
+    )
+    if (-not $runnerLabels) {
+        $runnerLabels = @($runnerLabel)
+    } elseif (-not $bindings.ContainsKey($env:SUBSCRIPTION_ID) -or $bindings[$env:SUBSCRIPTION_ID] -ne $runnerLabel) {
+        throw "FLEETS does not bind subscription $env:SUBSCRIPTION_ID to RUNNER_LABEL '$runnerLabel'"
+    }
+    $primary = $runnerLabel -eq $runnerLabels[0]
+    $missingPools = @(($maintainers + "community") | Where-Object { $PSItem -notin $demandPools })
+    if ($runnerLabels.Count -gt 1 -and $missingPools) {
+        $message = "DEMAND_POOLS missing lanes: $($missingPools -join ", ")"
+        if (-not $primary) {
+            throw $message
+        }
+        Write-Warning $message
+    }
+    $fallback = 65
+    $ceiling = 0
+    if ($config.ContainsKey("QUOTA_FALLBACK_CORES") -and
+        (-not [int]::TryParse($config.QUOTA_FALLBACK_CORES, [ref]$fallback) -or $fallback -lt 4)) {
+        throw "QUOTA_FALLBACK_CORES must be an integer of at least 4"
+    }
+    if ($config.ContainsKey("QUOTA_CEILING_CORES") -and
+        (-not [int]::TryParse($config.QUOTA_CEILING_CORES, [ref]$ceiling) -or ($ceiling -ne 0 -and $ceiling -lt 4))) {
+        throw "QUOTA_CEILING_CORES must be zero or an integer of at least 4"
+    }
+    $stamp = Join-Path -Path $PSScriptRoot -ChildPath "../../build.txt"
+    $build = if (Test-Path -LiteralPath $stamp) { (Get-Content -LiteralPath $stamp -Raw).Trim() } else { "unknown" }
+    Write-Host "fleets: own=$runnerLabel primary=$primary known=$($runnerLabels -join ",") build=$build"
+
     $script:Fleet = @{
+        RunnerLabels            = $runnerLabels
+        SingletonDuties         = $primary
+        FleetName               = [string]$config.FLEET_NAME
+        QuotaFallbackCores      = $fallback
+        QuotaCeilingCores       = $ceiling
         Repo                    = $env:REPO
         ResourceGroup           = $env:RG
         Vmss                    = $env:VMSS
@@ -1073,6 +1124,7 @@ function Get-ReleasedCiRun {
 }
 
 function Get-ReleasedCiJob {
+    $foreign = @{}
     $base = "repos/$($script:Fleet.Repo)/actions"
     $runs = Get-ReleasedCiRun -ReadStatus {
         param($Status)
@@ -1085,8 +1137,25 @@ function Get-ReleasedCiJob {
             if ($job.run_id -ne $run.id -or $job.run_attempt -ne $run.run_attempt) {
                 throw (New-TransientFleetException -Message "Inconsistent attempt for run $($run.id)")
             }
+            $splatOwner = @{
+                Labels       = $job.labels
+                RunnerLabel  = $script:Fleet.RunnerLabel
+                RunnerLabels = $script:Fleet.RunnerLabels
+            }
+            if ((Get-FleetJobOwner @splatOwner) -eq "foreign") {
+                $label = $job.labels | Where-Object { $PSItem -in $script:Fleet.RunnerLabels }
+                $foreign[$label]++
+                continue
+            }
             $job
         }
+    }
+    if ($foreign.Count -and -not $script:Fleet.ForeignLogged) {
+        $counts = foreach ($label in $foreign.Keys) {
+            "$label=$($foreign[$label])"
+        }
+        Write-Host "foreign fleet jobs skipped: $($counts -join ", ")"
+        $script:Fleet.ForeignLogged = $true
     }
 }
 
@@ -1130,6 +1199,7 @@ function Get-FleetPoolPlan {
             Jobs            = $Jobs
             Pool            = $lane
             Limit           = $limit
+            RunnerLabels    = $script:Fleet.RunnerLabels
             RunnerLabel     = $script:Fleet.RunnerLabel
             PoolLabelPrefix = $script:Fleet.PoolLabelPrefix
             BusyRunnerId    = @($busy | ForEach-Object { $PSItem.id })
@@ -1768,7 +1838,7 @@ function Get-FleetQuotaSlots {
     # Standard_D4ds_v5 costs four cores in both buckets. A stale usage
     # sample cannot erase machines already present in the ARM inventory.
     $coresPerVm = 4
-    $fallbackLimit = 65
+    $fallbackLimit = if ($script:Fleet.QuotaFallbackCores) { $script:Fleet.QuotaFallbackCores } else { 65 }
     $slots = 35
     $estimated = $false
     foreach ($bucket in @("cores", "standardDDSv5Family")) {
@@ -1789,10 +1859,15 @@ function Get-FleetQuotaSlots {
         $free = [int][math]::Floor(([math]::Max(0, $limit - $used)) / $coresPerVm)
         $slots = [math]::Min($slots, $free)
     }
+    $ceiling = [int]$script:Fleet.QuotaCeilingCores
+    if ($ceiling -gt 0) {
+        $remaining = [math]::Max(0, $ceiling - $Actual * $coresPerVm)
+        $slots = [math]::Min($slots, [int][math]::Floor($remaining / $coresPerVm))
+    }
     if ($estimated) {
-        Write-Host "quota source=fleet-estimate fallbackCores=$fallbackLimit actual=$Actual freeSlots=$slots"
+        Write-Host "quota source=fleet-estimate fallbackCores=$fallbackLimit actual=$Actual freeSlots=$slots ceilingCores=$ceiling"
     } else {
-        Write-Host "quota source=subscription actual=$Actual freeSlots=$slots"
+        Write-Host "quota source=subscription actual=$Actual freeSlots=$slots ceilingCores=$ceiling"
     }
     $slots
 }
@@ -2344,7 +2419,9 @@ function Invoke-FleetReconcile {
         }
         $demand = Get-RunnerDemand @splatDemand
         $orphanSnapshot = Get-OrphanedNetworking
-        if ($demand.Dispatch) {
+        if ($false -eq $script:Fleet.SingletonDuties) {
+            Write-Host "Marked push dispatch belongs to the primary fleet"
+        } elseif ($demand.Dispatch) {
             Invoke-MarkedCiDispatch -Request $demand.Dispatch
         }
         $state = Get-FleetState
@@ -2598,6 +2675,10 @@ function Invoke-FleetSpendReport {
     $search = Invoke-GhJson @splatIssues
     $issueNumber = @($search.items | Select-Object -First 1).number
     if (-not $issueNumber) {
+        if ($script:Fleet.DryRun -or $false -eq $script:Fleet.SingletonDuties) {
+            Write-Host "Only the live primary fleet creates the CI cost tracker"
+            return
+        }
         $splatCreate = @{
             Path      = "repos/$($script:Fleet.Repo)/issues"
             Method    = "Post"
@@ -2609,7 +2690,8 @@ function Invoke-FleetSpendReport {
         }
         $issueNumber = (Invoke-GhJson @splatCreate).number
     }
-    $comment = "Month-to-date spend for ``$($script:Fleet.ResourceGroup)`` as of $($to): **`$$cost**"
+    $suffix = if ($script:Fleet.FleetName) { " ($($script:Fleet.FleetName))" }
+    $comment = "Month-to-date spend for ``$($script:Fleet.ResourceGroup)``$suffix as of $($to): **`$$cost**"
     if (Test-FleetDryRun -Decision "comment issue=$issueNumber body=$comment") {
         return
     }
@@ -2651,6 +2733,10 @@ function Invoke-RunnerVersionCheck {
     # 2026-11-15, seven weeks after the date GitHub had published for it. This reads the
     # same schedule every day and keeps one issue open per retiring version.
     $null = Initialize-FleetContext
+    if ($false -eq $script:Fleet.SingletonDuties) {
+        Write-Host "Runner version checks belong to the primary fleet"
+        return
+    }
     $version = Get-PinnedRunnerVersion -BootstrapPath $script:Fleet.BootstrapPath
     $splatDeprecation = @{
         Path      = "repos/$($script:Fleet.Repo)/actions/runners/deprecations/$version"
