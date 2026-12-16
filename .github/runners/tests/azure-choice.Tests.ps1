@@ -1,0 +1,258 @@
+#Requires -Version 7.0
+BeforeAll {
+    . "$PSScriptRoot/../Get-AzureEnvironmentChoice.ps1"
+    $script:environments = (Get-Content "$PSScriptRoot/../azure-environments.json" -Raw | ConvertFrom-Json).environments
+    $script:primary = $script:environments.sponsorship.runnerLabel
+    $script:secondary = $script:environments.msdn.runnerLabel
+}
+
+Describe "Projected cost routing" -Tag UnitTests {
+    BeforeEach {
+        $script:data = @{
+            SignedIn = $true
+            State    = "Enabled"
+            Hours    = @{}
+            Cost     = @()
+            Previous = "none"
+        }
+        $script:splatChoice = @{
+            Environments = $script:environments
+            Period       = Get-FleetPeriod -Now "2026-12-16T12:00Z" -StartDay 21
+            Readings     = $script:data
+        }
+    }
+
+    BeforeDiscovery {
+        $limits = @(
+            @{ Amount = 109.99; Last = "sponsorship"; Expected = "msdn" }
+            @{ Amount = 110; Last = "sponsorship"; Expected = "sponsorship" }
+            @{ Amount = 110; Last = "msdn"; Expected = "msdn" }
+            @{ Amount = 124.99; Last = "msdn"; Expected = "msdn" }
+            @{ Amount = 125; Last = "msdn"; Expected = "sponsorship" }
+            @{ Amount = 125.01; Last = "msdn"; Expected = "sponsorship" }
+        )
+        $readers = @("SignedIn", "State", "Cost", "Hours", "Previous")
+    }
+
+    It "routes <Amount> after <Last> to <Expected>" -ForEach $limits {
+        $script:data.Cost = @(@{ Day = "20261201"; Cost = $Amount; Group = "other"; Currency = "USD" })
+        $script:data.Previous = $script:environments.$Last.runnerLabel
+        (Get-FleetChoice @script:splatChoice).Label | Should -Be $script:environments.$Expected.runnerLabel
+    }
+
+    It "overrides either direction only after successful reads" {
+        (Get-FleetChoice @script:splatChoice -Pin sponsorship).Label | Should -Be $script:primary
+        $script:data.Hours["20261215"] = 300
+        (Get-FleetChoice @script:splatChoice).Label | Should -Be $script:primary
+        (Get-FleetChoice @script:splatChoice -Pin msdn).Label | Should -Be $script:secondary
+        $script:data.State = "Disabled"
+        (Get-FleetChoice @script:splatChoice -Pin msdn).Label | Should -Be $script:primary
+    }
+
+    It "fails to sponsorship for missing <_>" -ForEach $readers {
+        $script:data.Remove($PSItem)
+        (Get-FleetChoice @script:splatChoice -Pin msdn).Label | Should -Be $script:primary
+    }
+
+    It "rejects a foreign currency" {
+        $script:data.Cost = @(@{ Day = "20261201"; Cost = 1; Group = "other"; Currency = "EUR" })
+        (Get-FleetChoice @script:splatChoice).Rule | Should -Be "Reader failure"
+    }
+
+    It "uses seven days of prior history across a rollover without charging for that history" {
+        $script:splatChoice.Period = Get-FleetPeriod -Now "2026-12-21T01:00Z" -StartDay 21
+        $script:data.Cost = @(
+            @{ Day = "20261213"; Cost = 500; Group = "old"; Currency = "USD" }
+            @{ Day = "20261214"; Cost = 2; Group = "other"; Currency = "USD" }
+            @{ Day = "20261214"; Cost = 4; Group = "more"; Currency = "USD" }
+            @{ Day = "20261221"; Cost = 121; Group = "dbatools-ci"; Currency = "USD" }
+            @{ Day = "20261221"; Cost = 1; Group = "other"; Currency = "USD" }
+        )
+        $script:data.Hours["20261221"] = 2
+        $decision = Get-FleetChoice @script:splatChoice
+        $decision.Reported | Should -Be 122
+        $decision.UnreportedFleet | Should -Be 0
+        $decision.UnreportedOther | Should -Be 5
+        $decision.Projected | Should -Be 127
+        $decision.Label | Should -Be $script:primary
+    }
+
+    It "does not subtract previous overestimates from later days" {
+        $script:data.Cost = @(
+            @{ Day = "20261214"; Cost = 124; Group = "dbatools-ci"; Currency = "USD" }
+            @{ Day = "20261216"; Cost = 0.1; Group = "dbatools-ci"; Currency = "USD" }
+        )
+        $script:data.Hours["20261216"] = 3
+        $decision = Get-FleetChoice @script:splatChoice
+        $decision.UnreportedFleet | Should -Be 1.25
+        $decision.UnreportedOther | Should -Be 0
+        $decision.Label | Should -Be $script:primary
+    }
+
+    It "starts on the 21st even across the new year" {
+        (Get-FleetPeriod -Now "2027-01-20T23:59Z" -StartDay 21).Start.ToString("yyyyMMdd") | Should -Be "20261221"
+        (Get-FleetPeriod -Now "2027-01-21T00:00Z" -StartDay 21).Start.ToString("yyyyMMdd") | Should -Be "20270121"
+    }
+}
+
+Describe "Resource Graph lifetime reconciliation" -Tag UnitTests {
+    BeforeEach {
+        $script:window = [datetimeoffset]"2026-12-14T00:00Z"
+        $script:splatHours = @{
+            Now       = $script:window.AddHours(30)
+            Window    = $script:window
+            Events    = @()
+            Inventory = @()
+        }
+        $script:create = @{ id = "vm"; ts = $script:window.AddHours(22); change = "Create" }
+        $script:delete = @{ id = "vm"; ts = $script:window.AddHours(25); change = "Delete" }
+    }
+
+    It "clips an older machine, and splits at midnight" {
+        $script:splatHours.Inventory = @(@{ id = "vm"; created = $script:window.AddHours(-2) })
+        $hours = Get-FleetVmHours @script:splatHours
+        $hours["20261214"] | Should -Be 24
+        $hours["20261215"] | Should -Be 6
+        $script:splatHours.Inventory = @()
+        $script:splatHours.Events = @($script:create, $script:delete)
+        $hours = Get-FleetVmHours @script:splatHours
+        $hours["20261214"] | Should -Be 2
+        $hours["20261215"] | Should -Be 1
+    }
+
+    It "counts a leading deletion and a new lifetime with a delayed create" {
+        $script:splatHours.Events = @($script:delete)
+        $script:splatHours.Inventory = @(@{ id = "vm"; created = $script:window.AddHours(27) })
+        $hours = Get-FleetVmHours @script:splatHours
+        $hours["20261214"] | Should -Be 24
+        $hours["20261215"] | Should -Be 4
+    }
+
+    It "handles two lives on one day and a confirmed open life" {
+        $script:splatHours.Events = @(
+            @{ id = "vm"; ts = $script:window.AddHours(3); change = "Create" }
+            @{ id = "vm"; ts = $script:window.AddHours(4); change = "Delete" }
+            $script:create
+        )
+        $script:splatHours.Inventory = @(@{ id = "vm"; created = $script:create.ts.AddMinutes(15) })
+        $hours = Get-FleetVmHours @script:splatHours
+        $hours["20261214"] | Should -Be 3
+        $hours["20261215"] | Should -Be 6
+    }
+
+    It "rejects repeated events, missing inventory and mismatches" {
+        $script:splatHours.Events = @($script:create, $script:create)
+        { Get-FleetVmHours @script:splatHours } | Should -Throw "*Repeated*"
+        $script:splatHours.Events = @($script:delete, $script:delete)
+        { Get-FleetVmHours @script:splatHours } | Should -Throw "*Repeated*"
+        $script:splatHours.Events = @($script:create)
+        { Get-FleetVmHours @script:splatHours } | Should -Throw "*Unconfirmed*"
+        $script:splatHours.Inventory = @(@{ id = "vm"; created = $script:create.ts.AddMinutes(16) })
+        { Get-FleetVmHours @script:splatHours } | Should -Throw "*mismatch*"
+        $script:splatHours.Events = @($script:delete)
+        { Get-FleetVmHours @script:splatHours } | Should -Throw "*predates*"
+    }
+}
+
+Describe "Decision inputs" -Tag UnitTests {
+    It "keeps both workflow allowlists and the linter aligned with the controller labels" {
+        $expected = @($script:primary, $script:secondary)
+        $workflowRoot = "$PSScriptRoot/../../workflows"
+        foreach ($workflow in "ci-azure", "ps3-smoke") {
+            $source = Get-Content "$workflowRoot/$workflow.yml" -Raw
+            $source -match "(?m)^\s+([a-z0-9|-]+)\) return 0 ;;" | Should -BeTrue
+            ($Matches[1] -split "\|") | Should -Be $expected
+        }
+        $labels = Get-Content "$PSScriptRoot/../../actionlint.yaml" | Where-Object { $PSItem -match "^    - dbatools-modern" }
+        ($labels -replace "^    - ", "") | Should -Be $expected
+    }
+
+    It "keeps credentials out of success and failure output" {
+        $script:sentinel = [guid]::NewGuid().ToString()
+        Mock Protect-FleetToken { }
+        Mock Invoke-RestMethod {
+            if ($Method -eq "Post") {
+                return @{ access_token = $script:sentinel }
+            }
+            @{ value = $script:sentinel }
+        }
+        $result = Connect-FleetReader -Tenant tenant -Client client *>&1
+        $result | Should -BeNullOrEmpty
+        Should -Invoke Protect-FleetToken -Times 2 -Exactly
+        Mock Invoke-RestMethod { throw $script:sentinel } -ParameterFilter { $Method -eq "Post" }
+        { Connect-FleetReader -Tenant tenant -Client client } | Should -Throw "Sign-in failed*"
+        Mock Invoke-RestMethod { throw $script:sentinel } -ParameterFilter { $Method -ne "Post" }
+        { Connect-FleetReader -Tenant tenant -Client client } | Should -Throw "Sign-in failed*"
+    }
+}
+
+Describe "Azure reader completeness" -Tag UnitTests {
+    BeforeEach {
+        $script:period = Get-FleetPeriod -Now "2026-12-16T12:00Z" -StartDay 21
+        $script:page = @{
+            columns  = @("Cost", "UsageDate", "ResourceGroupName", "Currency") | ForEach-Object { @{ name = $PSItem } }
+            rows     = @(, @(3.5, 20261214, "dbatools-ci", "USD"))
+            nextLink = $null
+        }
+        Mock Read-FleetArm { @{ properties = $script:page } }
+    }
+
+    It "reads every cost page and rejects partial responses" {
+        $script:page.nextLink = "https://management.azure.com/next"
+        Mock Read-FleetArm {
+            $script:page.nextLink = $null
+            @{ properties = $script:page }
+        } -ParameterFilter { $Uri -eq "https://management.azure.com/next" }
+        $rows = @(Read-FleetCost -Subscription example -Period $script:period)
+        $rows.Count | Should -Be 2
+        $rows[1].Cost | Should -Be 3.5
+        $script:page.rows = $null
+        { Read-FleetCost -Subscription example -Period $script:period } | Should -Throw "*Incomplete*"
+    }
+
+    It "rejects unexpected costs" {
+        $script:page.rows[0][3] = "EUR"
+        { Read-FleetCost -Subscription example -Period $script:period } | Should -Throw "*Invalid cost*"
+        $script:page.columns[1].name = "Wrong"
+        { Read-FleetCost -Subscription example -Period $script:period } | Should -Throw "*Incomplete*"
+    }
+
+    It "rejects a truncated graph response" {
+        Mock Read-FleetArm { @{ data = @(); count = 0; resultTruncated = "true" } }
+        { Read-FleetGraph -Subscription example -Query resources } | Should -Throw "*Incomplete*"
+    }
+
+    It "leaves the previous route behind when a new period begins" {
+        $saved = $env:GITHUB_REPOSITORY
+        try {
+            $env:GITHUB_REPOSITORY = "example/project"
+            Mock Invoke-RestMethod {
+                if ($Uri -like "*/jobs") {
+                    return @{
+                        jobs = @(
+                            @{ name = "decide"; conclusion = "success"; completed_at = "2026-11-20T23:59Z" }
+                            @{ name = "route dbatools-modern"; conclusion = "success" }
+                        )
+                    }
+                }
+                $repo = @{ full_name = "example/project" }
+                @{
+                    workflow_runs = @(
+                        @{
+                            id              = 123
+                            repository      = $repo
+                            head_repository = $repo
+                            head_branch     = "development"
+                            run_attempt     = 1
+                            event           = "schedule"
+                            conclusion      = "success"
+                        }
+                    )
+                }
+            }
+            Read-PreviousFleet -Environments $script:environments -Period $script:period | Should -Be "none"
+        } finally {
+            $env:GITHUB_REPOSITORY = $saved
+        }
+    }
+}
