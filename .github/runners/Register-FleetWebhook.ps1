@@ -58,7 +58,8 @@ try {
     $keyName = "github-repo-hook"
     $key = $null
     if (-not $Rotate) {
-        $key = az functionapp function keys list --subscription $target.subscriptionId --resource-group $target.resourceGroup --name $target.functionApp --function-name GithubWebhook --query """github-repo-hook""" --output tsv --only-show-errors 2>$null
+        # az.cmd removes quotes from JMESPath identifiers containing hyphens.
+        $key = (ConvertTo-Json -InputObject $keyName -Compress) | az functionapp function keys list --subscription $target.subscriptionId --resource-group $target.resourceGroup --name $target.functionApp --function-name GithubWebhook --query "@-" --output tsv --only-show-errors 2>$null
         if ($LASTEXITCODE -ne 0) {
             throw "Key lookup failed"
         }

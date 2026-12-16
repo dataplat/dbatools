@@ -212,6 +212,8 @@ Describe "Fleet secret transport" -Tag UnitTests {
                 return $fixture.marker
             }
             if ($args[0] -eq "functionapp") {
+                $fixture.query = $args[1 + $args.IndexOf("--query")]
+                $fixture.selection = ($input | Out-String).Trim()
                 return $fixture.marker
             }
             throw "Unexpected native operation"
@@ -283,6 +285,8 @@ Describe "Fleet secret transport" -Tag UnitTests {
         $fixture.targetExists = $true
         $output = & "$script:root/Register-FleetWebhook.ps1" -Environment msdn *>&1
         "$output" | Should -Be "123"
+        $fixture.query | Should -Be "@-"
+        $fixture.selection | Should -Be """github-repo-hook"""
         $fixture.hook.config.secret | Should -BeExactly $fixture.marker
         $fixture.hook.config.url | Should -BeLike "https://demo.azurewebsites.net/api/github-webhook*$($fixture.marker)"
     }
