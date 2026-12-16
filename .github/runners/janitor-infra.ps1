@@ -108,21 +108,31 @@ if ($jobs.nextLink -or $null -eq $jobs.value) {
 }
 $links = @($jobs.value | Where-Object { $PSItem.properties.runbook.name -eq $runbook })
 $cap = [int]$target.janitor.hardCapHours
+if ($links.Count -gt 1) {
+    throw "Unexpected existing janitor link"
+}
 if ($links) {
-    if ($links.Count -ne 1 -or $links[0].properties.schedule.name -ne $schedule -or [int]$links[0].properties.parameters.HardCapHours -ne $cap) {
-        throw "Unexpected existing janitor link"
+    $linkId = [guid]$links[0].properties.jobScheduleId
+} else {
+    $linkId = [guid]::NewGuid()
+    $link = @{
+        schedule   = @{ name = $schedule }
+        runbook    = @{ name = $runbook }
+        parameters = @{ HardCapHours = [string]$cap }
     }
-    return
+    $splatLink = @{
+        Fleet  = $target
+        Path   = "$account/jobSchedules/$linkId$api"
+        Method = "Put"
+        Body   = @{ properties = $link }
+    }
+    $null = Invoke-FleetRequest @splatLink
 }
-$link = @{
-    schedule   = @{ name = $schedule }
-    runbook    = @{ name = $runbook }
-    parameters = @{ HardCapHours = [string]$cap }
+
+# The schedule list omits parameters. Read the individual link even after creation.
+$detail = Invoke-FleetRequest -Fleet $target -Path "$account/jobSchedules/$linkId$api"
+$properties = $detail.properties
+if ($properties.runbook.name -ne $runbook -or $properties.schedule.name -ne $schedule -or
+    [string]$properties.parameters.HardCapHours -ne [string]$cap) {
+    throw "Unexpected existing janitor link"
 }
-$splatLink = @{
-    Fleet  = $target
-    Path   = "$account/jobSchedules/$([guid]::NewGuid())$api"
-    Method = "Put"
-    Body   = @{ properties = $link }
-}
-$null = Invoke-FleetRequest @splatLink

@@ -1,0 +1,45 @@
+name: Choose the Azure runner fleet
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+
+concurrency:
+  group: ci-azure-environment
+  cancel-in-progress: false
+
+jobs:
+  decide:
+    name: decide
+    if: github.ref == 'refs/heads/development'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      label: ${{ steps.choose.outputs.label }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check MSDN spending and capacity
+        id: choose
+        env:
+          AZURE_CLIENT_ID_MSDN: ${{ vars.AZURE_CLIENT_ID_MSDN }}
+          AZURE_TENANT_ID_MSDN: ${{ vars.AZURE_TENANT_ID_MSDN }}
+          AZURE_SUBSCRIPTION_ID_MSDN: ${{ vars.AZURE_SUBSCRIPTION_ID_MSDN }}
+          CI_AZURE_ENVIRONMENT_PIN: ${{ vars.CI_AZURE_ENVIRONMENT_PIN }}
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: ./.github/runners/Get-AzureEnvironmentChoice.ps1
+
+  publish:
+    needs: decide
+    name: route ${{ needs.decide.outputs.label }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "Route published in this job's name."

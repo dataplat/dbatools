@@ -84,6 +84,74 @@ Describe "Fleet environments" -Tag UnitTests {
         $passwordCount | Should -Be 2
     }
 
+    It "recognizes the Automation schedule service's top-level NotFound only on an optional read" {
+        . "$script:root/fleet-request.ps1"
+        function az {
+            $global:LASTEXITCODE = 0
+            [guid]::NewGuid().ToString()
+        }
+        $reply = @{ StatusCode = 404; Content = "{""code"":""NotFound""}" }
+        function Invoke-WebRequest { $reply }
+        $splatSchedule = @{
+            Fleet = Get-FleetEnvironment -Name msdn
+            Path  = "Microsoft.Automation/automationAccounts/dbatools-ci-janitor/schedules/every-1-hours?api-version=2024-10-23"
+        }
+        Invoke-FleetRequest @splatSchedule -AllowMissing | Should -BeNullOrEmpty
+        { Invoke-FleetRequest @splatSchedule } | Should -Throw "*HTTP 404*"
+        { Invoke-FleetRequest @splatSchedule -Vault -AllowMissing } | Should -Throw "*HTTP 404*"
+        $reply.Content = "{""code"":""AccessDenied""}"
+        { Invoke-FleetRequest @splatSchedule -AllowMissing } | Should -Throw "*HTTP 404*"
+        $reply.StatusCode = 403
+        $reply.Content = "{""code"":""NotFound""}"
+        { Invoke-FleetRequest @splatSchedule -AllowMissing } | Should -Throw "*HTTP 403*"
+    }
+
+    It "verifies the existing hourly janitor cap from the individual schedule link" {
+        $fixture = @{ id = [guid]::NewGuid().ToString(); cap = "4"; reads = 0 }
+        function az {
+            $global:LASTEXITCODE = 0
+            switch ($args[0]) {
+                "account" { [guid]::NewGuid().ToString() }
+                "role" {
+                    if ($args[1] -eq "definition") {
+                        "operator"
+                    } else {
+                        "[{""scope"":""$($args[4])"",""principalId"":""principal"",""roleDefinitionId"":""role/operator""}]"
+                    }
+                }
+                default { throw "Unexpected CLI operation" }
+            }
+        }
+        function Invoke-WebRequest {
+            param($Uri, $Method)
+            $link = @{
+                jobScheduleId = $fixture.id
+                schedule      = @{ name = "every-1-hours" }
+                runbook       = @{ name = "Remove-RunawayRunner" }
+            }
+            $data = switch -Wildcard ($Uri) {
+                "*/jobSchedules/*" {
+                    if ($Method -ne "Get" -or $Uri -notlike "*/jobSchedules/$($fixture.id)?api-version=*") {
+                        throw "Unexpected schedule write or id"
+                    }
+                    $fixture.reads++
+                    $link.parameters = @{ HardCapHours = $fixture.cap }
+                    @{ properties = $link }
+                }
+                "*/jobSchedules?api-version=*" { @{ value = @(@{ properties = $link }) } }
+                "*/schedules/*" { @{ properties = @{ isEnabled = $true; frequency = "Hour"; interval = 1 } } }
+                "*/runbooks/*" { @{ properties = @{ state = "Published" } } }
+                "*/automationAccounts/dbatools-ci-janitor?api-version=*" { @{ identity = @{ principalId = "principal" } } }
+                default { throw "Unexpected request" }
+            }
+            @{ StatusCode = 200; Content = ($data | ConvertTo-Json -Depth 6) }
+        }
+        & "$script:root/janitor-infra.ps1" -Environment msdn
+        $fixture.reads | Should -Be 1
+        $fixture.cap = "0"
+        { & "$script:root/janitor-infra.ps1" -Environment msdn } | Should -Throw "*Unexpected existing janitor link*"
+    }
+
     It "routes the MSDN budget to Owners with no email address under SkipVmss" {
         $fixture = @{ bodies = @(); budgetStatus = 200 }
         function az {
@@ -144,6 +212,8 @@ Describe "Fleet secret transport" -Tag UnitTests {
                 return $fixture.marker
             }
             if ($args[0] -eq "functionapp") {
+                $fixture.query = $args[1 + $args.IndexOf("--query")]
+                $fixture.selection = ($input | Out-String).Trim()
                 return $fixture.marker
             }
             throw "Unexpected native operation"
@@ -154,8 +224,12 @@ Describe "Fleet secret transport" -Tag UnitTests {
             $code = 200
             if ($Uri -like "*/keys/github-repo-hook*") {
                 $fixture.stage = "key"
-                $fixture.key = ($Body | ConvertFrom-Json).value
-                $data = @{ value = $fixture.key }
+                $keyInfo = ($Body | ConvertFrom-Json).properties
+                if (-not $keyInfo -or $keyInfo.name -ne "github-repo-hook" -or -not $keyInfo.value) {
+                    return @{ StatusCode = 400; Content = "{}" }
+                }
+                $fixture.key = $keyInfo.value
+                $data = @{ properties = @{ value = $fixture.key } }
             } elseif ($Uri -like "*/restart*") {
                 $fixture.stage = "restart"
                 $fixture.restarted = $true
@@ -215,6 +289,8 @@ Describe "Fleet secret transport" -Tag UnitTests {
         $fixture.targetExists = $true
         $output = & "$script:root/Register-FleetWebhook.ps1" -Environment msdn *>&1
         "$output" | Should -Be "123"
+        $fixture.query | Should -Be "@-"
+        $fixture.selection | Should -Be """github-repo-hook"""
         $fixture.hook.config.secret | Should -BeExactly $fixture.marker
         $fixture.hook.config.url | Should -BeLike "https://demo.azurewebsites.net/api/github-webhook*$($fixture.marker)"
     }

@@ -51,7 +51,12 @@ function Invoke-FleetRequest {
         $response = Invoke-WebRequest @splatRequest
         $status = [int]$response.StatusCode
         if ($status -eq 404 -and $AllowMissing) {
-            $code = ($response.Content | ConvertFrom-Json).error.code
+            $problem = $response.Content | ConvertFrom-Json
+            $code = $problem.error.code
+            # The Automation schedule endpoint returns a top-level code on first provision.
+            if (-not $Vault -and $Method -eq "Get" -and $Path -like "Microsoft.Automation/automationAccounts/*/schedules/*" -and -not $problem.error -and $problem.code -eq "NotFound") {
+                return
+            }
             if (($Vault -and $code -eq "SecretNotFound") -or (-not $Vault -and $code -in @("ResourceNotFound", "NotFound"))) {
                 return
             }

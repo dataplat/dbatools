@@ -6,6 +6,7 @@
 self-hosted-runner:
   labels:
     - dbatools-modern
+    - dbatools-modern-msdn
     # ci-azure.yml builds the pool label dynamically from the triggering user so
     # each maintainer lane keeps its own workers. Keep this list in sync with the
     # pool expression in ci-azure.yml.
