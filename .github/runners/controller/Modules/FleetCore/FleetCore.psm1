@@ -96,7 +96,11 @@ function Get-FleetConfig {
     $config = Import-PowerShellDataFile -Path $ConfigPath
     $resolved = @{ }
     foreach ($key in $config.Keys) {
-        $resolved[$key] = Get-FleetSetting -Config $config -Name $key
+        if ($key -eq "FLEETS") {
+            $resolved[$key] = $config[$key]
+        } else {
+            $resolved[$key] = Get-FleetSetting -Config $config -Name $key
+        }
     }
     $resolved
 }
@@ -142,7 +146,33 @@ function Initialize-FleetContext {
         }
     }
 
+    $runnerLabel = [string]$config["RUNNER_LABEL"]
+    $bindings = @{}
+    $runnerLabels = @(
+        foreach ($entry in ([string]$config["FLEETS"] -split "\s+")) {
+            if (-not $entry) {
+                continue
+            }
+            if ($entry -notmatch "^([^=]+)=([^=]+)$" -or $bindings.ContainsKey($Matches[1]) -or $bindings.ContainsValue($Matches[2].ToLowerInvariant())) {
+                throw "Invalid or duplicate FLEETS entry '$entry'"
+            }
+            $bindings[$Matches[1]] = $Matches[2].ToLowerInvariant()
+            $Matches[2]
+        }
+    )
+    if (-not $runnerLabels) {
+        $runnerLabels = @($runnerLabel)
+    } elseif (-not $bindings.ContainsKey($env:SUBSCRIPTION_ID) -or $bindings[$env:SUBSCRIPTION_ID] -ne $runnerLabel) {
+        throw "FLEETS does not bind subscription $env:SUBSCRIPTION_ID to RUNNER_LABEL '$runnerLabel'"
+    }
+    $primary = $runnerLabel -eq $runnerLabels[0]
+    $stamp = Join-Path -Path $PSScriptRoot -ChildPath "../../build.txt"
+    $build = if (Test-Path -LiteralPath $stamp) { (Get-Content -LiteralPath $stamp -Raw).Trim() } else { "unknown" }
+    Write-Host "fleets: own=$runnerLabel primary=$primary known=$($runnerLabels -join ",") build=$build"
+
     $script:Fleet = @{
+        RunnerLabels            = $runnerLabels
+        SingletonDuties         = $primary
         Repo                    = $env:REPO
         ResourceGroup           = $env:RG
         Vmss                    = $env:VMSS
@@ -1073,6 +1103,7 @@ function Get-ReleasedCiRun {
 }
 
 function Get-ReleasedCiJob {
+    $foreign = @{}
     $base = "repos/$($script:Fleet.Repo)/actions"
     $runs = Get-ReleasedCiRun -ReadStatus {
         param($Status)
@@ -1085,8 +1116,25 @@ function Get-ReleasedCiJob {
             if ($job.run_id -ne $run.id -or $job.run_attempt -ne $run.run_attempt) {
                 throw (New-TransientFleetException -Message "Inconsistent attempt for run $($run.id)")
             }
+            $splatOwner = @{
+                Labels       = $job.labels
+                RunnerLabel  = $script:Fleet.RunnerLabel
+                RunnerLabels = $script:Fleet.RunnerLabels
+            }
+            if ((Get-FleetJobOwner @splatOwner) -eq "foreign") {
+                $label = $job.labels | Where-Object { $PSItem -in $script:Fleet.RunnerLabels }
+                $foreign[$label]++
+                continue
+            }
             $job
         }
+    }
+    if ($foreign.Count -and -not $script:Fleet.ForeignLogged) {
+        $counts = foreach ($label in $foreign.Keys) {
+            "$label=$($foreign[$label])"
+        }
+        Write-Host "foreign fleet jobs skipped: $($counts -join ", ")"
+        $script:Fleet.ForeignLogged = $true
     }
 }
 
@@ -1130,6 +1178,7 @@ function Get-FleetPoolPlan {
             Jobs            = $Jobs
             Pool            = $lane
             Limit           = $limit
+            RunnerLabels    = $script:Fleet.RunnerLabels
             RunnerLabel     = $script:Fleet.RunnerLabel
             PoolLabelPrefix = $script:Fleet.PoolLabelPrefix
             BusyRunnerId    = @($busy | ForEach-Object { $PSItem.id })

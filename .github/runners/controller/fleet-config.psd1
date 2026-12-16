@@ -6,6 +6,10 @@
 # which is the emergency lever: change one number in the portal, no redeploy. The
 # committed values here are what the fleet runs on normally.
 @{
+    # Base runner label of every fleet, by subscription id. The first is the primary:
+    # read from this file only. An app setting cannot override it.
+    FLEETS                  = "fda988ac-f308-440e-ad06-ad1c3f026218=dbatools-modern 65a430fb-5a9a-49ff-969e-05d1beaa88fb=dbatools-modern-msdn"
+
     # Hard VMSS ceiling. Get-DesiredRunnerPools throws rather than exceed it.
     MAX_RUNNERS             = 35
 

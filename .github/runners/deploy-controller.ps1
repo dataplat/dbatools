@@ -131,7 +131,21 @@ try {
     }
     Move-Item -Path (Join-Path -Path $staging -ChildPath "fleet-config.psd1") -Destination $fleetCoreDir -Force
 
+    $build = git -C $runnerRoot rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or -not $build) {
+        throw "Cannot identify controller commit"
+    }
+    $changes = git -C $runnerRoot status --porcelain -- .
+    if ($LASTEXITCODE -ne 0) {
+        throw "Cannot check runner tree"
+    }
+    if ($changes) {
+        $build += "+dirty"
+    }
+    Set-Content -LiteralPath (Join-Path -Path $staging -ChildPath "build.txt") -Value $build
+
     $expected = @(
+        "build.txt",
         "host.json",
         "profile.ps1",
         "GithubWebhook/function.json",
