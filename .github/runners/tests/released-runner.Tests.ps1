@@ -1156,6 +1156,81 @@ Describe "Released job allocation against GitHub Actions" -Tag IntegrationTests 
         }
     }
 
+    It "routes a full MSDN matrix to its own fleet only" {
+        InModuleScope FleetCore {
+            $runId = 49834861514
+            $path = "repos/dataplat/dbatools/actions/runs/$runId/attempts/1/jobs"
+            try {
+                $matrix = @(Get-FleetGitHubItem -Path $path -Collection "jobs" | Where-Object { $PSItem.labels -contains "self-hosted" })
+            } catch {
+                if ($PSItem.Exception.Message -match "status code.*\b404\b") {
+                    Set-ItResult -Skipped -Because "GitHub no longer retains the first attempt of MSDN run $runId"
+                    return
+                }
+                throw
+            }
+            $matrix.Count | Should -BeGreaterThan 1
+            $queued = @(
+                foreach ($job in $matrix) {
+                    $job.labels | Should -Contain "dbatools-modern-msdn"
+                    $job.run_id | Should -Be $runId
+                    $job.run_attempt | Should -Be 1
+                    @{
+                        id          = $job.id
+                        run_id      = $job.run_id
+                        run_attempt = $job.run_attempt
+                        labels      = $job.labels
+                        status      = "queued"
+                    }
+                }
+            )
+            $lanes = @($matrix.labels | Where-Object { $PSItem -like "dbatools-pool-*" } | Sort-Object -Unique)
+            $lanes.Count | Should -Be 1
+            $pool = $lanes[0].Substring($script:Fleet.PoolLabelPrefix.Length)
+            $script:Fleet.DemandPools | Should -Contain $pool
+            $cap = if ($pool -eq "community") { $script:Fleet.CommunityCount } else { $script:Fleet.MaintainerCount }
+            $saved = $script:Fleet
+            $script:Fleet = $saved.Clone()
+            try {
+                $script:msdnJobs = $queued
+                Mock Get-ReleasedCiRun { @{ id = $script:msdnJobs[0].run_id; run_attempt = 1 } }
+                Mock Get-FleetGitHubItem {
+                    $Collection | Should -Be "jobs"
+                    $Path | Should -Be "repos/dataplat/dbatools/actions/runs/$($script:msdnJobs[0].run_id)/attempts/1/jobs"
+                    $script:msdnJobs
+                }
+                foreach ($label in "dbatools-modern", "dbatools-modern-msdn") {
+                    $script:Fleet.RunnerLabel = $label
+                    $jobs = @(Get-ReleasedCiJob)
+                    $splatQueue = @{
+                        State   = $script:emptyState
+                        Desired = [ordered]@{}
+                        Jobs    = $jobs
+                    }
+                    $plan = Get-FleetPoolPlan @splatQueue
+                    $plan.UncertainPools | Should -BeNullOrEmpty
+                    if ($label -eq "dbatools-modern") {
+                        $jobs.Count | Should -Be 0
+                    } else {
+                        $jobs.id | Sort-Object | Should -Be @($matrix.id | Sort-Object)
+                    }
+                    foreach ($lane in $script:Fleet.DemandPools) {
+                        $target = if ($label -eq "dbatools-modern-msdn" -and $lane -eq $pool) {
+                            [math]::Min($cap, $matrix.Count)
+                        } else {
+                            0
+                        }
+                        $plan.Desired.Contains($lane) | Should -BeTrue
+                        $plan.Desired[$lane] | Should -Be $target
+                    }
+                }
+            } finally {
+                $script:Fleet = $saved
+                Remove-Variable -Name msdnJobs -Scope Script -ErrorAction Ignore
+            }
+        }
+    }
+
     It "rescans earlier statuses after a short final listing and discards the first sweep" {
         InModuleScope FleetCore {
             # Ask GitHub itself for a short page. Bound the search to recent
