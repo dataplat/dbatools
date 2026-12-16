@@ -1151,7 +1151,8 @@ function Connect-DbaInstance {
                     Write-Message -Level Debug -Message "AdditionalParameters will be appended by 'Column Encryption Setting=enabled;'"
                     $sqlConnectionInfo.AdditionalParameters += 'Column Encryption Setting=enabled;'
                 }
-                if (Test-Bound -ParameterName "ConnectRetryCount", "ConnectRetryInterval", "ConnectTimeout") {
+                $needsFailoverCatalog = $FailoverPartner -and -not $Database
+                if ($needsFailoverCatalog -or (Test-Bound -ParameterName "ConnectRetryCount", "ConnectRetryInterval", "ConnectTimeout")) {
                     if ($sqlConnectionInfo.AdditionalParameters) {
                         $connectionOptionStringBuilder = New-Object -TypeName Microsoft.Data.SqlClient.SqlConnectionStringBuilder -ArgumentList $sqlConnectionInfo.AdditionalParameters
                     } else {
@@ -1169,6 +1170,11 @@ function Connect-DbaInstance {
                         # ConnectionTimeout is set through SqlConnectionInfo below. Removing a value from
                         # AdditionalParameters makes the explicit parameter win over AppendConnectionString.
                         $null = $connectionOptionStringBuilder.Remove("Connect Timeout")
+                    }
+                    if ($needsFailoverCatalog -and -not $connectionOptionStringBuilder["Initial Catalog"]) {
+                        # SqlClient needs a nonempty catalog before it can build a connection with a failover partner.
+                        Write-Message -Level Debug -Message "Database will be set to 'master', because a failover partner needs a database"
+                        $connectionOptionStringBuilder["Initial Catalog"] = "master"
                     }
                     $sqlConnectionInfo.AdditionalParameters = $connectionOptionStringBuilder.ConnectionString
                 }
@@ -1226,10 +1232,6 @@ function Connect-DbaInstance {
                 if ($Database) {
                     Write-Message -Level Debug -Message "Database will be set to '$Database'"
                     $sqlConnectionInfo.DatabaseName = $Database
-                } elseif ($FailoverPartner -and $sqlConnectionInfo.AdditionalParameters -notmatch "(?i)\b(?:Initial Catalog|Database)\s*=") {
-                    # SqlClient refuses a failover partner without a database, so master is used, as for a connection string
-                    Write-Message -Level Debug -Message "Database will be set to 'master', because a failover partner needs a database"
-                    $sqlConnectionInfo.DatabaseName = "master"
                 }
 
                 if ($instance -notmatch "localdb") {

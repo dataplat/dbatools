@@ -612,6 +612,44 @@ Describe $CommandName -Tag IntegrationTests {
             $partnerServer.ConnectionContext.ExecuteScalar("SELECT DB_NAME()") | Should -Be "tempdb"
         }
 
+        BeforeDiscovery {
+            $appendedCatalogCases = @(
+                @{
+                    Case                    = "a database keyword inside an application name"
+                    AppendConnectionString  = 'Application Name="Reporting; Database=Inventory";'
+                    ExpectedApplicationName = "Reporting; Database=Inventory"
+                    ExpectedDatabase        = "master"
+                }
+                @{
+                    Case                    = "an empty initial catalog"
+                    AppendConnectionString  = "Initial Catalog=;Application Name=Reporting;"
+                    ExpectedApplicationName = "Reporting"
+                    ExpectedDatabase        = "master"
+                }
+                @{
+                    Case                    = "an explicit database"
+                    AppendConnectionString  = "Database=tempdb;Application Name=Reporting;"
+                    ExpectedApplicationName = "Reporting"
+                    ExpectedDatabase        = "tempdb"
+                }
+            )
+        }
+
+        It "uses <ExpectedDatabase> when -AppendConnectionString has <Case>" -ForEach $appendedCatalogCases {
+            $splatFailoverPartner = @{
+                SqlInstance            = $TestConfig.InstanceMulti1
+                FailoverPartner        = $TestConfig.InstanceMulti2
+                AppendConnectionString = $AppendConnectionString
+            }
+            $partnerServer = Connect-DbaInstance @splatFailoverPartner
+            $partnerConnectionStringBuilder = New-Object -TypeName Microsoft.Data.SqlClient.SqlConnectionStringBuilder -ArgumentList $partnerServer.ConnectionContext.ConnectionString
+
+            $WarnVar | Should -BeNullOrEmpty
+            $partnerConnectionStringBuilder["Failover Partner"] | Should -Be $TestConfig.InstanceMulti2
+            $partnerConnectionStringBuilder["Application Name"] | Should -Be $ExpectedApplicationName
+            $partnerServer.ConnectionContext.ExecuteScalar("SELECT DB_NAME()") | Should -Be $ExpectedDatabase
+        }
+
         It "connects to master without -Database" {
             $partnerServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti1 -FailoverPartner $TestConfig.InstanceMulti2
             $partnerConnectionStringBuilder = New-Object -TypeName Microsoft.Data.SqlClient.SqlConnectionStringBuilder -ArgumentList $partnerServer.ConnectionContext.ConnectionString
