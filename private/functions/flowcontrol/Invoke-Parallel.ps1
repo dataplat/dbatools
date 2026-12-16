@@ -9,6 +9,11 @@ function Invoke-Parallel {
             Note that each runspace will not have access to variables and commands loaded in your session or in other runspaces by default.
             This behaviour can be changed with parameters.
 
+            Worker warnings, verbose messages and information records are forwarded when each worker finishes or times out.
+            If the caller stops on an error, diagnostics already collected from other workers are also forwarded.
+            Workers determine which diagnostics are displayed. Silent information records can still be captured from the information stream.
+            Only the overall progress bar is displayed.
+
     .PARAMETER ScriptFile
         File to run against all input objects.  Must include parameter to take in the input object, or use $args.  Optionally, include parameter to take in parameter.  Example: C:\script.ps1
 
@@ -170,6 +175,7 @@ function Invoke-Parallel {
         [switch]$ImportModules,
         [switch]$ImportFunctions,
 
+        [ValidateRange(1, [int]::MaxValue)]
         [int]$Throttle = 20,
         [int]$SleepTimer = 200,
         [int]$RunspaceTimeout = 0,
@@ -194,6 +200,11 @@ function Invoke-Parallel {
             $script:MaxQueue = $MaxQueue
         }
         $ProgressId = Get-Random
+        # NoTypeInformation is the default since PowerShell 6 and warns on every conversion in 7.7.
+        $splatLogCsv = @{ Delimiter = ";" }
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            $splatLogCsv.NoTypeInformation = $true
+        }
         Write-Verbose "Throttle: '$throttle' SleepTimer '$sleepTimer' runSpaceTimeout '$runspaceTimeout' maxQueue '$maxQueue' logFile '$logFile'"
 
         #If they want to import variables or modules, create a clean runspace, get loaded items, use those to exclude items
@@ -249,6 +260,35 @@ function Invoke-Parallel {
         }
 
         #region functions
+        function Write-WorkerInformation {
+            [CmdletBinding()]
+            param ([System.Management.Automation.InformationRecord]$Record)
+
+            $PSCmdlet.WriteInformation($Record)
+        }
+
+        function Write-WorkerDiagnostics {
+            param ($Worker)
+
+            # The worker host captures records sent to the UI. PowerShell's stream buffers also
+            # contain records redirected to $null, so using those buffers would replay them.
+            foreach ($message in $Worker.DiagnosticHost.GetWarnings()) {
+                Write-Warning -Message $message -WarningAction Continue
+            }
+            foreach ($message in $Worker.DiagnosticHost.GetVerboseMessages()) {
+                Write-Verbose -Message $message -Verbose
+            }
+            if ($PSVersionTable.PSVersion.Major -ge 5) {
+                foreach ($item in $Worker.DiagnosticHost.GetInformation()) {
+                    if ($item.WasDisplayed) {
+                        Write-WorkerInformation -Record $item.Record -InformationAction Continue
+                    } else {
+                        Write-WorkerInformation -Record $item.Record -InformationAction SilentlyContinue
+                    }
+                }
+            }
+        }
+
         Function Get-RunspaceData {
             [cmdletbinding()]
             param( [switch]$Wait )
@@ -285,47 +325,59 @@ function Invoke-Parallel {
                     $log.Runtime = "$runMin minutes"
 
                     #If runspace completed, end invoke, dispose, recycle, counter++
-                    If ($runspace.Runspace.isCompleted) {
-
-                        $script:completedCount++
-
-                        #check if there were errors
-                        if ($runspace.powershell.Streams.Error.Count -gt 0) {
-                            #set the logging info and move the file to completed
-                            $log.status = "CompletedWithErrors"
-                            Write-Verbose ($log | ConvertTo-Csv -Delimiter ";" -NoTypeInformation)[1]
-                            foreach ($ErrorRecord in $runspace.powershell.Streams.Error) {
-                                Write-Error -ErrorRecord $ErrorRecord
-                            }
-                        } else {
-                            #add logging details and cleanup
-                            $log.status = "Completed"
-                            Write-Verbose ($log | ConvertTo-Csv -Delimiter ";" -NoTypeInformation)[1]
-                        }
-
-                        #everything is logged, clean up the runspace
-                        $runspace.powershell.EndInvoke($runspace.Runspace)
-                        $runspace.powershell.dispose()
-                        $runspace.Runspace = $null
-                        $runspace.powershell = $null
-                    }
+                    $workerCompleted = $runspace.Runspace.IsCompleted
                     #If runtime exceeds max, dispose the runspace
-                    ElseIf ( $runspaceTimeout -ne 0 -and $runtime.totalseconds -gt $runspaceTimeout) {
+                    $workerTimedOut = -not $workerCompleted -and $RunspaceTimeout -ne 0 -and $runtime.TotalSeconds -gt $RunspaceTimeout
+                    if ($workerCompleted -or $workerTimedOut) {
                         $script:completedCount++
-                        $timedOutTasks = $true
+                        $streams = $runspace.powershell.Streams
 
-                        #add logging details and cleanup
-                        $log.status = "TimedOut"
-                        Write-Verbose ($log | ConvertTo-Csv -Delimiter ";" -NoTypeInformation)[1]
-                        Write-Error "Runspace timed out at $($runtime.totalseconds) seconds for the object:`n$($runspace.object | Out-String)"
+                        try {
+                            if ($workerTimedOut) {
+                                $timedOutTasks = $true
 
-                        #Depending on how it hangs, we could still get stuck here as dispose calls a synchronous method on the powershell instance
-                        if (!$noCloseOnTimeout) { $runspace.powershell.dispose() }
-                        $runspace.Runspace = $null
-                        $runspace.powershell = $null
-                        $completedCount++
+                                #add logging details and cleanup
+                                $log.status = "TimedOut"
+                                Write-Verbose ($log | ConvertTo-Csv @splatLogCsv)[1]
+                                Write-Error "Runspace timed out at $($runtime.totalseconds) seconds for the object:`n$($runspace.object | Out-String)"
+                            } else {
+                                #check if there were errors
+                                if ($streams.Error.Count -gt 0) {
+                                    #set the logging info and move the file to completed
+                                    $log.status = "CompletedWithErrors"
+                                    Write-Verbose ($log | ConvertTo-Csv @splatLogCsv)[1]
+                                    foreach ($ErrorRecord in $streams.Error) {
+                                        Write-Error -ErrorRecord $ErrorRecord
+                                    }
+                                } else {
+                                    #add logging details and cleanup
+                                    $log.status = "Completed"
+                                    Write-Verbose ($log | ConvertTo-Csv @splatLogCsv)[1]
+                                }
+
+                                #everything is logged, clean up the runspace
+                                $runspace.powershell.EndInvoke($runspace.Runspace)
+                            }
+                        } finally {
+                            # EndInvoke can throw after the worker has already written diagnostics.
+                            # ErrorAction Stop can also stop error replay or timeout reporting.
+                            # Forward diagnostics before disposal, which can block for a timed-out worker.
+                            try {
+                                Write-WorkerDiagnostics -Worker $runspace
+                            } finally {
+                                #Depending on how it hangs, we could still get stuck here as dispose calls a synchronous method on the powershell instance
+                                try {
+                                    if (-not $workerTimedOut -or -not $NoCloseOnTimeout) {
+                                        $runspace.powershell.Dispose()
+                                    }
+                                } finally {
+                                    $runspace.Runspace = $null
+                                    $runspace.powershell = $null
+                                    $runspace.DiagnosticHost = $null
+                                }
+                            }
+                        }
                     }
-
                     #If runspace isn't null set more to true
                     ElseIf ($runspace.Runspace -ne $null ) {
                         $log = $null
@@ -334,7 +386,7 @@ function Invoke-Parallel {
 
                     #log the results if a log file was indicated
                     if ($logFile -and $log) {
-                        ($log | ConvertTo-Csv -Delimiter ";" -NoTypeInformation)[1] | Out-File $LogFile -append
+                        ($log | ConvertTo-Csv @splatLogCsv)[1] | Out-File $LogFile -append
                     }
                 }
 
@@ -422,7 +474,11 @@ function Invoke-Parallel {
 
         #If specified, add variables and modules/snapins to session state
         $sessionstate = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-        $sessionstate.Variables.Add((New-Object -TypeName System.Management.Automation.Runspaces.SessionStateVariableEntry -ArgumentList 'WarningPreference', 'SilentlyContinue', $null))
+        if ($WarningPreference -in "SilentlyContinue", "Ignore") {
+            # Keep ordinary worker warnings suppressed when the caller opts out.
+            $warningDefault = New-Object -TypeName System.Management.Automation.Runspaces.SessionStateVariableEntry -ArgumentList "WarningPreference", "SilentlyContinue", $null
+            $sessionstate.Variables.Add($warningDefault)
+        }
         if ($ImportVariables -and $UserVariables.count -gt 0) {
             foreach ($Variable in $UserVariables) {
                 $sessionstate.Variables.Add((New-Object -TypeName System.Management.Automation.Runspaces.SessionStateVariableEntry -ArgumentList $Variable.Name, $Variable.Value, $null) )
@@ -447,7 +503,124 @@ function Invoke-Parallel {
         }
 
         #Create runspace pool
-        $runspacepool = [runspacefactory]::CreateRunspacePool(1, $Throttle, $sessionstate, $Host)
+        # Sharing $Host prevents API hosts from receiving the caller's streams after a worker runs.
+        if (-not ("Dataplat.Dbatools.WorkerDiagnosticHost" -as [type])) {
+            $hostSource = @'
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.Management.Automation;
+using System.Management.Automation.Host;
+using System.Security;
+
+namespace Dataplat.Dbatools {
+    public sealed class WorkerDiagnosticHost : PSHost {
+        private readonly Guid id = Guid.NewGuid();
+        private readonly DiagnosticUI ui = new DiagnosticUI();
+
+        public override Guid InstanceId { get { return id; } }
+        public override string Name { get { return "dbatools worker diagnostic host"; } }
+        public override Version Version { get { return new Version(1, 0); } }
+        public override CultureInfo CurrentCulture { get { return CultureInfo.CurrentCulture; } }
+        public override CultureInfo CurrentUICulture { get { return CultureInfo.CurrentUICulture; } }
+        public override PSHostUserInterface UI { get { return ui; } }
+        public override void EnterNestedPrompt() { throw new NotSupportedException(); }
+        public override void ExitNestedPrompt() { throw new NotSupportedException(); }
+        public override void NotifyBeginApplication() { }
+        public override void NotifyEndApplication() { }
+        public override void SetShouldExit(int exitCode) { }
+
+        public IAsyncResult BeginInvoke(PowerShell worker) {
+            return worker.BeginInvoke<PSObject>(null, new PSInvocationSettings { Host = this }, null, null);
+        }
+
+        public string[] GetWarnings() { return ui.Warnings.ToArray(); }
+        public string[] GetVerboseMessages() { return ui.VerboseMessages.ToArray(); }
+
+#if HAS_INFORMATION_STREAM
+        public InformationDiagnostic[] GetInformation() { return ui.Information.ToArray(); }
+
+        public sealed class InformationDiagnostic {
+            public readonly InformationRecord Record;
+            public volatile bool WasDisplayed;
+
+            public InformationDiagnostic(InformationRecord record) { Record = record; }
+        }
+#endif
+
+        private sealed class DiagnosticUI : PSHostUserInterface {
+            public readonly ConcurrentQueue<string> Warnings = new ConcurrentQueue<string>();
+            public readonly ConcurrentQueue<string> VerboseMessages = new ConcurrentQueue<string>();
+
+#if HAS_INFORMATION_STREAM
+            private InformationDiagnostic pending;
+            public readonly ConcurrentQueue<InformationDiagnostic> Information = new ConcurrentQueue<InformationDiagnostic>();
+
+            public override void WriteInformation(InformationRecord record) {
+                pending = new InformationDiagnostic(record);
+                Information.Enqueue(pending);
+            }
+#endif
+
+            // PowerShell sends both silent and displayed records to WriteInformation. It then
+            // writes the text to the UI only when the worker requested display.
+            public override void Write(string value) {
+#if HAS_INFORMATION_STREAM
+                InformationDiagnostic item = pending;
+                pending = null;
+                if (item != null && item.Record.ToString() == value) {
+                    item.WasDisplayed = true;
+                }
+#endif
+            }
+
+            private void ClearPendingInformation() {
+#if HAS_INFORMATION_STREAM
+                pending = null;
+#endif
+            }
+
+            public override void Write(ConsoleColor foreground, ConsoleColor background, string value) { Write(value); }
+            public override void WriteLine(string value) { Write(value); }
+            public override void WriteLine(ConsoleColor foreground, ConsoleColor background, string value) { Write(value); }
+            public override void WriteDebugLine(string message) { ClearPendingInformation(); }
+            public override void WriteErrorLine(string value) { ClearPendingInformation(); }
+            public override void WriteProgress(long sourceId, ProgressRecord record) { ClearPendingInformation(); }
+            public override void WriteVerboseLine(string message) {
+                ClearPendingInformation();
+                VerboseMessages.Enqueue(message);
+            }
+            public override void WriteWarningLine(string message) {
+                ClearPendingInformation();
+                Warnings.Enqueue(message);
+            }
+            public override PSHostRawUserInterface RawUI { get { return null; } }
+            public override string ReadLine() { throw new NotSupportedException(); }
+            public override SecureString ReadLineAsSecureString() { throw new NotSupportedException(); }
+            public override int PromptForChoice(string caption, string message, Collection<ChoiceDescription> choices, int defaultChoice) { throw new NotSupportedException(); }
+            public override Dictionary<string, PSObject> Prompt(string caption, string message, Collection<FieldDescription> descriptions) { throw new NotSupportedException(); }
+            public override PSCredential PromptForCredential(string caption, string message, string userName, string targetName) { throw new NotSupportedException(); }
+            public override PSCredential PromptForCredential(string caption, string message, string userName, string targetName, PSCredentialTypes allowedTypes, PSCredentialUIOptions options) { throw new NotSupportedException(); }
+        }
+    }
+}
+'@
+            if ($PSVersionTable.PSVersion.Major -ge 5) {
+                $hostSource = "#define HAS_INFORMATION_STREAM$([Environment]::NewLine)$hostSource"
+            }
+            try {
+                Add-Type -TypeDefinition $hostSource -ErrorAction Stop
+            } catch {
+                # Another invocation may have loaded the same type while this one compiled it.
+                if (-not ("Dataplat.Dbatools.WorkerDiagnosticHost" -as [type])) {
+                    throw
+                }
+            }
+        }
+        $runspacepool = [runspacefactory]::CreateRunspacePool($sessionstate)
+        $null = $runspacepool.SetMaxRunspaces($Throttle)
         $runspacepool.Open()
 
         Write-Verbose "Creating empty collection to hold runspace jobs"
@@ -462,7 +635,7 @@ function Invoke-Parallel {
         #Set up log file if specified
         if ( $LogFile -and (-not (Test-Path $LogFile) -or $AppendLog -eq $false)) {
             New-Item -ItemType file -Path $logFile -Force | Out-Null
-            ("" | Select-Object -Property Date, Action, Runtime, Status, Details | ConvertTo-Csv -NoTypeInformation -Delimiter ";")[0] | Out-File $LogFile
+            ("" | Select-Object -Property Date, Action, Runtime, Status, Details | ConvertTo-Csv @splatLogCsv)[0] | Out-File $LogFile
         }
 
         #write initial log entry
@@ -473,7 +646,7 @@ function Invoke-Parallel {
         $log.Status = "Started"
         $log.Details = $null
         if ($logFile) {
-            ($log | ConvertTo-Csv -Delimiter ";" -NoTypeInformation)[1] | Out-File $LogFile -Append
+            ($log | ConvertTo-Csv @splatLogCsv)[1] | Out-File $LogFile -Append
         }
         $timedOutTasks = $false
         #endregion INIT
@@ -520,13 +693,14 @@ function Invoke-Parallel {
                 $powershell.RunspacePool = $runspacepool
 
                 #Create a temporary collection for each runspace
-                $temp = "" | Select-Object PowerShell, StartTime, object, Runspace
+                $temp = "" | Select-Object PowerShell, StartTime, object, Runspace, DiagnosticHost
                 $temp.PowerShell = $powershell
                 $temp.StartTime = Get-Date
                 $temp.object = $object
 
                 #Save the handle output when calling BeginInvoke() that will be used later to end the runspace
-                $temp.Runspace = $powershell.BeginInvoke()
+                $temp.DiagnosticHost = New-Object Dataplat.Dbatools.WorkerDiagnosticHost
+                $temp.Runspace = $temp.DiagnosticHost.BeginInvoke($powershell)
                 $startedCount++
 
                 #Add the temp tracking info to $runspaces collection
@@ -556,17 +730,26 @@ function Invoke-Parallel {
 
             Get-RunspaceData -wait
         } finally {
-            #Close the runspace pool, unless we specified no close on timeout and something timed out
-            if ( ($timedOutTasks -eq $false) -or ( ($timedOutTasks -eq $true) -and ($noCloseOnTimeout -eq $false) ) ) {
-                Write-Verbose "Closing the runspace pool"
-                $runspacepool.close()
-            }
-            #collect garbage
-            [gc]::Collect()
-            # Get-RunspaceData draws the bar, and a throw or Ctrl+C leaves the try early, so it is completed here.
-            # Last, so that a completion that throws ($ProgressPreference = "Stop") cannot skip the cleanup above.
-            if (-not $quiet) {
-                Write-Progress -Id $ProgressId -Activity $Activity -Status $Status -Completed
+            try {
+                # A stopping error can leave other workers unprocessed. Replay what they wrote before closing the pool.
+                foreach ($worker in $runspaces) {
+                    if ($worker.Runspace) {
+                        Write-WorkerDiagnostics -Worker $worker
+                    }
+                }
+            } finally {
+                #Close the runspace pool, unless we specified no close on timeout and something timed out
+                if ( ($timedOutTasks -eq $false) -or ( ($timedOutTasks -eq $true) -and ($noCloseOnTimeout -eq $false) ) ) {
+                    Write-Verbose "Closing the runspace pool"
+                    $runspacepool.close()
+                }
+                #collect garbage
+                [gc]::Collect()
+                # Get-RunspaceData draws the bar, and a throw or Ctrl+C leaves the try early, so it is completed here.
+                # Last, so that a completion that throws ($ProgressPreference = "Stop") cannot skip the cleanup above.
+                if (-not $quiet) {
+                    Write-Progress -Id $ProgressId -Activity $Activity -Status $Status -Completed
+                }
             }
         }
         [System.Management.Automation.Runspaces.Runspace]::DefaultRunspace = $defaultrunspace

@@ -49,24 +49,69 @@ param(
     [string]$ImageId,
     [int]$BudgetAmount = 600,
     [string]$BudgetEmail = "clemaire@gmail.com",
-    [switch]$SkipVmss
+    [switch]$SkipVmss,
+    [switch]$OutageAlert,
+    [string]$Environment = "sponsorship"
 )
 
 $ErrorActionPreference = "Stop"
-$subscriptionId = az account show --query id --output tsv --only-show-errors
-$tenantId = az account show --query tenantId --output tsv --only-show-errors
+
+. "$PSScriptRoot/fleet-environment.ps1"
+$fleetEnvironment = Get-FleetEnvironment -Name $Environment
+if (-not $PSBoundParameters.ContainsKey("ResourceGroup")) {
+    $ResourceGroup = $fleetEnvironment.resourceGroup
+}
+if (-not $PSBoundParameters.ContainsKey("Location")) {
+    $Location = $fleetEnvironment.location
+}
+if (-not $PSBoundParameters.ContainsKey("VmssName")) {
+    $VmssName = $fleetEnvironment.vmss
+}
+if (-not $PSBoundParameters.ContainsKey("GalleryResourceGroup")) {
+    $GalleryResourceGroup = $fleetEnvironment.galleryResourceGroup
+}
+if (-not $PSBoundParameters.ContainsKey("BudgetAmount")) {
+    $BudgetAmount = $fleetEnvironment.budgetUsd
+}
+$subscriptionId = $fleetEnvironment.subscriptionId
+if ($OutageAlert -and $SkipVmss) {
+    throw "OutageAlert requires the scale set"
+}
+$tenantId = az account show --subscription $subscriptionId --query tenantId --output tsv --only-show-errors
+Assert-FleetAz "read target tenant"
+if (-not $tenantId) {
+    throw "Missing target tenant"
+}
+$rgScope = "/subscriptions/$subscriptionId/resourceGroups/$ResourceGroup"
+if ($fleetEnvironment.oidcIdentity -eq "entraApp") {
+    # Directory commands reject --subscription. Graph via az rest uses the CLI
+    # default tenant too, so require a match before entering the Entra branch.
+    $defaultTenant = az rest --subscription $subscriptionId --method get --uri "https://graph.microsoft.com/v1.0/organization" --query "value[0].id" --output tsv --only-show-errors
+    Assert-FleetAz "verify default tenant"
+    if ($tenantId -ne $defaultTenant) {
+        throw "The CLI default tenant must match the Entra application tenant"
+    }
+}
 
 Write-Host "== resource group $ResourceGroup" -ForegroundColor Cyan
-$null = az group create --name $ResourceGroup --location $Location --tags project=dbatools purpose=ci-runners --output none --only-show-errors
+$groupExists = az group exists --subscription $subscriptionId --name $ResourceGroup --output tsv --only-show-errors
+Assert-FleetAz "read resource group"
+if ($groupExists -eq "false") {
+    az group create --subscription $subscriptionId --name $ResourceGroup --location $Location --tags project=dbatools purpose=ci-runners --output none --only-show-errors
+    Assert-FleetAz "create resource group"
+} elseif ($groupExists -ne "true") {
+    throw "Unknown resource group state"
+}
 
 Write-Host "== NSG $NsgName (default deny inbound, no allow rules)" -ForegroundColor Cyan
-$nsgExists = az network nsg show --resource-group $ResourceGroup --name $NsgName --only-show-errors 2>$null
+$nsgExists = Get-FleetResourceId -SubscriptionId $subscriptionId -Command @("network", "nsg", "show", "--resource-group", $ResourceGroup, "--name", $NsgName)
 if (-not $nsgExists) {
-    $null = az network nsg create --resource-group $ResourceGroup --name $NsgName --output none --only-show-errors
+    $null = az network nsg create --resource-group $ResourceGroup --name $NsgName --output none --subscription $subscriptionId --only-show-errors
+    Assert-FleetAz "create NSG"
 }
 
 Write-Host "== VNet $VnetName / subnet $SubnetName" -ForegroundColor Cyan
-$vnetExists = az network vnet show --resource-group $ResourceGroup --name $VnetName --only-show-errors 2>$null
+$vnetExists = Get-FleetResourceId -SubscriptionId $subscriptionId -Command @("network", "vnet", "show", "--resource-group", $ResourceGroup, "--name", $VnetName)
 if (-not $vnetExists) {
     $splatVnetArgs = @(
         "network", "vnet", "create",
@@ -78,7 +123,8 @@ if (-not $vnetExists) {
         "--network-security-group", $NsgName,
         "--output", "none"
     )
-    az @splatVnetArgs --only-show-errors
+    az @splatVnetArgs --subscription $subscriptionId --only-show-errors
+    Assert-FleetAz "create VNet"
 }
 
 if (-not $SkipVmss) {
@@ -86,7 +132,7 @@ if (-not $SkipVmss) {
         throw "provide -ImageId (gallery image resource id) or use -SkipVmss"
     }
     Write-Host "== VMSS $VmssName (Flexible, capacity 0, ephemeral OS)" -ForegroundColor Cyan
-    $vmssExists = az vmss show --resource-group $ResourceGroup --name $VmssName --only-show-errors 2>$null
+    $vmssExists = Get-FleetResourceId -SubscriptionId $subscriptionId -Command @("vmss", "show", "--resource-group", $ResourceGroup, "--name", $VmssName)
     if (-not $vmssExists) {
         $password = "Db" + (-join ((65..90) + (97..122) + (48..57) | Get-Random -Count 16 | ForEach-Object { [char]$_ })) + "!3z"
         $splatVmssArgs = @(
@@ -99,7 +145,7 @@ if (-not $SkipVmss) {
             "--vm-sku", $VmSku,
             "--instance-count", "0",
             "--admin-username", "dbatools",
-            "--admin-password", $password,
+            "--admin-password", "@-",
             "--vnet-name", $VnetName,
             "--subnet", $SubnetName,
             "--public-ip-per-vm",
@@ -109,39 +155,70 @@ if (-not $SkipVmss) {
             "--os-disk-caching", "ReadOnly",
             "--output", "none"
         )
-        az @splatVmssArgs --only-show-errors
+        $password | az @splatVmssArgs --subscription $subscriptionId --only-show-errors 2>$null
+        Assert-FleetAz "create scale set"
     }
 }
 
-Write-Host "== Entra app $AppName + OIDC federated credential" -ForegroundColor Cyan
-$appId = az ad app list --display-name $AppName --query "[0].appId" --output tsv --only-show-errors
-if (-not $appId) {
-    $appId = az ad app create --display-name $AppName --query appId --output tsv --only-show-errors
+$fedName = "github-$DefaultBranch"
+$issuer = "https://token.actions.githubusercontent.com"
+$subject = "repo:${Repo}:ref:refs/heads/$DefaultBranch"
+$audience = "api://AzureADTokenExchange"
+if ($fleetEnvironment.oidcIdentity -eq "managedIdentity") {
+    $identityScope = "$rgScope/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$AppName"
+    $identity = Get-FleetResourceId -SubscriptionId $subscriptionId -Command @("identity", "show", "--resource-group", $ResourceGroup, "--name", $AppName)
+    if (-not $identity) {
+        az identity create --subscription $subscriptionId --resource-group $ResourceGroup --name $AppName --location $Location --output none --only-show-errors
+        Assert-FleetAz "create managed identity"
+    }
+    $details = az identity show --subscription $subscriptionId --resource-group $ResourceGroup --name $AppName --output json --only-show-errors | ConvertFrom-Json
+    Assert-FleetAz "read managed identity"
+    $appId = $details.clientId
+    $spId = $details.principalId
+    $credential = @{
+        issuer    = $issuer
+        subject   = $subject
+        audiences = @($audience)
+    }
+    $uri = "https://management.azure.com$identityScope/federatedIdentityCredentials/$fedName" + "?api-version=2023-01-31"
+    @{ properties = $credential } | ConvertTo-Json -Depth 5 -Compress | az rest --subscription $subscriptionId --method put --uri $uri --body "@-" --output none --only-show-errors
+    Assert-FleetAz "configure managed identity federation"
+} elseif ($fleetEnvironment.oidcIdentity -eq "entraApp") {
+    $appId = az ad app list --display-name $AppName --query "[0].appId" --output tsv --only-show-errors
+    Assert-FleetAz "find application"
+    if (-not $appId) {
+        $appId = az ad app create --display-name $AppName --query appId --output tsv --only-show-errors
+        Assert-FleetAz "create application"
+    }
+    $spId = az ad sp list --filter "appId eq '$appId'" --query "[0].id" --output tsv --only-show-errors
+    Assert-FleetAz "find principal"
+    if (-not $spId) {
+        $spId = az ad sp create --id $appId --query id --output tsv --only-show-errors
+        Assert-FleetAz "create principal"
+    }
+    $fedNames = az ad app federated-credential list --id $appId --query "[].name" --output tsv --only-show-errors
+    Assert-FleetAz "read federation"
+    if ($fedNames -notcontains $fedName) {
+        $credential = @{
+            name      = $fedName
+            issuer    = $issuer
+            subject   = $subject
+            audiences = @($audience)
+        }
+        $credential | ConvertTo-Json -Compress | az ad app federated-credential create --id $appId --parameters "@-" --output none --only-show-errors
+        Assert-FleetAz "configure federation"
+    }
+} else {
+    throw "Unknown identity type"
 }
-$spId = az ad sp show --id $appId --query id --output tsv --only-show-errors 2>$null
-if (-not $spId) {
-    $spId = az ad sp create --id $appId --query id --output tsv --only-show-errors
-}
-$fedName = "github-$($DefaultBranch)"
-$fedNames = az ad app federated-credential list --id $appId --query "[].name" --output tsv --only-show-errors
-if ($fedNames -notcontains $fedName) {
-    $fedJson = @"
-{
-  "name": "$fedName",
-  "issuer": "https://token.actions.githubusercontent.com",
-  "subject": "repo:$Repo`:ref:refs/heads/$DefaultBranch",
-  "audiences": ["api://AzureADTokenExchange"]
-}
-"@
-    $fedPath = Join-Path $env:TEMP "dbatools-fed.json"
-    Set-Content -Path $fedPath -Value $fedJson
-    $null = az ad app federated-credential create --id $appId --parameters "@$fedPath" --output none --only-show-errors
-    Remove-Item -Path $fedPath -Force
+if (-not $appId -or -not $spId) {
+    throw "Incomplete CI identity"
 }
 
 Write-Host "== custom role dbatools-ci-operator" -ForegroundColor Cyan
 $roleName = "dbatools-ci-operator"
-$roleExists = az role definition list --name $roleName --query "[0].roleName" --output tsv --only-show-errors
+$roleExists = az role definition list --subscription $subscriptionId --scope $rgScope --name $roleName --query "[0].roleName" --output tsv --only-show-errors
+Assert-FleetAz "read operator role"
 if (-not $roleExists) {
     $roleJson = @"
 {
@@ -189,51 +266,134 @@ if (-not $roleExists) {
   "AssignableScopes": ["/subscriptions/$subscriptionId/resourceGroups/$ResourceGroup"]
 }
 "@
-    $rolePath = Join-Path $env:TEMP "dbatools-role.json"
-    Set-Content -Path $rolePath -Value $roleJson
-    $null = az role definition create --role-definition "@$rolePath" --only-show-errors
-    Remove-Item -Path $rolePath -Force
+    $roleJson | az role definition create --subscription $subscriptionId --role-definition "@-" --output none --only-show-errors
+    Assert-FleetAz "create operator role"
     Start-Sleep -Seconds 15
 }
 
 Write-Host "== role assignments" -ForegroundColor Cyan
-$rgScope = "/subscriptions/$subscriptionId/resourceGroups/$ResourceGroup"
+$operator = Get-FleetOperatorRole -SubscriptionId $subscriptionId -Scope $rgScope
 $galleryScope = "/subscriptions/$subscriptionId/resourceGroups/$GalleryResourceGroup"
 $assignments = @(
-    [PSCustomObject]@{ Role = $roleName; Scope = $rgScope }
-    [PSCustomObject]@{ Role = "Reader"; Scope = $galleryScope }
-    [PSCustomObject]@{ Role = "Cost Management Reader"; Scope = "/subscriptions/$subscriptionId" }
+    @{ Role = $operator; Scope = $rgScope }
+    @{ Role = "acdd72a7-3385-48ef-bd42-f606fba81ae7"; Scope = $galleryScope }
+    @{ Role = "72fafb9e-0641-4937-9268-a91bfd8191a3"; Scope = "/subscriptions/$subscriptionId" }
 )
 foreach ($assignment in $assignments) {
-    $existing = az role assignment list --assignee $appId --role $assignment.Role --scope $assignment.Scope --query "[0].id" --output tsv --only-show-errors
-    if (-not $existing) {
-        $null = az role assignment create --assignee-object-id $spId --assignee-principal-type ServicePrincipal --role $assignment.Role --scope $assignment.Scope --output none --only-show-errors
+    $splatGrant = @{
+        SubscriptionId = $subscriptionId
+        Principal      = $spId
+        Role           = $assignment.Role
+        Scope          = $assignment.Scope
+    }
+    Grant-FleetRole @splatGrant
+}
+
+function Set-FleetAlertResource {
+    param([string]$Path, [hashtable]$Body)
+    $uri = "https://management.azure.com$rgScope/providers/$Path"
+    $Body | ConvertTo-Json -Depth 12 -Compress | az rest --subscription $subscriptionId --method put --uri $uri --body "@-" --output none --only-show-errors
+    Assert-FleetAz "configure $Path"
+}
+
+$owner = $fleetEnvironment.notify -eq "ownerRole" -and -not $PSBoundParameters.ContainsKey("BudgetEmail")
+$groupPath = "Microsoft.Insights/actionGroups/dbatools-ci-outage"
+$groupId = "$rgScope/providers/$groupPath"
+if ($owner -or $OutageAlert) {
+    $receiver = @{
+        name                 = "CI"
+        useCommonAlertSchema = $true
+    }
+    $group = @{
+        groupShortName = "dbatools-ci"
+        enabled        = $true
+    }
+    if ($owner) {
+        $receiver.roleId = "8e3af657-a8ff-443c-a75c-2fe8c4bcb635"
+        $group.armRoleReceivers = @($receiver)
+    } else {
+        $receiver.emailAddress = $BudgetEmail
+        $group.emailReceivers = @($receiver)
+    }
+    $path = $groupPath + "?api-version=2023-01-01"
+    if ($owner -or -not (Get-FleetResourceId -SubscriptionId $subscriptionId -Command @("rest", "--method", "get", "--uri", "https://management.azure.com$rgScope/providers/$path"))) {
+        Set-FleetAlertResource -Path $path -Body @{ location = "global"; properties = $group }
     }
 }
 
-Write-Host "== monthly budget $BudgetAmount on $ResourceGroup" -ForegroundColor Cyan
-$startDate = (Get-Date -Day 1).ToString("yyyy-MM-01")
-$endDate = (Get-Date -Day 1).AddYears(5).ToString("yyyy-MM-01")
-$budgetJson = @"
-{
-  "properties": {
-    "category": "Cost",
-    "amount": $BudgetAmount,
-    "timeGrain": "Monthly",
-    "timePeriod": { "startDate": "$startDate", "endDate": "$endDate" },
-    "notifications": {
-      "actual50": { "enabled": true, "operator": "GreaterThan", "threshold": 50, "contactEmails": ["$BudgetEmail"], "thresholdType": "Actual" },
-      "actual80": { "enabled": true, "operator": "GreaterThan", "threshold": 80, "contactEmails": ["$BudgetEmail"], "thresholdType": "Actual" },
-      "actual100": { "enabled": true, "operator": "GreaterThan", "threshold": 100, "contactEmails": ["$BudgetEmail"], "thresholdType": "Actual" }
+$budgetPath = "Microsoft.Consumption/budgets/dbatools-ci-budget?api-version=2023-05-01"
+$budgetUri = "https://management.azure.com$rgScope/providers/$budgetPath"
+$period = az rest --subscription $subscriptionId --method get --uri $budgetUri --query properties.timePeriod --output json --only-show-errors 2>&1
+if ($LASTEXITCODE -ne 0) {
+    # Consumption returns a numeric code for an absent resource-group budget.
+    $missingBudget = "$period" -match """code""\s*:\s*""404""" -and "$period" -match "No budget found matching budgetName: dbatools-ci-budget\b"
+    if (-not $missingBudget -and "$period" -notmatch "\b(BudgetNotFound|ResourceNotFound|NotFound)\b") {
+        throw "Cannot verify the budget period"
     }
-  }
+    $start = [datetime]::UtcNow
+    $period = @{
+        startDate = $start.ToString("yyyy-MM-01")
+        endDate   = $start.AddYears(5).ToString("yyyy-MM-01")
+    }
+} else {
+    $period = $period | ConvertFrom-Json
+    if (-not $period.startDate) {
+        throw "Existing budget has no start date"
+    }
 }
-"@
-$budgetPath = Join-Path $env:TEMP "dbatools-budget.json"
-Set-Content -Path $budgetPath -Value $budgetJson
-$budgetUri = "https://management.azure.com$rgScope/providers/Microsoft.Consumption/budgets/dbatools-ci-budget?api-version=2023-05-01"
-$null = az rest --method put --uri $budgetUri --body "@$budgetPath" --only-show-errors
-Remove-Item -Path $budgetPath -Force
+$notifications = @{}
+foreach ($threshold in 50, 80, 100) {
+    $notification = @{
+        enabled       = $true
+        operator      = "GreaterThan"
+        threshold     = $threshold
+        thresholdType = "Actual"
+        contactEmails = @()
+    }
+    if ($owner) {
+        $notification.contactGroups = @($groupId)
+    } else {
+        $notification.contactEmails = @($BudgetEmail)
+    }
+    $notifications["actual$threshold"] = $notification
+}
+$budget = @{
+    category      = "Cost"
+    amount        = $BudgetAmount
+    timeGrain     = "Monthly"
+    timePeriod    = $period
+    notifications = $notifications
+}
+Set-FleetAlertResource -Path $budgetPath -Body @{ properties = $budget }
+
+if ($OutageAlert) {
+    $conditions = foreach ($aggregation in "Count", "Average") {
+        $count = $aggregation -eq "Count"
+        @{
+            name            = "Cpu$aggregation"
+            criterionType   = "StaticThresholdCriterion"
+            metricName      = "Percentage CPU"
+            metricNamespace = "Microsoft.Compute/virtualMachineScaleSets"
+            timeAggregation = $aggregation
+            operator        = if ($count) { "GreaterThan" } else { "LessThan" }
+            threshold       = if ($count) { 2880 } else { 2 }
+        }
+    }
+    $alert = @{
+        severity            = 2
+        enabled             = $true
+        scopes              = @("$rgScope/providers/Microsoft.Compute/virtualMachineScaleSets/$VmssName")
+        evaluationFrequency = "PT1H"
+        windowSize          = "PT6H"
+        criteria            = @{
+            "odata.type" = "Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria"
+            allOf        = @($conditions)
+        }
+        actions             = @(@{ actionGroupId = $groupId })
+    }
+    $path = "Microsoft.Insights/metricAlerts/Probably%20an%20outage%20-%20CI%20runners%20idle%20for%206%20hours?api-version=2018-03-01"
+    Set-FleetAlertResource -Path $path -Body @{ location = "global"; properties = $alert }
+}
 
 Write-Host ""
 Write-Host "== done. GitHub OIDC values for repo variables:" -ForegroundColor Green

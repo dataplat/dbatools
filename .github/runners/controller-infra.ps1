@@ -65,15 +65,49 @@ param(
     [string]$GitHubAppId,
     [string]$GitHubInstallationId,
     [ValidateSet("true", "false")]
-    [string]$DryRun = "true"
+    [string]$DryRun = "true",
+    [switch]$LeaseOnly,
+    [ValidateScript({ $PSItem -eq 0 -or $PSItem -ge 4 })]
+    [int]$QuotaCeilingCores,
+    [string]$Environment = "sponsorship"
 )
 
 $ErrorActionPreference = "Stop"
+
+. "$PSScriptRoot/fleet-environment.ps1"
+$fleetEnvironment = Get-FleetEnvironment -Name $Environment
+if (-not $PSBoundParameters.ContainsKey("SubscriptionId")) {
+    $SubscriptionId = $fleetEnvironment.subscriptionId
+}
+if (-not $PSBoundParameters.ContainsKey("ResourceGroup")) {
+    $ResourceGroup = $fleetEnvironment.resourceGroup
+}
+if (-not $PSBoundParameters.ContainsKey("Location")) {
+    $Location = $fleetEnvironment.location
+}
+if (-not $PSBoundParameters.ContainsKey("VmssName")) {
+    $VmssName = $fleetEnvironment.vmss
+}
+if (-not $PSBoundParameters.ContainsKey("StorageAccount")) {
+    $StorageAccount = $fleetEnvironment.storageAccount
+}
+if (-not $PSBoundParameters.ContainsKey("FunctionAppName")) {
+    $FunctionAppName = $fleetEnvironment.functionApp
+}
+if (-not $PSBoundParameters.ContainsKey("KeyVaultName")) {
+    $KeyVaultName = $fleetEnvironment.keyVault
+}
+if ($fleetEnvironment.quotaCeilingCores -and -not $PSBoundParameters.ContainsKey("QuotaCeilingCores")) {
+    $QuotaCeilingCores = $fleetEnvironment.quotaCeilingCores
+}
 # Built-in role: Key Vault Secrets User. Referenced by ID because the display name is
 # localized in some tenants and az matches it literally.
 $keyVaultSecretsUserRoleId = "4633458b-17de-408a-b874-0445c86b69e6"
 $keyVaultSecretsOfficerRoleId = "b86a8fe4-44ce-4948-aee5-eccb2c155cd7"
-$operatorRoleId = "c1ff6fe2-a25f-415b-bfb8-852a9c81cbfc"
+$functionLocation = $fleetEnvironment.functionLocation
+if ($PSBoundParameters.ContainsKey("Location")) {
+    $functionLocation = $Location
+}
 # Built-in role: Cost Management Reader. dbatools-ci-operator carries no cost actions, so
 # without this the weekly spend report gets a 403 and posts "unavailable" forever. The
 # GitHub Actions identity never needed it declared here because it happens to hold the
@@ -83,8 +117,31 @@ $operatorRoleId = "c1ff6fe2-a25f-415b-bfb8-852a9c81cbfc"
 $costManagementReaderRoleId = "72fafb9e-0641-4937-9268-a91bfd8191a3"
 $rgScope = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
 
+$lockScope = "$rgScope/providers/Microsoft.Storage/storageAccounts/$StorageAccount/blobServices/default/containers/fleet-reconcile"
+if ($LeaseOnly) {
+    $principal = az functionapp identity show --subscription $SubscriptionId --resource-group $ResourceGroup --name $FunctionAppName --query principalId --output tsv --only-show-errors
+    Assert-FleetAz "read function identity"
+    if (-not $principal) {
+        throw "Function identity missing"
+    }
+    $uri = "https://management.azure.com$lockScope" + "?api-version=2023-05-01"
+    az rest --subscription $SubscriptionId --method put --uri $uri --body "{}" --output none --only-show-errors
+    Assert-FleetAz "create lease container"
+    $splatLease = @{
+        SubscriptionId = $SubscriptionId
+        Scope          = $lockScope
+        Principal      = $principal
+        Role           = "ba92f5b4-2d11-453d-a403-e96b0029c9fe"
+    }
+    Grant-FleetRole @splatLease
+    az functionapp config appsettings set --subscription $SubscriptionId --resource-group $ResourceGroup --name $FunctionAppName --settings "FLEET_LOCK_ACCOUNT=$StorageAccount" --output none --only-show-errors
+    Assert-FleetAz "set lease account"
+    return
+}
+
+$operatorRoleId = Get-FleetOperatorRole -SubscriptionId $SubscriptionId -Scope $rgScope
 Write-Host "== storage account $StorageAccount" -ForegroundColor Cyan
-$storageExists = az storage account show --name $StorageAccount --resource-group $ResourceGroup --subscription $SubscriptionId --only-show-errors 2>$null
+$storageExists = Get-FleetResourceId -SubscriptionId $subscriptionId -Command @("storage", "account", "show", "--resource-group", $ResourceGroup, "--name", $StorageAccount)
 if (-not $storageExists) {
     $splatStorageArgs = @(
         "storage", "account", "create",
@@ -98,6 +155,7 @@ if (-not $storageExists) {
         "--output", "none"
     )
     az @splatStorageArgs --only-show-errors
+    Assert-FleetAz "complete Storage operation"
 }
 
 Write-Host "== queue $QueueName" -ForegroundColor Cyan
@@ -106,7 +164,7 @@ Write-Host "== queue $QueueName" -ForegroundColor Cyan
 # to the CLI would put it in this process's argv, where anything that can list processes can
 # read it. The control-plane PUT needs no key at all and is idempotent.
 $queueUri = "https://management.azure.com$rgScope/providers/Microsoft.Storage/storageAccounts/$StorageAccount/queueServices/default/queues/$QueueName" + "?api-version=2023-05-01"
-$null = az rest --method put --uri $queueUri --body "{}" --only-show-errors
+$null = az rest --subscription $SubscriptionId --method put --uri $queueUri --body "{}" --only-show-errors
 if ($LASTEXITCODE -ne 0) {
     throw "could not create queue $QueueName on $StorageAccount"
 }
@@ -115,22 +173,25 @@ if ($LASTEXITCODE -ne 0) {
 # to the Function host containers, app package or queues.
 $lockScope = "$rgScope/providers/Microsoft.Storage/storageAccounts/$StorageAccount/blobServices/default/containers/fleet-reconcile"
 $lockUri = "https://management.azure.com$lockScope" + "?api-version=2023-05-01"
-$null = az rest --method put --uri $lockUri --body "{}" --only-show-errors
+$null = az rest --subscription $SubscriptionId --method put --uri $lockUri --body "{}" --only-show-errors
 if ($LASTEXITCODE -ne 0) {
     throw "could not provision the fleet-reconcile lock container"
 }
 
 Write-Host "== Log Analytics workspace $WorkspaceName" -ForegroundColor Cyan
-$splatWorkspaceArgs = @(
-    "monitor", "log-analytics", "workspace", "create",
-    "--resource-group", $ResourceGroup,
-    "--workspace-name", $WorkspaceName,
-    "--location", $Location,
-    "--subscription", $SubscriptionId,
-    "--query", "id",
-    "--output", "tsv"
-)
-$workspaceId = az @splatWorkspaceArgs --only-show-errors
+$workspaceUri = "https://management.azure.com$rgScope/providers/Microsoft.OperationalInsights/workspaces/$WorkspaceName" + "?api-version=2023-09-01"
+$workspaceId = Get-FleetResourceId -SubscriptionId $SubscriptionId -Command @("rest", "--method", "get", "--uri", $workspaceUri)
+if (-not $workspaceId) {
+    $workspace = @{
+        location   = $Location
+        properties = @{ sku = @{ name = "PerGB2018" } }
+    }
+    $workspaceId = $workspace | ConvertTo-Json -Compress | az rest --subscription $SubscriptionId --method put --uri $workspaceUri --body "@-" --query id --output tsv --only-show-errors
+    Assert-FleetAz "create workspace"
+}
+if (-not $workspaceId) {
+    throw "No Log Analytics workspace id"
+}
 
 Write-Host "== Application Insights $InsightsName" -ForegroundColor Cyan
 # Deliberately ARM rather than `az monitor app-insights component create`: that command
@@ -153,23 +214,26 @@ $insightsJson = @"
 $insightsPath = Join-Path ([System.IO.Path]::GetTempPath()) "dbatools-fleet-insights-$([System.Guid]::NewGuid().ToString("N")).json"
 try {
     Set-Content -Path $insightsPath -Value $insightsJson
-    $null = az rest --method put --uri $insightsUri --body "@$insightsPath" --only-show-errors
+    $null = az rest --subscription $SubscriptionId --method put --uri $insightsUri --body "@$insightsPath" --only-show-errors
+    Assert-FleetAz "create Application Insights"
 } finally {
     Remove-Item -Path $insightsPath -Force -ErrorAction SilentlyContinue
 }
 $splatConnectionArgs = @(
     "rest", "--method", "get",
+    "--subscription", $SubscriptionId,
     "--uri", $insightsUri,
     "--query", "properties.ConnectionString",
     "--output", "tsv"
 )
-$insightsConnection = az @splatConnectionArgs --only-show-errors
+$insightsConnection = az @splatConnectionArgs --only-show-errors 2>$null
+Assert-FleetAz "complete Connection operation"
 if (-not $insightsConnection) {
     throw "Application Insights $InsightsName has no connection string"
 }
 
 Write-Host "== Key Vault $KeyVaultName (RBAC authorization)" -ForegroundColor Cyan
-$vaultExists = az keyvault show --name $KeyVaultName --resource-group $ResourceGroup --subscription $SubscriptionId --only-show-errors 2>$null
+$vaultExists = Get-FleetResourceId -SubscriptionId $subscriptionId -Command @("keyvault", "show", "--resource-group", $ResourceGroup, "--name", $KeyVaultName)
 if (-not $vaultExists) {
     $splatVaultArgs = @(
         "keyvault", "create",
@@ -181,17 +245,19 @@ if (-not $vaultExists) {
         "--output", "none"
     )
     az @splatVaultArgs --only-show-errors
+    Assert-FleetAz "complete Vault operation"
 }
 
 Write-Host "== Function App $FunctionAppName (Flex Consumption, PowerShell 7.6)" -ForegroundColor Cyan
-$functionExists = az functionapp show --name $FunctionAppName --resource-group $ResourceGroup --subscription $SubscriptionId --only-show-errors 2>$null
+$functionUri = "https://management.azure.com$rgScope/providers/Microsoft.Web/sites/$FunctionAppName" + "?api-version=2024-11-01"
+$functionExists = Get-FleetResourceId -SubscriptionId $SubscriptionId -Command @("rest", "--method", "get", "--uri", $functionUri)
 if (-not $functionExists) {
     # Limit routine scale-out. A lease also covers overlapping host replacements.
     $splatFunctionArgs = @(
         "functionapp", "create",
         "--name", $FunctionAppName,
         "--resource-group", $ResourceGroup,
-        "--flexconsumption-location", $Location,
+        "--flexconsumption-location", $functionLocation,
         "--runtime", "powershell",
         "--runtime-version", "7.6",
         "--instance-memory", "2048",
@@ -203,6 +269,7 @@ if (-not $functionExists) {
         "--output", "none"
     )
     az @splatFunctionArgs --only-show-errors
+    Assert-FleetAz "complete Function operation"
 }
 
 $splatIdentityArgs = @(
@@ -214,6 +281,7 @@ $splatIdentityArgs = @(
     "--output", "tsv"
 )
 $principalId = az @splatIdentityArgs --only-show-errors
+Assert-FleetAz "complete Identity operation"
 if (-not $principalId) {
     throw "Function App $FunctionAppName has no system-assigned identity"
 }
@@ -252,6 +320,34 @@ $assignments = @(
     }
 )
 
+if ($fleetEnvironment.quotaReader) {
+    $scope = "/subscriptions/$SubscriptionId"
+    $roleName = "dbatools-ci-quota-reader"
+    $action = "Microsoft.Compute/locations/usages/read"
+    $role = az role definition list --subscription $SubscriptionId --scope $scope --name $roleName --query "[0]" --output json --only-show-errors | ConvertFrom-Json
+    Assert-FleetAz "read quota role"
+    if (-not $role) {
+        $definition = @{
+            Name             = $roleName
+            Description      = "Read compute usage for runner capacity planning"
+            Actions          = @($action)
+            AssignableScopes = @($scope)
+        }
+        $role = $definition | ConvertTo-Json -Compress | az role definition create --subscription $SubscriptionId --role-definition "@-" --output json --only-show-errors | ConvertFrom-Json
+        Assert-FleetAz "create quota role"
+    }
+    if (-not $role.name -or ($role.permissions.actions -join ",") -ne $action -or $role.permissions.dataActions) {
+        throw "Unexpected permissions in quota role"
+    }
+    $assignments += @{
+        Principal = $principalId
+        Type      = "ServicePrincipal"
+        Role      = $role.name
+        Scope     = $scope
+        Label     = "controller identity: subscription compute usage"
+    }
+}
+
 # The vault is RBAC-authorized, and subscription Owner carries no data-plane rights, so
 # the human who has to put the App private key in the vault needs an explicit grant.
 #
@@ -260,15 +356,20 @@ $assignments = @(
 # on a workstation whose default lives in another tenant it returns a guest object ID
 # that this directory has never heard of -- the role assignment then fails with
 # PrincipalNotFound naming an ID that looks perfectly valid.
-$graphToken = az account get-access-token --subscription $SubscriptionId --resource "https://graph.microsoft.com" --query accessToken --output tsv --only-show-errors
+$graphToken = az account get-access-token --subscription $SubscriptionId --resource "https://graph.microsoft.com" --query accessToken --output tsv --only-show-errors 2>$null
+Assert-FleetAz "resolve directory access"
 $signedInUserId = $null
 if ($graphToken) {
     $splatGraph = @{
-        Uri        = "https://graph.microsoft.com/v1.0/me"
+        Uri        = "https://graph.microsoft.com/v1.0/me?%24select=id"
         Headers    = @{ Authorization = "Bearer $graphToken" }
         TimeoutSec = 30
     }
-    $signedInUserId = (Invoke-RestMethod @splatGraph).id
+    try {
+        $signedInUserId = (Invoke-RestMethod @splatGraph -MaximumRedirection 0).id
+    } catch {
+        throw "Cannot resolve operator for the vault role"
+    }
 }
 if ($signedInUserId) {
     $assignments += @{
@@ -293,7 +394,8 @@ foreach ($assignment in $assignments) {
         "--query", "[].{principal:principalId,role:roleDefinitionId}",
         "--output", "tsv"
     )
-    $existingRows = @(az @splatExistingArgs --only-show-errors)
+    $existingRows = @(az @splatExistingArgs --fill-principal-name false --only-show-errors)
+    Assert-FleetAz "read existing roles"
     $existing = @($existingRows | Where-Object { $PSItem -match [regex]::Escape($assignment.Principal) -and $PSItem -match [regex]::Escape($assignment.Role) })
     if ($existing) {
         Write-Host "   have $($assignment.Label)"
@@ -343,9 +445,13 @@ $splatExistingArgs = @(
     "--name", $FunctionAppName,
     "--resource-group", $ResourceGroup,
     "--subscription", $SubscriptionId,
+    "--query", "[?name=='DRY_RUN' || name=='GITHUB_APP_ID' || name=='GITHUB_INSTALLATION_ID']",
     "--output", "json"
 )
 $existingJson = az @splatExistingArgs --only-show-errors 2>$null
+if ($LASTEXITCODE -ne 0) {
+    throw "Unable to verify current controller settings"
+}
 $existingSettings = @{ }
 if ($existingJson) {
     foreach ($existing in ($existingJson | ConvertFrom-Json)) {
@@ -353,7 +459,7 @@ if ($existingJson) {
     }
 }
 
-if ($functionExists -and -not $existingJson) {
+if (-not $existingJson) {
     throw "Unable to verify current controller settings"
 }
 if ($PSBoundParameters.ContainsKey("DryRun") -or -not $existingSettings.ContainsKey("DRY_RUN")) {
@@ -388,7 +494,15 @@ foreach ($secretName in @("github-app-private-key", "github-webhook-secret")) {
         "--query", "id",
         "--output", "tsv"
     )
-    $secretId = az @splatSecretArgs --only-show-errors 2>$null
+    $secretId = az @splatSecretArgs --only-show-errors 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        if ("$secretId" -notmatch "\bSecretNotFound\b") {
+            throw "Could not check secret $secretName"
+        }
+        $secretId = $null
+    } elseif (-not $secretId) {
+        throw "Empty id for secret $secretName"
+    }
     if (-not $secretId) {
         Write-Warning "secret $secretName is not in $KeyVaultName yet; $($settingBySecret[$secretName]) left unset. Rerun after the GitHub App exists."
         continue
@@ -421,13 +535,29 @@ if ($tickBlockers) {
     $settings += "AzureWebJobs.SafetyTick.Disabled=0"
 }
 
+$primaryLabel = ((Import-PowerShellDataFile "$PSScriptRoot/controller/fleet-config.psd1").FLEETS -split "\s+")[0].Split("=")[1]
+if ($fleetEnvironment.runnerLabel -ne $primaryLabel) {
+    $settings += "RUNNER_LABEL=$($fleetEnvironment.runnerLabel)"
+}
+$overrides = @{
+    FLEET_NAME           = $fleetEnvironment.fleetName
+    DEMAND_POOLS         = $fleetEnvironment.demandPools
+    QUOTA_FALLBACK_CORES = $fleetEnvironment.quotaFallbackCores
+    QUOTA_CEILING_CORES  = $QuotaCeilingCores
+}
+foreach ($key in $overrides.Keys) {
+    if ($overrides[$key] -or ($key -eq "QUOTA_CEILING_CORES" -and $PSBoundParameters.ContainsKey("QuotaCeilingCores"))) {
+        $settings += "$key=$($overrides[$key])"
+    }
+}
+
+# Historical file workaround, now handled by piping JSON on stdin.
 # Handed to az in a file rather than on the command line. az is az.cmd on Windows, so
 # every argument is re-parsed by cmd.exe, and a Key Vault reference contains parentheses,
 # which cmd reads as grouping -- it rejects the whole line with "was unexpected at this
 # time". Nothing caught it for two runs because the references only appear once the
 # secrets exist, and the exit code was never read. Microsoft's own guidance for these
 # commands is the same: use a file on Windows to avoid the escaping.
-$settingsPath = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath "dbatools-fleet-settings-$([System.Guid]::NewGuid().ToString("N")).json"
 $settingsForFile = foreach ($setting in $settings) {
     # Split once: values carry their own = signs, in connection strings and SecretUris alike
     $settingParts = $setting -split "=", 2
@@ -436,23 +566,16 @@ $settingsForFile = foreach ($setting in $settings) {
         value = $settingParts[1]
     }
 }
-try {
-    [System.IO.File]::WriteAllText($settingsPath, (ConvertTo-Json -InputObject @($settingsForFile)))
-    $splatSettingsArgs = @(
-        "functionapp", "config", "appsettings", "set",
-        "--name", $FunctionAppName,
-        "--resource-group", $ResourceGroup,
-        "--subscription", $SubscriptionId,
-        "--settings", "@$settingsPath",
-        "--output", "none"
-    )
-    az @splatSettingsArgs --only-show-errors
-    if ($LASTEXITCODE -ne 0) {
-        throw "could not write the app settings to $FunctionAppName"
-    }
-} finally {
-    Remove-Item -Path $settingsPath -Force -ErrorAction SilentlyContinue
-}
+$splatSettingsArgs = @(
+    "functionapp", "config", "appsettings", "set",
+    "--name", $FunctionAppName,
+    "--resource-group", $ResourceGroup,
+    "--subscription", $SubscriptionId,
+    "--settings", "@-",
+    "--output", "none"
+)
+ConvertTo-Json -InputObject @($settingsForFile) -Compress | az @splatSettingsArgs --only-show-errors 2>$null
+Assert-FleetAz "write app settings"
 
 $splatHostArgs = @(
     "functionapp", "show",
@@ -464,6 +587,7 @@ $splatHostArgs = @(
     "--output", "tsv"
 )
 $hostName = az @splatHostArgs --only-show-errors
+Assert-FleetAz "complete Host operation"
 
 Write-Host ""
 Write-Host "== done" -ForegroundColor Green
@@ -472,5 +596,5 @@ Write-Host "Identity     : $principalId"
 Write-Host "Key Vault    : $KeyVaultName"
 Write-Host "Nudge queue  : $QueueName on $StorageAccount"
 Write-Host ""
-Write-Host "Next: pwsh .github/runners/deploy-controller.ps1"
-Write-Host "Then: pwsh .github/runners/deploy-controller.ps1 -ShowWebhookUrl  (the URL the GitHub App posts to)"
+Write-Host "Next, verify settings before deploying to $Environment."
+Write-Host "Register the secondary webhook only after dry-run verification."

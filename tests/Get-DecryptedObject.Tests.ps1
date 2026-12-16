@@ -54,7 +54,8 @@ Describe $CommandName -Tag UnitTests {
                         }
                     } -Force
 
-                    $server = New-Object Microsoft.SqlServer.Management.Smo.Server "sql1"
+                    # The ADMIN: prefix marks a dedicated admin connection, which takes the password query directly.
+                    $server = New-Object Microsoft.SqlServer.Management.Smo.Server "ADMIN:sql1"
 
                     { Get-DecryptedObject -SqlInstance $server -Type Credential } | Should -Throw "*Can't execute password query on sql1.*password query failed*"
                 } finally {
@@ -71,6 +72,35 @@ Describe $CommandName -Tag UnitTests {
                     }
                 }
             }
+        }
+    }
+
+    Context "Configuration commands.passworddecryption.dac" {
+        BeforeAll {
+            $previousDacLocation = Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac"
+        }
+
+        AfterAll {
+            Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value $previousDacLocation
+        }
+
+        It "Takes Remote and Local in any case and keeps their spelling" {
+            Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value "local"
+            Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac" | Should -BeExactly "Local"
+            Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value "REMOTE"
+            Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac" | Should -BeExactly "Remote"
+        }
+
+        It "Refuses any other value" {
+            # The commands compare the value with Local, so a typo would otherwise mean Remote without a word.
+            Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value "Remote"
+            $splatTypo = @{
+                FullName        = "commands.passworddecryption.dac"
+                Value           = "Locally"
+                EnableException = $true
+            }
+            { Set-DbatoolsConfig @splatTypo } | Should -Throw
+            Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac" | Should -BeExactly "Remote"
         }
     }
 }

@@ -126,6 +126,96 @@ Describe "janitor runner protection" {
         }
     }
 
+    BeforeDiscovery {
+        $eligibility = @(
+            @{ EventName = "push"; Branch = "development"; Bot = $false; Cap = 0; ExpectedDeletes = 0 }
+            @{ EventName = "push"; Branch = "Development"; Bot = $false; Cap = 0; ExpectedDeletes = 1 }
+            @{ EventName = "workflow_dispatch"; Branch = "test"; Bot = $false; Cap = 0; ExpectedDeletes = 0 }
+            @{ EventName = "workflow_dispatch"; Branch = "test"; Bot = $true; Cap = 0; ExpectedDeletes = 1 }
+            @{ EventName = "pull_request"; Branch = "test"; Bot = $false; Cap = 4; ExpectedDeletes = 1 }
+            @{ EventName = "pull_request"; Branch = "test"; Bot = $false; Cap = 0; ExpectedDeletes = 0 }
+        )
+    }
+
+    It "handles <EventName> on <Branch> with bot=<Bot> and cap=<Cap>" -ForEach $eligibility {
+        $lane = (Import-PowerShellDataFile "$PSScriptRoot/../controller/fleet-config.psd1").OPT_IN_PUSH_USERS
+        $login = if ($Bot) { "controller[bot]" } else { $lane }
+        $script:Runs = @(
+            [pscustomobject]@{
+                actor         = @{ login = $login }
+                display_title = "ci-azure [pool:$lane]"
+                event         = $EventName
+                head_branch   = $Branch
+                status        = "in_progress"
+                updated_at    = $script:Now.ToString("o")
+            }
+        )
+        $script:Vms = @(
+            [pscustomobject]@{
+                Name        = "dbatools-runners_old"
+                TimeCreated = $script:Now.AddHours(-5)
+                Tags        = @{ runnerPool = $lane }
+            }
+        )
+        . $script:JanitorPath -HardCapHours $Cap | Out-Null
+        $script:RemovedVms.Count | Should -Be $ExpectedDeletes
+    }
+
+    It "honors the manual circuit only on the tagged sponsorship scale set (<FleetName>, tagged=<Tagged>)" -ForEach @(
+        @{ FleetName = "sponsorship"; Tagged = $true; Expected = 1 }
+        @{ FleetName = "sponsorship"; Tagged = $false; Expected = 0 }
+        @{ FleetName = "msdn"; Tagged = $true; Expected = 0 }
+    ) {
+        $entries = (Get-Content "$PSScriptRoot/../azure-environments.json" -Raw | ConvertFrom-Json).environments
+        $entry = $entries.$FleetName
+        $script:ScaleSet = @{
+            Id   = "/subscriptions/$($entry.subscriptionId)/resourceGroups/$($entry.resourceGroup)/providers/Microsoft.Compute/virtualMachineScaleSets/$($entry.vmss)"
+            Name = $entry.vmss
+            Tags = @{ fleetHeartbeat = $script:Now.ToString("o") }
+            Sku  = @{ Capacity = 1 }
+        }
+        if ($Tagged) {
+            $script:ScaleSet.Tags.fleetCircuitOpenAt = $script:Now.ToString("o")
+        }
+        $script:Updates = @()
+        $script:ScaleReads = 0
+        function Get-AzVmss {
+            param($ResourceGroupName, $VMScaleSetName, $ErrorAction)
+            $script:ScaleReads++
+            $script:ScaleSet
+        }
+        function Update-AzVmss {
+            param($ResourceGroupName, $Name, $VirtualMachineScaleSet)
+            $script:Updates += $VirtualMachineScaleSet.Sku.Capacity
+        }
+        $lane = (Import-PowerShellDataFile "$PSScriptRoot/../controller/fleet-config.psd1").OPT_IN_PUSH_USERS
+        $script:Runs = @(
+            [pscustomobject]@{
+                actor         = @{ login = $lane }
+                display_title = "ci-azure"
+                event         = "workflow_dispatch"
+                status        = "in_progress"
+                updated_at    = $script:Now.ToString("o")
+            }
+        )
+        $script:Vms = @(
+            [pscustomobject]@{
+                Name        = "dbatools-runners_new"
+                TimeCreated = $script:Now.AddMinutes(-10)
+                Tags        = @{ runnerPool = $lane }
+            }
+            [pscustomobject]@{ Name = "ps3smoke-123"; TimeCreated = $script:Now.AddMinutes(-10) }
+        )
+        . $script:JanitorPath | Out-Null
+        $script:RemovedVms.Count | Should -Be $Expected
+        $script:ScaleReads | Should -Be 2
+        $script:Updates.Count | Should -Be $Expected
+        if ($Expected) {
+            $script:RemovedVms | Should -Be "dbatools-runners_new"
+            $script:Updates | Should -Be 0
+        }
+    }
+
     It "protects the active lane instead of the newest runners from another lane" {
         $script:Runs = @(
             [pscustomobject]@{

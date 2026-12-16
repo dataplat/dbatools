@@ -252,4 +252,73 @@ Describe $CommandName -Tag IntegrationTests {
             $dacSessions | Should -Be 0
         }
     }
+
+    Context "When the dedicated admin connection cannot be opened" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # SQL Server allows only one dedicated admin connection per instance, so the command cannot open its own while
+            # the test holds it. A blocked DAC port or remote admin connections switched off fail on the same line.
+            $heldDac = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle -DedicatedAdminConnection
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $null = $heldDac | Disconnect-DbaInstance
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Warns that the passwords need the dedicated admin connection" {
+            $dacResult = Export-DbaCredential -SqlInstance $TestConfig.InstanceSingle -Passthru -WarningAction SilentlyContinue
+            $dacResult | Should -BeNullOrEmpty
+            # The warning variable also holds the warning of Connect-DbaInstance, which the command keeps off the console.
+            @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to $($TestConfig.InstanceSingle), which is needed to decrypt the passwords.*Use -ExcludePassword to skip the passwords, or read them over a DAC on the host*commands.passworddecryption.dac -Value Local*" }) | Should -HaveCount 1
+        }
+    }
+
+    Context "With the configuration commands.passworddecryption.dac set to Local" {
+        BeforeAll {
+            $previousDacLocation = Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac"
+            Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value "Local"
+        }
+
+        AfterAll {
+            Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value $previousDacLocation
+        }
+
+        It "Exports the passwords, read over a dedicated admin connection on the host" {
+            $splatLocalDacExport = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Identity    = $captainCredIdentity, $hulkCredIdentity
+                Passthru    = $true
+            }
+            $localDacResult = Export-DbaCredential @splatLocalDacExport
+            $WarnVar | Should -BeNullOrEmpty
+            @($localDacResult | Where-Object { $PSItem -like "*SECRET = N'$plaintext'*" }) | Should -HaveCount 2
+        }
+
+        Context "While the dedicated admin connection is in use" {
+            BeforeAll {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+                $heldDac = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle -DedicatedAdminConnection
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+
+            AfterAll {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+                $null = $heldDac | Disconnect-DbaInstance
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+
+            It "Opens no dedicated admin connection of its own" {
+                # The passwords are read over a dedicated admin connection on the host, which fails while the test holds the
+                # DAC. The warning names that one, and the DAC that the command opens without the configuration is not tried.
+                $localDacResult = Export-DbaCredential -SqlInstance $TestConfig.InstanceSingle -Passthru -WarningAction SilentlyContinue
+                $localDacResult | Should -BeNullOrEmpty
+                @($WarnVar | Where-Object { "$PSItem" -like "*Could not read the passwords over a dedicated admin connection on the host of *Could not open the dedicated admin connection on * over tcp:*" }) | Should -HaveCount 1
+                @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to*" }) | Should -BeNullOrEmpty
+            }
+        }
+    }
 }

@@ -4,19 +4,37 @@ function Get-AzureRelatedTest {
     param($ModuleBase, $ChangedFiles, $Tests)
 
     $sources = @()
+    $nestedHelpers = @()
     $selected = @{}
+    # Provisioning tools run outside the Windows test job. The image build
+    # driver is one of these tools, but the scripts baked into the image are not.
+    $fleetTools = @(
+        ".github/runners/azure-environments.json"
+        ".github/runners/build-modern-image.ps1"
+        ".github/runners/controller-infra.ps1"
+        ".github/runners/Copy-FleetSecret.ps1"
+        ".github/runners/debug.ps1"
+        ".github/runners/deploy-controller.ps1"
+        ".github/runners/fleet-environment.ps1"
+        ".github/runners/fleet-request.ps1"
+        ".github/runners/infra.ps1"
+        ".github/runners/janitor-infra.ps1"
+        ".github/runners/Register-FleetWebhook.ps1"
+    )
     foreach ($path in $ChangedFiles) {
         if ($path -match "\.md$") {
             continue
         }
         if (-not (Test-Path -LiteralPath (Join-Path $ModuleBase $path) -PathType Leaf)) {
+            Write-Host "Full suite required for missing or deleted path: $path"
             return
         }
         # The Windows runner-tests workflow covers fleet logic separately.
         # Keep the module smoke check and continue checking every other path.
         # Changes to the matrix planner, image or bootstrap still need all lanes.
         # Only the general module check scans PowerShell files under .claude/.
-        if ($path -clike ".claude/*" -or
+        if ($path -clike ".claude/*" -or $path -cin $fleetTools -or
+            $path -ceq "tests/dbatools.CommandStructure.ps1" -or
             $path -cmatch "^\.github/runners/(?:controller/|tests/[^/]+\.Tests\.ps1$|(?:runner-policy|janitor-runbook)\.ps1$)") {
             $selected["dbatools.Tests.ps1"] = $true
             continue
@@ -24,9 +42,13 @@ function Get-AzureRelatedTest {
         if ($path -match "^tests/([\w.-]+\.Tests\.ps1)$") {
             # A change to a test alone does not change all users of the command.
             $selected[$Matches[1]] = $true
-        } elseif ($path -match "^(?:public|private/functions)/([\w-]+)\.ps1$") {
-            $sources += $Matches[1]
+        } elseif ($path -match "^(?:public/|private/functions/(?<folder>[\w-]+/)*)(?<command>[\w-]+)\.ps1$") {
+            $sources += $Matches.command
+            if ($Matches.folder) {
+                $nestedHelpers += $Matches.command
+            }
         } else {
+            Write-Host "Full suite required for unmapped path: $path"
             return
         }
     }
@@ -37,6 +59,26 @@ function Get-AzureRelatedTest {
     if (-not $sources.Count) {
         $Tests | Where-Object { $selected[$PSItem.Name] }
         return
+    }
+
+    # A nested helper can also run at module import or inside the test harness.
+    # These entry points have no command-specific test to follow below.
+    if ($nestedHelpers.Count) {
+        $splatPrivate = @{
+            LiteralPath = "$ModuleBase/private"
+            Include     = @("*.ps1", "*.psm1")
+            File        = $true
+            Recurse     = $true
+        }
+        $sharedScripts = @(
+            Get-Item -LiteralPath "$ModuleBase/dbatools.psm1"
+            Get-ChildItem @splatPrivate | Where-Object FullName -NotMatch "[\\/]private[\\/]functions[\\/]"
+        )
+        $sharedUse = $sharedScripts | Select-String -Pattern $nestedHelpers -SimpleMatch | Select-Object -First 1
+        if ($sharedUse) {
+            Write-Host "Full suite required for $($sharedUse.Pattern) referenced in $($sharedUse.FileName)."
+            return
+        }
     }
 
     # Include transitive callers and private helpers. Retain the harness's
@@ -109,34 +151,42 @@ function Get-AzureRelatedTest {
             }
         }
         if (-not $found) {
+            Write-Host "No enabled test found for $source or its callers."
             return
         }
     }
     $Tests | Where-Object { $selected[$PSItem.Name] }
 }
 
+function Get-AzureTestSeconds {
+    param([string]$Name, [hashtable]$Seconds)
+
+    $weight = $Seconds[$Name]
+    if (-not $weight) {
+        # Mean SINGLE file cost, including the per-file Pester invocation.
+        $weight = 6
+    }
+    if ($Name -eq "Connect-DbaInstance.WindowsSspi.Tests.ps1") {
+        $weight += 18
+    }
+    $weight
+}
+
 function Split-AzureSingleTest {
     param(
         [string[]]$Files,
-        [hashtable]$Seconds
+        [hashtable]$Seconds,
+        [int]$TargetSeconds
     )
 
     # A second SINGLE job repeats about two minutes of prep, SQL and harness work.
     # Preserve the old PR fan-out ceiling even for a few very expensive tests.
     $setup = 120
-    $sspi = "Connect-DbaInstance.WindowsSspi.Tests.ps1"
     $families = @{}
     $weights = @{}
     $total = 0
     foreach ($name in $Files | Sort-Object -Culture en-US) {
-        $weight = $Seconds[$name]
-        if (-not $weight) {
-            # Mean SINGLE file cost, including the per-file Pester invocation.
-            $weight = 6
-        }
-        if ($name -eq $sspi) {
-            $weight += 18
-        }
+        $weight = Get-AzureTestSeconds -Name $name -Seconds $Seconds
         $total += $weight
         $noun = $name -replace "^[^-]+-", ""
         if (-not $families[$noun]) {
@@ -168,6 +218,9 @@ function Split-AzureSingleTest {
     }
 
     $cap = [math]::Min(5, [int][math]::Ceiling($Files.Count / 5))
+    if ($TargetSeconds -gt 0) {
+        $cap = [math]::Min($cap, [int][math]::Ceiling($total / $TargetSeconds))
+    }
     # Compare ideal finish times. A worker cannot shorten an indivisible group.
     $largest = ($units | Measure-Object -Property Seconds -Maximum).Maximum
     # Require at least half the repeated setup time in potential wall-clock savings.
@@ -201,6 +254,42 @@ function Split-AzureSingleTest {
     $workers
 }
 
+function Join-AzureTestJob {
+    param($Rows, [hashtable]$Seconds, [int]$TargetSeconds)
+
+    # appveyor.sqlserver starts each distinct instance once. Preserve all role
+    # mappings (MULTI and COPY use the same engines in opposite directions).
+    # Never mix machine-wide changes, HADR, or already balanced SINGLE parts.
+    $jobs = @()
+    foreach ($row in $Rows) {
+        $share = $row.scenario -in @("SINGLE", "MULTI", "COPY", "default") -and
+            (-not $row.part -or $row.part -eq "1/1")
+        $cost = 0
+        $target = $null
+        if ($share) {
+            foreach ($name in $row.files -split "\|") {
+                $cost += Get-AzureTestSeconds -Name $name -Seconds $Seconds
+            }
+            $target = $jobs | Where-Object Remaining -ge $cost | Select-Object -First 1
+        }
+        if (-not $target) {
+            $jobs += [pscustomobject]@{
+                Row       = $row
+                Remaining = if ($share) { $TargetSeconds - $cost } else { 0 }
+            }
+            continue
+        }
+        foreach ($key in $row.Keys -like "Instance*") {
+            $target.Row[$key] = $row[$key]
+        }
+        $target.Row.files += "|$($row.files)"
+        $target.Row.label += " + $($row.label)"
+        $target.Row.sspi = $target.Row.sspi -or $row.sspi
+        $target.Remaining -= $cost
+    }
+    $jobs.Row
+}
+
 function New-AzureTestMatrix {
     param(
         [Parameter(Mandatory)]
@@ -221,6 +310,8 @@ function New-AzureTestMatrix {
     $isPullRequest = $BaseSha -or $HeadSha
     $planned = $isPullRequest -or -not $UseCommitMessage
     $groups = @{}
+    $seconds = @{}
+    $targetSeconds = 0
     if ($planned) {
         . "$ModuleBase/tests/appveyor.common.ps1"
         . "$ModuleBase/tests/pester.groups.ps1"
@@ -269,6 +360,21 @@ function New-AzureTestMatrix {
             }
             $groups[$scenario] = @($files | Sort-Object Name)
         }
+
+        # Aim for eight minutes of tests per scoped PR worker, plus the two
+        # minutes of setup. Never change full, fallback or legacy dispatch plans.
+        if ($isPullRequest -and $selected.Count -lt $tests.Count) {
+            $targetSeconds = 480
+        }
+        $path = Join-Path $PSScriptRoot "azure-test-seconds.csv"
+        if (Test-Path -LiteralPath $path) {
+            foreach ($sample in Import-Csv -LiteralPath $path) {
+                $value = 0
+                if ($sample.File -and [int]::TryParse($sample.Seconds, [ref]$value) -and $value -gt 0) {
+                    $seconds[$sample.File] = [math]::Min(3600, $value)
+                }
+            }
+        }
     }
 
     $rows = @()
@@ -283,17 +389,12 @@ function New-AzureTestMatrix {
             # retain the same five parallel workers as a full development push.
             $parts = 5
             if ($planned) {
-                $seconds = @{}
-                $path = Join-Path $PSScriptRoot "azure-test-seconds.csv"
-                if (Test-Path -LiteralPath $path) {
-                    foreach ($sample in Import-Csv -LiteralPath $path) {
-                        $value = 0
-                        if ($sample.File -and [int]::TryParse($sample.Seconds, [ref]$value) -and $value -gt 0) {
-                            $seconds[$sample.File] = [math]::Min(3600, $value)
-                        }
-                    }
+                $splatSplit = @{
+                    Files         = $files.Name
+                    Seconds       = $seconds
+                    TargetSeconds = $targetSeconds
                 }
-                $workers = @(Split-AzureSingleTest -Files $files.Name -Seconds $seconds)
+                $workers = @(Split-AzureSingleTest @splatSplit)
                 $parts = $workers.Count
             }
         }
@@ -312,13 +413,25 @@ function New-AzureTestMatrix {
                     $row.sspi = $names -contains "Connect-DbaInstance.WindowsSspi.Tests.ps1"
                 }
                 $row.files = $names -join "|"
-                Write-Host "$($row.label) selected $(@($names).Count) file(s)"
             }
             $rows += $row
         }
     }
     if (-not $rows.Count) {
         throw "An authorized build must have at least one test job."
+    }
+    if ($targetSeconds) {
+        $splatJoin = @{
+            Rows          = $rows
+            Seconds       = $seconds
+            TargetSeconds = $targetSeconds
+        }
+        $rows = @(Join-AzureTestJob @splatJoin)
+    }
+    if ($planned) {
+        foreach ($row in $rows) {
+            Write-Host "$($row.label) selected $(($row.files -split "\|").Count) file(s)"
+        }
     }
     [pscustomobject]@{ include = $rows }
 }

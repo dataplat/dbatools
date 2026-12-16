@@ -257,4 +257,33 @@ Describe $CommandName -Tag IntegrationTests {
             $openIds | Should -BeNullOrEmpty
         }
     }
+
+    Context "Temp tables and the connection of the caller" {
+        It "leaves a non-pooled connection of the caller in its own database" {
+            $tableName = "#sessiontemp$random"
+            $splatCallerConnection = @{
+                SqlInstance         = $TestConfig.InstanceSingle
+                Database            = "master"
+                NonPooledConnection = $true
+            }
+            $callerServer = Connect-DbaInstance @splatCallerConnection
+            try {
+                # The target database differs from the database of the connection on purpose.
+                $splatSessionTable = @{
+                    SqlInstance     = $callerServer
+                    Database        = $dbName
+                    Table           = $tableName
+                    AutoCreateTable = $true
+                }
+                $result = [PSCustomObject]@{ Id = 1 } | Write-DbaDbTableData @splatSessionTable
+
+                @($result).Count | Should -Be 0
+                $WarnVar | Should -BeNullOrEmpty
+                $callerServer.ConnectionContext.CurrentDatabase | Should -Be "master"
+                $callerServer.ConnectionContext.ExecuteScalar("SELECT COUNT(*) FROM [$tableName]") | Should -Be 1
+            } finally {
+                $null = $callerServer | Disconnect-DbaInstance
+            }
+        }
+    }
 }

@@ -816,6 +816,128 @@ EXEC sp_dropmessage $exportedCustomErrorId, 'all'
         $replayedCustomError.Language | Should -Contain $frenchLanguage
     }
 
+    Context "When the dedicated admin connection cannot be opened" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # SQL Server allows only one dedicated admin connection per instance, so the command cannot open its own while
+            # the test holds it. A blocked DAC port or remote admin connections switched off fail on the same line.
+            $heldDac = Connect-DbaInstance -SqlInstance $testServer -DedicatedAdminConnection
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            # Only the credentials, so the dedicated admin connection is the only one the export needs.
+            $splatExportCredentials = @{
+                SqlInstance = $testServer
+                Path        = $exportDir
+                Exclude     = @(
+                    "AgentServer",
+                    "Audits",
+                    "AvailabilityGroups",
+                    "BackupDevices",
+                    "CentralManagementServer",
+                    "CustomErrors",
+                    "DatabaseMail",
+                    "Databases",
+                    "Endpoints",
+                    "ExtendedEvents",
+                    "LinkedServers",
+                    "Logins",
+                    "PolicyManagement",
+                    "ReplicationSettings",
+                    "ResourceGovernor",
+                    "ServerAuditSpecifications",
+                    "ServerRoles",
+                    "SpConfigure",
+                    "SysDbUserObjects",
+                    "SystemTriggers",
+                    "OleDbProvider"
+                )
+            }
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $null = $heldDac | Disconnect-DbaInstance
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Warns that the passwords need the dedicated admin connection" {
+            $results = Export-DbaInstance @splatExportCredentials -WarningAction SilentlyContinue
+            $results | Should -BeNullOrEmpty
+            # The warning variable also holds the warning of Connect-DbaInstance, which the command keeps off the console.
+            @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to $testServer, which is needed to decrypt the passwords.*Use -ExcludePassword to skip the passwords, or read them over a DAC on the host*commands.passworddecryption.dac -Value Local*" }) | Should -HaveCount 1
+        }
+
+        Context "With the configuration commands.passworddecryption.dac set to Local" {
+            BeforeAll {
+                $previousDacLocation = Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac"
+                Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value "Local"
+            }
+
+            AfterAll {
+                Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value $previousDacLocation
+            }
+
+            It "Opens no dedicated admin connection of its own" {
+                # The passwords are read over a dedicated admin connection on the host, which fails while the test holds the
+                # DAC. The warning names that one, and the DAC that the command opens without the configuration is not tried.
+                $results = Export-DbaInstance @splatExportCredentials -WarningAction SilentlyContinue
+                @($WarnVar | Where-Object { "$PSItem" -like "*Could not open the dedicated admin connection on * over tcp:*" }) | Should -Not -BeNullOrEmpty
+                @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to*" }) | Should -BeNullOrEmpty
+            }
+
+            Context "With an earlier export in the same folder" {
+                BeforeAll {
+                    $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                    # With -Force the export goes to the same folder every time. The earlier export is written without the
+                    # passwords, which needs no dedicated admin connection, into a folder of this context.
+                    $splatForcedExportFolder = @{
+                        Path        = "$exportDir\forced-$(Get-Random)"
+                        ItemType    = "Directory"
+                        ErrorAction = "Stop"
+                    }
+                    $forcedExportFolder = New-Item @splatForcedExportFolder
+                    $forcedExportPath = $forcedExportFolder.FullName
+                    $splatEarlierExport = $splatExportCredentials.Clone()
+                    $splatEarlierExport.Path = $forcedExportPath
+                    $splatEarlierExport.Force = $true
+                    $splatEarlierExport.ExcludePassword = $true
+                    $earlierFile = Export-DbaInstance @splatEarlierExport | Where-Object Name -eq "credentials.sql"
+                    $earlierHash = (Get-FileHash -Path $earlierFile.FullName).Hash
+
+                    $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+                }
+
+                AfterAll {
+                    # Only the folder that this context created.
+                    if ($forcedExportFolder) {
+                        $splatRemoveForcedExport = @{
+                            LiteralPath = $forcedExportFolder.FullName
+                            Recurse     = $true
+                            Force       = $true
+                            ErrorAction = "SilentlyContinue"
+                        }
+                        Remove-Item @splatRemoveForcedExport
+                    }
+                }
+
+                It "Leaves the earlier credentials.sql out of the result when the passwords cannot be read" {
+                    # The earlier credentials.sql was listed again as exported.
+                    $earlierFile | Should -Not -BeNullOrEmpty
+                    $splatForcedExport = $splatExportCredentials.Clone()
+                    $splatForcedExport.Path = $forcedExportPath
+                    $splatForcedExport.Force = $true
+                    $splatForcedExport.WarningAction = "SilentlyContinue"
+                    $forcedResults = Export-DbaInstance @splatForcedExport
+                    @($WarnVar | Where-Object { "$PSItem" -like "*Could not open the dedicated admin connection on * over tcp:*" }) | Should -Not -BeNullOrEmpty
+                    $forcedResults | Where-Object Name -eq "credentials.sql" | Should -BeNullOrEmpty
+                    (Get-FileHash -Path $earlierFile.FullName).Hash | Should -Be $earlierHash
+                }
+            }
+        }
+    }
+
     # placeholder for a future test with availability groups
     # It "Export availability groups" {
     # }
