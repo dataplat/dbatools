@@ -94,7 +94,7 @@ function Update-DbaServiceAccount {
         PS C:\> $SecurePassword = (Get-Credential NoUsernameNeeded).Password
         PS C:\> Update-DbaServiceAccount -ComputerName sql1 -ServiceName 'MSSQL$MYINSTANCE' -SecurePassword $SecurePassword
 
-        Changes the current service account's password of the service MSSQL$MYINSTANCE to 'Qwerty1234'
+        Prompts for a new password and sets it for the account that the service MSSQL$MYINSTANCE runs under. The account itself does not change.
 
     .EXAMPLE
         PS C:\> $cred = Get-Credential
