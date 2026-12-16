@@ -365,15 +365,18 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
 
     Context "When the command that sends the events fails" {
         BeforeAll {
-            # PowerShell does not run the end block of a command whose upstream command fails, so the captured statements
-            # must not be on disk before the end block. The source sends one event and then fails. The event names a
-            # column that no other replay names, by which the test finds a replay file of its own, as above.
+            # PowerShell does not run the end block of a command whose upstream command fails, so the file that holds the
+            # captured statements until then must go away without it. The source sends one event and then fails. The event
+            # names a column that no other replay names, by which the test finds a staging or replay file of its own, as
+            # above. The staging file is removed when its stream is closed, which .NET does when it collects the stream.
+            # The batch is larger than the buffers of the staging file, so that its start is on disk when the source fails.
             $upstreamColumn = "dbatoolsci_replay_upstream_$(Get-Random)"
             $upstreamTempPath = ([System.IO.Path]::GetTempPath()).TrimEnd("\")
+            $upstreamBatch = "SELECT 1 AS $upstreamColumn /* $("x" * 200000) */"
             $failingSource = {
                 [PSCustomObject]@{
                     Name       = "sql_batch_completed"
-                    batch_text = "SELECT 1 AS $upstreamColumn"
+                    batch_text = $upstreamBatch
                 }
                 throw "dbatoolsci_source_failed"
             }
@@ -383,7 +386,9 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
             } catch {
                 $upstreamError = $PSItem
             }
-            $upstreamFilesLeft = @(Get-ChildItem -Path $upstreamTempPath -Filter "dbatools-replay-*.sql" | Where-Object { Test-OwnReplayFile -Path $PSItem.FullName -Name $upstreamColumn })
+            [System.GC]::Collect()
+            [System.GC]::WaitForPendingFinalizers()
+            $upstreamFilesLeft = @(Get-ChildItem -Path $upstreamTempPath -Filter "dbatools-replay-*" | Where-Object { Test-OwnReplayFile -Path $PSItem.FullName -Name $upstreamColumn })
         }
 
         AfterAll {
@@ -398,6 +403,61 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
 
         It "leaves no file with the statements it received" {
             $upstreamFilesLeft | Should -BeNullOrEmpty
+        }
+    }
+
+    Context "When a statement cannot be written to the staging file" {
+        BeforeAll {
+            # The batch text of the second event throws when it is turned into text. The replay must stop before sqlcmd
+            # runs and not replay the first event without the second one. The first event creates a table, which shows
+            # whether sqlcmd ran.
+            $stagingTable = "dbatoolsci_replay_staging_$(Get-Random)"
+            $brokenBatch = New-Object -TypeName PSObject
+            Add-Member -InputObject $brokenBatch -MemberType ScriptMethod -Name ToString -Value { throw "dbatoolsci_batch_broken" } -Force
+            $stagingEvents = @(
+                [PSCustomObject]@{
+                    Name       = "sql_batch_completed"
+                    batch_text = "CREATE TABLE tempdb.dbo.$stagingTable (Id int NOT NULL);"
+                },
+                [PSCustomObject]@{
+                    Name       = "sql_batch_completed"
+                    batch_text = $brokenBatch
+                }
+            )
+            $stagingResults = $stagingEvents | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle -WarningAction SilentlyContinue
+            $stagingWarnings = @($WarnVar)
+            $stagingError = $null
+            try {
+                $null = $stagingEvents | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle -EnableException
+            } catch {
+                $stagingError = $PSItem
+            }
+            $stagingTableCount = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "SELECT COUNT(*) AS TableCount FROM sys.tables WHERE name = N'$stagingTable'").TableCount
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "IF OBJECT_ID(N'tempdb.dbo.$stagingTable') IS NOT NULL DROP TABLE dbo.$stagingTable;"
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            # A command that wrote its replay file before the failure left it behind
+            $stagingTempPath = ([System.IO.Path]::GetTempPath()).TrimEnd("\")
+            $stagingFilesLeft = @(Get-ChildItem -Path $stagingTempPath -Filter "dbatools-replay-*" | Where-Object { Test-OwnReplayFile -Path $PSItem.FullName -Name $stagingTable })
+            if ($stagingFilesLeft) {
+                Remove-Item -Path $stagingFilesLeft.FullName -ErrorAction SilentlyContinue
+            }
+        }
+
+        It "warns that nothing is replayed" {
+            $stagingResults | Should -BeNullOrEmpty
+            @($stagingWarnings | Where-Object { "$PSItem" -like "*Could not write a statement to the staging file, so nothing is replayed*" }) | Should -HaveCount 1
+        }
+
+        It "throws the error of the statement with -EnableException" {
+            $stagingError.Exception.Message | Should -BeLike "*dbatoolsci_batch_broken*"
+        }
+
+        It "does not replay the other statements" {
+            $stagingTableCount | Should -Be 0
         }
     }
 
