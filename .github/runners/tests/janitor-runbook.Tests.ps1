@@ -126,6 +126,41 @@ Describe "janitor runner protection" {
         }
     }
 
+    BeforeDiscovery {
+        $eligibility = @(
+            @{ EventName = "push"; Branch = "development"; Bot = $false; Cap = 0; ExpectedDeletes = 0 }
+            @{ EventName = "push"; Branch = "Development"; Bot = $false; Cap = 0; ExpectedDeletes = 1 }
+            @{ EventName = "workflow_dispatch"; Branch = "test"; Bot = $false; Cap = 0; ExpectedDeletes = 0 }
+            @{ EventName = "workflow_dispatch"; Branch = "test"; Bot = $true; Cap = 0; ExpectedDeletes = 1 }
+            @{ EventName = "pull_request"; Branch = "test"; Bot = $false; Cap = 4; ExpectedDeletes = 1 }
+            @{ EventName = "pull_request"; Branch = "test"; Bot = $false; Cap = 0; ExpectedDeletes = 0 }
+        )
+    }
+
+    It "handles <EventName> on <Branch> with bot=<Bot> and cap=<Cap>" -ForEach $eligibility {
+        $lane = (Import-PowerShellDataFile "$PSScriptRoot/../controller/fleet-config.psd1").OPT_IN_PUSH_USERS
+        $login = if ($Bot) { "controller[bot]" } else { $lane }
+        $script:Runs = @(
+            [pscustomobject]@{
+                actor         = @{ login = $login }
+                display_title = "ci-azure [pool:$lane]"
+                event         = $EventName
+                head_branch   = $Branch
+                status        = "in_progress"
+                updated_at    = $script:Now.ToString("o")
+            }
+        )
+        $script:Vms = @(
+            [pscustomobject]@{
+                Name        = "dbatools-runners_old"
+                TimeCreated = $script:Now.AddHours(-5)
+                Tags        = @{ runnerPool = $lane }
+            }
+        )
+        . $script:JanitorPath -HardCapHours $Cap | Out-Null
+        $script:RemovedVms.Count | Should -Be $ExpectedDeletes
+    }
+
     It "protects the active lane instead of the newest runners from another lane" {
         $script:Runs = @(
             [pscustomobject]@{

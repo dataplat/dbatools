@@ -46,10 +46,23 @@ param(
     [string]$FunctionAppName = "dbatools-fleet-controller",
     [ValidateSet("true", "false")]
     [string]$DryRun,
-    [switch]$ShowWebhookUrl
+    [switch]$ShowWebhookUrl,
+    [string]$Environment = "sponsorship"
 )
 
 $ErrorActionPreference = "Stop"
+
+. "$PSScriptRoot/fleet-environment.ps1"
+$fleetEnvironment = Get-FleetEnvironment -Name $Environment
+if (-not $PSBoundParameters.ContainsKey("SubscriptionId")) {
+    $SubscriptionId = $fleetEnvironment.subscriptionId
+}
+if (-not $PSBoundParameters.ContainsKey("ResourceGroup")) {
+    $ResourceGroup = $fleetEnvironment.resourceGroup
+}
+if (-not $PSBoundParameters.ContainsKey("FunctionAppName")) {
+    $FunctionAppName = $fleetEnvironment.functionApp
+}
 
 $runnerRoot = $PSScriptRoot
 $controllerRoot = Join-Path -Path $runnerRoot -ChildPath "controller"
@@ -73,7 +86,7 @@ if ($DryRun -ne "true") {
     }
     $lockScope = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Storage/storageAccounts/$lockAccount/blobServices/default/containers/fleet-reconcile"
     $lockUri = "https://management.azure.com$lockScope" + "?api-version=2023-05-01"
-    $container = az rest --method get --uri $lockUri --query id --output tsv --only-show-errors
+    $container = az rest --subscription $SubscriptionId --method get --uri $lockUri --query id --output tsv --only-show-errors
     if ($LASTEXITCODE -ne 0 -or $container -ne $lockScope) {
         throw "Cannot verify the fleet-reconcile container. Deployment stopped."
     }
@@ -109,28 +122,6 @@ $zipPath = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath "dbatool
 $null = New-Item -Path $staging -ItemType Directory
 
 try {
-    $splatCopy = @{
-        Path        = (Join-Path -Path $controllerRoot -ChildPath "*")
-        Destination = $staging
-        Recurse     = $true
-        Force       = $true
-    }
-    Copy-Item @splatCopy
-
-    $fleetCoreDir = Join-Path -Path $staging -ChildPath "Modules/FleetCore"
-    $bundled = @(
-        "runner-policy.ps1",
-        "bootstrap-runner.ps1"
-    )
-    foreach ($fileName in $bundled) {
-        $source = Join-Path -Path $runnerRoot -ChildPath $fileName
-        if (-not (Test-Path -Path $source)) {
-            throw "Cannot bundle $fileName; expected it at $source"
-        }
-        Copy-Item -Path $source -Destination $fleetCoreDir -Force
-    }
-    Move-Item -Path (Join-Path -Path $staging -ChildPath "fleet-config.psd1") -Destination $fleetCoreDir -Force
-
     $build = git -C $runnerRoot rev-parse HEAD
     if ($LASTEXITCODE -ne 0 -or -not $build) {
         throw "Cannot identify controller commit"
@@ -165,6 +156,30 @@ try {
         "Modules/FleetCore/runner-policy.ps1",
         "Modules/FleetCore/bootstrap-runner.ps1"
     )
+    foreach ($relative in $expected) {
+        if ($relative -eq "build.txt") {
+            continue
+        }
+        $source = switch ($relative) {
+            "Modules/FleetCore/fleet-config.psd1" { Join-Path $controllerRoot "fleet-config.psd1" }
+            "Modules/FleetCore/bootstrap-runner.ps1" { Join-Path $runnerRoot "bootstrap-runner.ps1" }
+            "Modules/FleetCore/runner-policy.ps1" { Join-Path $runnerRoot "runner-policy.ps1" }
+            default { Join-Path $controllerRoot $relative }
+        }
+        $destination = Join-Path $staging $relative
+        $splatDirectory = @{
+            Path     = Split-Path $destination
+            ItemType = "Directory"
+            Force    = $true
+        }
+        $null = New-Item @splatDirectory
+        Copy-Item -LiteralPath $source -Destination $destination
+    }
+    foreach ($file in Get-ChildItem -LiteralPath $staging -File -Recurse -Force) {
+        if ([IO.Path]::GetRelativePath($staging, $file.FullName).Replace("\", "/") -cnotin $expected) {
+            throw "Unexpected file in controller package"
+        }
+    }
     $missing = @($expected | Where-Object { -not (Test-Path -Path (Join-Path -Path $staging -ChildPath $PSItem)) })
     if ($missing) {
         throw "Package is incomplete: $($missing -join ", ")"
@@ -227,6 +242,7 @@ $splatHostName = @(
     "--output", "tsv", "--only-show-errors"
 )
 $hostName = az @splatHostName
+Assert-FleetAz "read function hostname"
 
 # Trigger sync is asynchronous, so the webhook function may not be listed for a few
 # seconds after the deploy returns.

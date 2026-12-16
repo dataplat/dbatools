@@ -44,6 +44,11 @@
     Author: the dbatools team + Claude
 #>
 
+param(
+    [ValidateRange(0, 2147483647)]
+    [int]$HardCapHours = 0
+)
+
 $ErrorActionPreference = "Continue"
 Connect-AzAccount -Identity -WarningAction SilentlyContinue | Out-Null
 $rg = "dbatools-ci"
@@ -178,6 +183,13 @@ function Test-JanitorRunEligible {
 
     $actor = Get-JanitorRunActor -Run $Run
     if ($actor -ne "potatoqualitee" -or [string]$Run.event -eq "pull_request") {
+        return $true
+    }
+    # Keep development pushes aligned with Test-CiRunEligible in runner-policy.ps1.
+    if ($Run.event -eq "push" -and $Run.head_branch -ceq "development") {
+        return $true
+    }
+    if ($Run.event -eq "workflow_dispatch" -and $Run.actor.login -eq $actor) {
         return $true
     }
     $message = "$([string]$Run.head_commit.message) $([string]$Run.display_title)"
@@ -407,11 +419,18 @@ Write-Output "found $(@($vms).Count) VM(s) in $rg"
 foreach ($vm in $vms) {
     $cap = $null
     if ($vm.Name -like "dbatools-runners_*") {
-        if ($vm.Name -in $protectedRunners) {
+        $pastCap = $HardCapHours -gt 0 -and $vm.TimeCreated -and ($utcNow - $vm.TimeCreated.ToUniversalTime()).TotalHours -gt $HardCapHours
+        if ($pastCap) {
+            Write-Output "Hard cap exceeded on $($vm.Name), even active lanes expire after $HardCapHours hours"
+        }
+        if ($vm.Name -in $protectedRunners -and -not $pastCap) {
             Write-Output "preserving desired-pool runner $($vm.Name)"
             continue
         }
         $cap = $runnerMaxHours
+        if ($HardCapHours -gt 0) {
+            $cap = [math]::Min($cap, $HardCapHours)
+        }
     } elseif ($vm.Name -like "ps3smoke*") {
         $cap = 2
         if (-not $vm.TimeCreated -and $vm.Name -match "^ps3smoke-([1-9][0-9]*)$") {

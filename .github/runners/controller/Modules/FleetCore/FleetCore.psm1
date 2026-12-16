@@ -166,6 +166,24 @@ function Initialize-FleetContext {
         throw "FLEETS does not bind subscription $env:SUBSCRIPTION_ID to RUNNER_LABEL '$runnerLabel'"
     }
     $primary = $runnerLabel -eq $runnerLabels[0]
+    $missingPools = @(($maintainers + "community") | Where-Object { $PSItem -notin $demandPools })
+    if ($runnerLabels.Count -gt 1 -and $missingPools) {
+        $message = "DEMAND_POOLS missing lanes: $($missingPools -join ", ")"
+        if (-not $primary) {
+            throw $message
+        }
+        Write-Warning $message
+    }
+    $fallback = 65
+    $ceiling = 0
+    if ($config.ContainsKey("QUOTA_FALLBACK_CORES") -and
+        (-not [int]::TryParse($config.QUOTA_FALLBACK_CORES, [ref]$fallback) -or $fallback -lt 4)) {
+        throw "QUOTA_FALLBACK_CORES must be an integer of at least 4"
+    }
+    if ($config.ContainsKey("QUOTA_CEILING_CORES") -and
+        (-not [int]::TryParse($config.QUOTA_CEILING_CORES, [ref]$ceiling) -or ($ceiling -ne 0 -and $ceiling -lt 4))) {
+        throw "QUOTA_CEILING_CORES must be zero or an integer of at least 4"
+    }
     $stamp = Join-Path -Path $PSScriptRoot -ChildPath "../../build.txt"
     $build = if (Test-Path -LiteralPath $stamp) { (Get-Content -LiteralPath $stamp -Raw).Trim() } else { "unknown" }
     Write-Host "fleets: own=$runnerLabel primary=$primary known=$($runnerLabels -join ",") build=$build"
@@ -173,6 +191,9 @@ function Initialize-FleetContext {
     $script:Fleet = @{
         RunnerLabels            = $runnerLabels
         SingletonDuties         = $primary
+        FleetName               = [string]$config.FLEET_NAME
+        QuotaFallbackCores      = $fallback
+        QuotaCeilingCores       = $ceiling
         Repo                    = $env:REPO
         ResourceGroup           = $env:RG
         Vmss                    = $env:VMSS
@@ -1817,7 +1838,7 @@ function Get-FleetQuotaSlots {
     # Standard_D4ds_v5 costs four cores in both buckets. A stale usage
     # sample cannot erase machines already present in the ARM inventory.
     $coresPerVm = 4
-    $fallbackLimit = 65
+    $fallbackLimit = if ($script:Fleet.QuotaFallbackCores) { $script:Fleet.QuotaFallbackCores } else { 65 }
     $slots = 35
     $estimated = $false
     foreach ($bucket in @("cores", "standardDDSv5Family")) {
@@ -1838,10 +1859,15 @@ function Get-FleetQuotaSlots {
         $free = [int][math]::Floor(([math]::Max(0, $limit - $used)) / $coresPerVm)
         $slots = [math]::Min($slots, $free)
     }
+    $ceiling = [int]$script:Fleet.QuotaCeilingCores
+    if ($ceiling -gt 0) {
+        $remaining = [math]::Max(0, $ceiling - $Actual * $coresPerVm)
+        $slots = [math]::Min($slots, [int][math]::Floor($remaining / $coresPerVm))
+    }
     if ($estimated) {
-        Write-Host "quota source=fleet-estimate fallbackCores=$fallbackLimit actual=$Actual freeSlots=$slots"
+        Write-Host "quota source=fleet-estimate fallbackCores=$fallbackLimit actual=$Actual freeSlots=$slots ceilingCores=$ceiling"
     } else {
-        Write-Host "quota source=subscription actual=$Actual freeSlots=$slots"
+        Write-Host "quota source=subscription actual=$Actual freeSlots=$slots ceilingCores=$ceiling"
     }
     $slots
 }
@@ -2393,7 +2419,9 @@ function Invoke-FleetReconcile {
         }
         $demand = Get-RunnerDemand @splatDemand
         $orphanSnapshot = Get-OrphanedNetworking
-        if ($demand.Dispatch) {
+        if ($false -eq $script:Fleet.SingletonDuties) {
+            Write-Host "Marked push dispatch belongs to the primary fleet"
+        } elseif ($demand.Dispatch) {
             Invoke-MarkedCiDispatch -Request $demand.Dispatch
         }
         $state = Get-FleetState
@@ -2647,6 +2675,10 @@ function Invoke-FleetSpendReport {
     $search = Invoke-GhJson @splatIssues
     $issueNumber = @($search.items | Select-Object -First 1).number
     if (-not $issueNumber) {
+        if ($script:Fleet.DryRun -or $false -eq $script:Fleet.SingletonDuties) {
+            Write-Host "Only the live primary fleet creates the CI cost tracker"
+            return
+        }
         $splatCreate = @{
             Path      = "repos/$($script:Fleet.Repo)/issues"
             Method    = "Post"
@@ -2658,7 +2690,8 @@ function Invoke-FleetSpendReport {
         }
         $issueNumber = (Invoke-GhJson @splatCreate).number
     }
-    $comment = "Month-to-date spend for ``$($script:Fleet.ResourceGroup)`` as of $($to): **`$$cost**"
+    $suffix = if ($script:Fleet.FleetName) { " ($($script:Fleet.FleetName))" }
+    $comment = "Month-to-date spend for ``$($script:Fleet.ResourceGroup)``$suffix as of $($to): **`$$cost**"
     if (Test-FleetDryRun -Decision "comment issue=$issueNumber body=$comment") {
         return
     }
@@ -2700,6 +2733,10 @@ function Invoke-RunnerVersionCheck {
     # 2026-11-15, seven weeks after the date GitHub had published for it. This reads the
     # same schedule every day and keeps one issue open per retiring version.
     $null = Initialize-FleetContext
+    if ($false -eq $script:Fleet.SingletonDuties) {
+        Write-Host "Runner version checks belong to the primary fleet"
+        return
+    }
     $version = Get-PinnedRunnerVersion -BootstrapPath $script:Fleet.BootstrapPath
     $splatDeprecation = @{
         Path      = "repos/$($script:Fleet.Repo)/actions/runners/deprecations/$version"

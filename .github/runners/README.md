@@ -12,6 +12,84 @@ Azure, then manages the `dbatools-runners` VMSS (Standard_D4ds_v5) in `dbatools-
 The GitHub workflows `runner-reconcile.yml` and `runner-boost.yml` are disabled.
 Keep the legacy manual scaler off while the Function owns the fleet.
 
+## Two Azure environments
+
+The sponsorship fleet uses `dbatools-modern`. MSDN uses `dbatools-modern-msdn`.
+Both use the same pool labels. A job asks for exactly one base label and one pool.
+Each controller ignores jobs with the other known base label. A job with both
+labels or an unknown self-hosted label holds capacity until the ambiguity clears.
+The first entry in `controller/fleet-config.psd1` owns marked push dispatch,
+runner version checks and cost tracker creation. Both controllers can comment
+on an existing tracker. The GitHub App sends events to the primary. A separate
+repository webhook sends the same three events to MSDN.
+
+The scripts default to `-Environment sponsorship`. Select `-Environment msdn` for
+the second fleet. Explicit resource parameters override `azure-environments.json`.
+Run `infra.ps1 -Environment msdn -SkipVmss` before the gallery is ready, then
+supply `-ImageId` and `-OutageAlert` instead of `-SkipVmss`. The budget and outage
+alerts go to the Azure Owner role. The image builder deletes its scratch group,
+which must be separate from both permanent groups. The hourly MSDN janitor
+expires even active runners older than four hours. The sponsorship retains its
+six-hour schedule and no hard cap.
+
+### Routing after the workflow rollout
+
+Every 30 minutes the environment workflow checks subscription state, whole-period
+USD cost, recent VM hours and other spending that may still be missing. The
+period starts on the 21st UTC. At a projection of $125 it selects sponsorship
+until the estimate falls below $110. Incomplete readings or a disabled subscription
+also select sponsorship. The initial estimate uses $0.45 per VM-hour and MSDN
+is capped at 20 runners. Adjust the thresholds in `spendLimit`.
+
+The newest completed check on development must be a successful first attempt
+from this repository, with a successful `decide` no older than 75 minutes and a
+single successful `route <label>` job. Otherwise new builds use sponsorship.
+These controls take effect once the routing workflows are merged.
+
+| Operation | Command |
+|---|---|
+| Pin sponsorship | `gh variable set CI_AZURE_ENVIRONMENT_PIN -R dataplat/dbatools --body sponsorship` |
+| Restore automatic decisions | `gh variable delete CI_AZURE_ENVIRONMENT_PIN -R dataplat/dbatools` |
+| Publish a fresh decision | `gh workflow run ci-azure-environment.yml -R dataplat/dbatools` |
+| Dispatch one MSDN build after rollout | `gh workflow run ci-azure.yml -R dataplat/dbatools -f runner_label=dbatools-modern-msdn` |
+
+An MSDN pin bypasses the spend threshold. Keep automatic routing enabled for
+normal service. After changing a pin, start a fresh check and verify the route
+job. Re-running an old check invalidates it. Authorized builds keep their fleet,
+including retries of failed jobs. Re-running all jobs chooses again unless a
+dispatch supplied an explicit label. Start a new dispatch to clear that input.
+
+### Deployment and recovery
+
+Deploy the sponsorship **only from `ci/fleet-filter-live`** until the lease
+migration is verified. That branch carries the live package plus job filtering.
+Before upgrading it to the development controller, prove lease renewal on MSDN
+during passes longer than 60 seconds, then provision the sponsorship lease with
+`controller-infra.ps1 -Environment sponsorship -LeaseOnly`. The sponsorship
+fallback allows 16 runners. To lift it, add `"quotaReader": true` to that entry
+and run `controller-infra.ps1 -Environment sponsorship` after migration. This
+raises the spending ceiling too.
+
+Deploy every bootstrap update to both environments, MSDN first. Carry the
+matching runner pin in `image-scripts/step1-tools.ps1` to the live branch too.
+The version check reads only the sponsorship package. Verify both deployed
+commits in the `fleets:` traces before treating a deprecation issue as resolved.
+
+* Use a clean checkout, including ignored files under `.github/runners`.
+  Rehearse on MSDN with `deploy-controller.ps1 -Environment msdn -DryRun true`,
+  verify all four targets and the heartbeat decision, then arm the same commit
+  with `-DryRun false`. Check lease acquisition, heartbeat and release.
+* Replace the live sponsorship package when the scale set is empty and settled
+  and no CI runs are active or waiting. Omit `-DryRun` to preserve its live state.
+  Verify the new build, four pool targets, no uncertainty or errors and a
+  heartbeat within 12 minutes. Otherwise restore the last good package.
+* To withdraw MSDN, pin sponsorship and confirm a fresh `route dbatools-modern`.
+  Cancel stranded MSDN runs, check again five minutes later and restart them
+  without an explicit label. Leave the controller armed to drain VMs, orphaned
+  networking and runner registrations before disarming. Keep the filter on
+  sponsorship while older runs can still be retried on MSDN. Revert the routing
+  change if routing itself fails.
+
 ## Key facts
 
 | Thing | Value |
@@ -230,6 +308,10 @@ Other SKUs and regions keep the existing policy until explicitly mapped.
 
 ### Rollout and rollback
 
+While two fleets exist, keep **all four lanes** in `DEMAND_POOLS` on both
+controllers. The single-fleet pilot and rollback steps below apply only when
+one environment exists.
+
 Merging code does not deploy the Function. Before a pilot, verify the deployed
 source and preserve the current package and settings for rollback. Deploy via
 `deploy-controller.ps1` with the opt-in list empty. Keep a single capacity writer.
@@ -273,22 +355,22 @@ acquire the lease. Dry runs do not take a lease. For local verification, run
 
 ```bash
 # fleet state at a glance (instances + registered runners)
-pwsh .github/runners/debug.ps1 -Action list
+pwsh .github/runners/debug.ps1 -Environment sponsorship -Action list
 
 # logs from a specific instance (no RDP, works with deny-all NSG)
-pwsh .github/runners/debug.ps1 -Action tail-runner -InstanceName dbatools-runners_xxxxxx
-pwsh .github/runners/debug.ps1 -Action tail-sql    -InstanceName dbatools-runners_xxxxxx
-pwsh .github/runners/debug.ps1 -Action run -InstanceName dbatools-runners_xxxxxx -Script "Get-Service MSSQL*"
+pwsh .github/runners/debug.ps1 -Environment sponsorship -Action tail-runner -InstanceName dbatools-runners_xxxxxx
+pwsh .github/runners/debug.ps1 -Environment sponsorship -Action tail-sql    -InstanceName dbatools-runners_xxxxxx
+pwsh .github/runners/debug.ps1 -Environment sponsorship -Action run -InstanceName dbatools-runners_xxxxxx -Script "Get-Service MSSQL*"
 
 # rebuild the modern golden image (new SQL CU, new tooling, or adding sql2025); run it
 # from the repository root while the fleet is quiet: the 4-core build VM shares the
 # eastus core quota with the runners, and the build stops when they hold every core
-pwsh .github/runners/build-modern-image.ps1 -ImageVersion 1.0.2 -Branch development
+pwsh .github/runners/build-modern-image.ps1 -Environment sponsorship -ImageVersion 1.0.2 -Branch development
 # then point the VMSS at the new version:
-az vmss update -g dbatools-ci -n dbatools-runners --set virtualMachineProfile.storageProfile.imageReference.id=<new image version id>
+az vmss update --subscription <sponsorship id> -g dbatools-ci -n dbatools-runners --set virtualMachineProfile.storageProfile.imageReference.id=<new image version id>
 
 # provision/repair all infrastructure (idempotent)
-pwsh .github/runners/infra.ps1 -ImageId <gallery image id>
+pwsh .github/runners/infra.ps1 -Environment sponsorship -ImageId <gallery image id>
 ```
 
 ## How a CI run flows
