@@ -544,4 +544,74 @@ Describe $CommandName -Tag IntegrationTests {
             { $sourceDb.Query("SET LOCK_TIMEOUT 5000; ALTER TABLE dbo.dbatoolsci_leak_source ADD extra INT") } | Should -Not -Throw
         }
     }
+
+    Context "When the bulk copy fails after the first rows" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The primary key of the destination refuses the second 4. With a batch size and a notification of one
+            # row, the row handler has drawn its bar by then, so the bar is on the screen when WriteToServer throws.
+            $progressSourceTable = "dbatoolsci_progress_source_$(Get-Random)"
+            $progressDestTable = "dbatoolsci_progress_dest_$(Get-Random)"
+            $null = $sourceDb.Query("CREATE TABLE dbo.$progressSourceTable (id INT); INSERT dbo.$progressSourceTable (id) VALUES (1), (2), (3), (4), (4), (5)")
+            $null = $destinationDb.Query("CREATE TABLE dbo.$progressDestTable (id INT PRIMARY KEY)")
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            # The command runs in a runspace of its own, created by the PowerShell API without a host. There
+            # Write-Progress puts every record into Streams.Progress, so a bar that was never completed shows
+            # as an Id whose last record is not a completed one. The runspace imports the manifest: an import
+            # of the psm1 without a command line skips the type data.
+            $splatFailingProgressCopy = @{
+                SqlInstance      = $TestConfig.InstanceCopy1
+                Destination      = $TestConfig.InstanceCopy2
+                Database         = "tempdb"
+                Table            = "dbo.$progressSourceTable"
+                DestinationTable = "dbo.$progressDestTable"
+                BatchSize        = 1
+                NotifyAfter      = 1
+            }
+            if ($TestConfig.SqlCred) {
+                $splatFailingProgressCopy.SqlCredential = $TestConfig.SqlCred
+                $splatFailingProgressCopy.DestinationSqlCredential = $TestConfig.SqlCred
+            }
+            $progressRunspace = [runspacefactory]::CreateRunspace()
+            $progressRunspace.Open()
+            $importShell = [powershell]::Create()
+            $importShell.Runspace = $progressRunspace
+            $manifestPath = Join-Path -Path (Get-Module -Name $ModuleName | Where-Object ModuleType -eq "Script" | Select-Object -First 1).ModuleBase -ChildPath "$ModuleName.psd1"
+            $null = $importShell.AddCommand("Import-Module").AddParameter("Name", $manifestPath).Invoke()
+            $importShell.Dispose()
+
+            $progressShell = [powershell]::Create()
+            $progressShell.Runspace = $progressRunspace
+            $progressResult = $progressShell.AddCommand("Copy-DbaDbTableData").AddParameters($splatFailingProgressCopy).Invoke()
+            $progressRecords = @($progressShell.Streams.Progress)
+            $progressWarnings = @($progressShell.Streams.Warning)
+            $progressShell.Dispose()
+            $progressRunspace.Dispose()
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = $sourceDb.Query("IF OBJECT_ID('dbo.$progressSourceTable', 'U') IS NOT NULL DROP TABLE dbo.$progressSourceTable")
+            $null = $destinationDb.Query("IF OBJECT_ID('dbo.$progressDestTable', 'U') IS NOT NULL DROP TABLE dbo.$progressDestTable")
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Warns about the failed copy" {
+            @($progressResult).Count | Should -Be 0
+            ($progressWarnings -join " ") | Should -BeLike "*Something went wrong*"
+        }
+
+        It "Completes the bar of the row handler" {
+            # An Id stays on screen when its last record is not a completed one. Windows PowerShell completes its
+            # own bar for loading modules with Id 0 as well, so a completed record somewhere is not enough.
+            $progressRecords | Where-Object { $PSItem.ActivityId -eq 1 -and $PSItem.RecordType -eq "Processing" } | Should -Not -BeNullOrEmpty
+            $openIds = $progressRecords | Group-Object -Property ActivityId | Where-Object { @($PSItem.Group)[-1].RecordType -ne "Completed" } | Select-Object -ExpandProperty Name
+            $openIds | Should -BeNullOrEmpty
+        }
+    }
 }

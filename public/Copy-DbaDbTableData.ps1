@@ -747,7 +747,15 @@ function Copy-DbaDbTableData {
                             }
                         }
 
-                        $bulkCopy.WriteToServer($reader)
+                        try {
+                            $bulkCopy.WriteToServer($reader)
+                        } finally {
+                            # The row handler draws the bar while WriteToServer runs. A failed copy and a stopped
+                            # pipeline leave the call early, so the bar is completed here and not after it.
+                            if ($script:totalRowsCopied -gt 0) {
+                                Write-Progress -Id 1 -Activity "Inserting rows" -Status "Complete" -Completed
+                            }
+                        }
                         $finalRowCountReported = Get-BulkRowsCopiedCount $bulkCopy
 
                         # -1 signals that the reflection lookup failed, not a wrapped counter, so it must not
@@ -761,9 +769,6 @@ function Copy-DbaDbTableData {
                         $RowsTotal = $script:totalRowsCopied
                         $TotalTime = [math]::Round($elapsed.Elapsed.TotalSeconds, 1)
                         Write-Message -Level Verbose -Message "$RowsTotal rows inserted in $TotalTime sec"
-                        if ($RowsTotal -gt 0) {
-                            Write-Progress -Id 1 -Activity "Inserting rows" -Status "Complete" -Completed
-                        }
 
                         $server.ConnectionContext.SqlConnectionObject.Close()
                         $bulkCopy.Close()
