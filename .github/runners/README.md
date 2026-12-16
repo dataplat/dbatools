@@ -122,29 +122,42 @@ any self-hosted jobs.
 For a pull request, the hosted job and each Windows worker check out the same
 GitHub merge commit. The planner compares it with its first parent. It
 includes changed tests, tests for changed commands and their transitive callers,
-and the general dbatools tests. Editing a test alone does not select callers of
-the command it tests. Updating a PR branch from development keeps the diff
+and the general dbatools tests. This also applies to helpers in subdirectories
+of `private/functions/`. A nested helper referenced by the module entry point
+or other private scripts outside the command tree retains full coverage.
+The general test runs the command structure analyzer
+in `tests/dbatools.CommandStructure.ps1`. Editing a test alone does not select
+callers of the command it tests. Updating a PR branch from development keeps the diff
 limited to the PR while using the merged checkout to discover new callers.
 The PR title does not narrow coverage.
 
-The Windows runner fleet workflow covers controller, runner policy, janitor
-and fleet test additions and edits. For those files and for additions and edits
+The Windows runner fleet workflow covers controller, runner policy, janitor,
+fleet tests and the provisioning tools listed in `Get-AzureRelatedTest`.
+For those files and for additions and edits
 under `.claude/`, the Azure matrix keeps one worker running `dbatools.Tests.ps1`.
 That check scans PowerShell files for byte order marks and tabs.
 A mixed PR also runs the tests selected by its other files.
-Other runner files, including the matrix planner, image and bootstrap, still
-run all scenarios. Deletions and renames also keep the full suite, even for
-fleet files. Unmapped shared changes, unknown sources and unavailable diffs
-retain full coverage.
+The image build driver is a provisioning tool. The scripts it installs, the
+bootstrap and the matrix planner still run all scenarios. Deletions and renames
+also keep the full suite, even for fleet files. Unmapped shared changes, unknown
+sources and unavailable diffs retain full coverage. Check the hosted planning
+log for the path or command that caused a fallback.
 Dynamic invocation can escape static caller discovery.
 
 Only nonempty scenarios request VMs on a planned run. The planner uses
 `Get-TestsForScenario` from `tests/appveyor.common.ps1` and the instance markers
-in `tests/pester.groups.ps1`. Only SINGLE (SQL 2022) can split. MULTI (2022 and
-2017), COPY (2017 to 2022), HADR and RESTART (separate 2019 machines) and
-default (no SQL setup) each keep their own job. RESTART changes service and
-machine state, including certificates, accounts, ports and FILESTREAM.
+in `tests/pester.groups.ps1`. Only SINGLE (SQL 2022) can split. HADR and RESTART
+always get separate SQL 2019 machines. RESTART changes service and machine state,
+including certificates, accounts, ports and FILESTREAM.
 Never fill spare time there with unrelated files.
+
+For PRs selecting fewer than all enabled tests, aim for eight minutes of test
+time per VM plus about two minutes of setup. An unsplit SINGLE, MULTI, COPY and
+default can share a worker when their combined estimate fits. The job label
+lists the scenarios together. The harness starts each distinct engine once,
+mapping MULTI to SQL 2022 and 2017, and COPY to 2017 and 2022 respectively.
+The target only controls scheduling and never truncates the file list.
+Full plans keep their separate workers.
 
 Prep and Pester consume the same explicit filenames on each job and retry.
 Pester still sorts by name and invokes one file at a time with its own fixtures,
@@ -165,6 +178,8 @@ larger of total file seconds divided by n and the longest indivisible group. Sto
 workers when the next one would improve this bound by less than 60 seconds.
 That threshold trades a minute of potential build time for two worker-minutes.
 Keep the previous ceiling of one per five files rounded up, at most five.
+For scoped PRs, also cap the worker count at the estimated SINGLE seconds
+divided by 480, rounded up. Split SINGLE workers take no other scenarios.
 The full suite currently uses five SINGLE workers and ten jobs overall.
 
 ### Refreshing timings
