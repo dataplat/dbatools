@@ -856,32 +856,6 @@ function Restore-DbaDatabase {
             if ($StopAfterGetBackupInformation) {
                 return
             }
-            # A page restore restores pages of one database of the restore server from its backups. The names are compared
-            # as that server compares them, on the backups as they were passed in: on a case sensitive server
-            # dbatoolsci_CaseDb and dbatoolsci_casedb are two databases, but Select-DbaBackupInformation takes them for one
-            # and can pick the backups of either of them.
-            if ($PSCmdlet.ParameterSetName -eq "RestorePage") {
-                # A failed comparison must stop the page restore, not let it go on as if all names matched.
-                try {
-                    $restoreNameComparer = $RestoreInstance.GetStringComparer()
-                    $firstPassedDatabase = [string]@($BackupHistory.Database)[0]
-                    $otherPassedDatabases = @(
-                        foreach ($passedDatabase in $BackupHistory.Database) {
-                            if ($restoreNameComparer.Compare([string]$passedDatabase, $firstPassedDatabase) -ne 0) {
-                                $passedDatabase
-                            }
-                        }
-                    )
-                } catch {
-                    Stop-Function -Message "Could not compare the database names of the backups as $RestoreInstance compares them" -ErrorRecord $_ -Target $RestoreInstance
-                    return
-                }
-                # Counted, because a single empty name in the array would be false.
-                if ($otherPassedDatabases.Count -gt 0) {
-                    Stop-Function -Message "Must only 1 database passed in for Page Restore. Sorry"
-                    return
-                }
-            }
             $pathSep = Get-DbaPathSep -Server $RestoreInstance
             $parms = @{
                 DataFileDirectory              = $DestinationDataDirectory
@@ -972,44 +946,16 @@ function Restore-DbaDatabase {
                 }
             }
             If ($PSCmdlet.ParameterSetName -eq "RestorePage") {
-                # The names are compared as the restore server compares them, with the comparer from the check of the backups
-                # passed in. On a case sensitive server dbatoolsci_CaseDb and dbatoolsci_casedb are two databases, which
-                # Sort-Object -Unique and -ne took for one.
-                # A failed comparison must stop the page restore, not let it go on as if all names matched.
-                try {
-                    $firstHistoryDatabase = [string]@($FilteredBackupHistory.Database)[0]
-                    $otherHistoryDatabases = @(
-                        foreach ($historyDatabase in $FilteredBackupHistory.Database) {
-                            if ($restoreNameComparer.Compare([string]$historyDatabase, $firstHistoryDatabase) -ne 0) {
-                                $historyDatabase
-                            }
-                        }
-                    )
-                    # The restore takes only the file and page numbers. Pages of another database would take this one
-                    # offline for nothing, or replace its pages of the same numbers without a word.
-                    # A page of a dropped database has no name (DBNull), so it is of another database, as with -ne.
-                    $foreignPages = @(
-                        foreach ($restorePage in $PageRestore) {
-                            if ($restorePage.Database -and ($restorePage.Database -is [System.DBNull] -or $restoreNameComparer.Compare([string]$restorePage.Database, $firstHistoryDatabase) -ne 0)) {
-                                $restorePage
-                            }
-                        }
-                    )
-                } catch {
-                    Stop-Function -Message "Could not compare the database names of the backups and the pages as $RestoreInstance compares them" -ErrorRecord $_ -Target $RestoreInstance
-                    return
-                }
-                # The count of before stays as well: Select-DbaBackupInformation groups the backups with -eq, so names that the
-                # comparer takes for one, such as Cafe and Caf<e acute> on an accent insensitive server, can be two groups.
-                # Counted, because a single empty name in the array would be false.
-                $uniqueHistoryDatabaseCount = ($FilteredBackupHistory.Database | Sort-Object -Unique | Measure-Object).Count
-                if (-not $firstHistoryDatabase -or $otherHistoryDatabases.Count -gt 0 -or $uniqueHistoryDatabaseCount -ne 1) {
+                if (($FilteredBackupHistory.Database | Sort-Object -Unique | Measure-Object).count -ne 1) {
                     Stop-Function -Message "Must only 1 database passed in for Page Restore. Sorry"
                     return
                 } else {
                     $WithReplace = $false
                     # The tail-log backup and the recovery below name the database the pages are restored in.
-                    $DatabaseName = $firstHistoryDatabase
+                    $DatabaseName = $FilteredBackupHistory.Database | Sort-Object -Unique
+                    # The restore takes only the file and page numbers. Pages of another database would take this one
+                    # offline for nothing, or replace its pages of the same numbers without a word.
+                    $foreignPages = @($PageRestore | Where-Object { $PSItem.Database -and $PSItem.Database -ne $DatabaseName })
                     if ($foreignPages) {
                         $foreignDatabases = ($foreignPages.Database | Sort-Object -Unique) -join ", "
                         Stop-Function -Message "The pages to restore belong to $foreignDatabases, but the backups are of $DatabaseName. Pass the suspect pages and the backups of one database" -Target $DatabaseName
