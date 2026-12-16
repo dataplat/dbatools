@@ -89,29 +89,36 @@ Describe $CommandName -Tag IntegrationTests {
     Context "When a console worker enables its own diagnostics" {
         BeforeAll {
             $commandPath = Join-Path -Path $PSScriptRoot -ChildPath "../private/functions/flowcontrol/Invoke-Parallel.ps1"
-            $commandPath = (Resolve-Path -LiteralPath $commandPath).ProviderPath.Replace("'", "''")
-            $consoleScript = @"
-. '$commandPath'
-`$workerScript = {
-    Write-Verbose "Worker `$_ verbose" -Verbose
-    Microsoft.PowerShell.Utility\Write-Information "Worker `$_ visible information" -InformationAction Continue
-    Write-Information "Worker `$_ silent information" -InformationAction SilentlyContinue
-    Write-Host "Worker `$_ host message"
+            $consoleScriptPath = Join-Path -Path $TestDrive -ChildPath "invoke-parallel-console.ps1"
+            # Windows PowerShell sends diagnostics as CLIXML when launched with -EncodedCommand.
+            $consoleScript = @'
+param($CommandPath)
+. $CommandPath
+
+$workerScript = {
+    Write-Verbose "Worker $_ verbose" -Verbose
+    Microsoft.PowerShell.Utility\Write-Information "Worker $_ visible information" -InformationAction Continue
+    Write-Information "Worker $_ silent information" -InformationAction SilentlyContinue
+    Write-Host "Worker $_ host message"
+    Write-Warning "Worker $_ redirected diagnostic warning" -WarningAction Continue 3>$null
+    Write-Verbose "Worker $_ redirected diagnostic verbose" -Verbose 4>$null
+    Write-Information "Worker $_ redirected diagnostic information" -InformationAction Continue 6>$null
+    Write-Host "Worker $_ redirected diagnostic host" 6>$null
 }
-1..2 | Invoke-Parallel -Throttle 2 -ScriptBlock `$workerScript
-3..4 | Invoke-Parallel -Throttle 2 -ScriptBlock `$workerScript -InformationAction Continue
-`$workerWarnings = {
-    Write-Warning "Worker `$_ ordinary warning"
-    Write-Warning "Worker `$_ explicitly enabled warning" -WarningAction Continue
-    "Worker `$_ result"
+1..2 | Invoke-Parallel -Throttle 2 -ScriptBlock $workerScript
+3..4 | Invoke-Parallel -Throttle 2 -ScriptBlock $workerScript -InformationAction Continue
+$workerWarnings = {
+    Write-Warning "Worker $_ ordinary warning"
+    Write-Warning "Worker $_ explicitly enabled warning" -WarningAction Continue
+    "Worker $_ result"
 }
-5 | Invoke-Parallel -ScriptBlock `$workerWarnings -WarningAction SilentlyContinue 3>&1
-6 | Invoke-Parallel -ScriptBlock `$workerWarnings -WarningAction Ignore 3>&1
-"@
-            $encodedScript = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($consoleScript))
+5 | Invoke-Parallel -ScriptBlock $workerWarnings -WarningAction SilentlyContinue 3>&1
+6 | Invoke-Parallel -ScriptBlock $workerWarnings -WarningAction Ignore 3>&1
+'@
+            Set-Content -LiteralPath $consoleScriptPath -Value $consoleScript -Encoding UTF8
             $executableName = if ($PSVersionTable.PSEdition -eq "Desktop") { "powershell.exe" } else { "pwsh" }
             $executable = Join-Path -Path $PSHOME -ChildPath $executableName
-            $consoleOutput = & $executable -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $encodedScript | Out-String
+            $consoleOutput = & $executable -NoProfile -NonInteractive -OutputFormat Text -File $consoleScriptPath $commandPath | Out-String
             $consoleExitCode = $LASTEXITCODE
         }
 
@@ -123,6 +130,11 @@ Describe $CommandName -Tag IntegrationTests {
                 [regex]::Matches($consoleOutput, "Worker $worker host message").Count | Should -Be 1
             }
             [regex]::Matches($consoleOutput, "silent information").Count | Should -Be 0
+        }
+
+        It "keeps diagnostics redirected to null inside the worker" {
+            $consoleExitCode | Should -Be 0
+            [regex]::Matches($consoleOutput, "redirected diagnostic").Count | Should -Be 0
         }
 
         It "suppresses ordinary worker warnings when the caller opts out" {

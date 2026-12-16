@@ -270,20 +270,20 @@ function Invoke-Parallel {
         function Write-WorkerDiagnostics {
             param ($Worker)
 
-            # ReadAll takes a snapshot even when a worker is still running during cleanup.
-            $streams = $Worker.PowerShell.Streams
-            foreach ($record in $streams.Warning.ReadAll()) {
-                Write-Warning -Message $record.Message -WarningAction Continue
+            # The worker host captures records sent to the UI. PowerShell's stream buffers also
+            # contain records redirected to $null, so using those buffers would replay them.
+            foreach ($message in $Worker.DiagnosticHost.GetWarnings()) {
+                Write-Warning -Message $message -WarningAction Continue
             }
-            foreach ($record in $streams.Verbose.ReadAll()) {
-                Write-Verbose -Message $record.Message -Verbose
+            foreach ($message in $Worker.DiagnosticHost.GetVerboseMessages()) {
+                Write-Verbose -Message $message -Verbose
             }
-            if ($Worker.InformationHost) {
-                foreach ($record in $streams.Information.ReadAll()) {
-                    if ($Worker.InformationHost.WasDisplayed($record)) {
-                        Write-WorkerInformation -Record $record -InformationAction Continue
+            if ($PSVersionTable.PSVersion.Major -ge 5) {
+                foreach ($item in $Worker.DiagnosticHost.GetInformation()) {
+                    if ($item.WasDisplayed) {
+                        Write-WorkerInformation -Record $item.Record -InformationAction Continue
                     } else {
-                        Write-WorkerInformation -Record $record -InformationAction SilentlyContinue
+                        Write-WorkerInformation -Record $item.Record -InformationAction SilentlyContinue
                     }
                 }
             }
@@ -373,7 +373,7 @@ function Invoke-Parallel {
                                 } finally {
                                     $runspace.Runspace = $null
                                     $runspace.powershell = $null
-                                    $runspace.InformationHost = $null
+                                    $runspace.DiagnosticHost = $null
                                 }
                             }
                         }
@@ -504,7 +504,7 @@ function Invoke-Parallel {
 
         #Create runspace pool
         # Sharing $Host prevents API hosts from receiving the caller's streams after a worker runs.
-        if ($PSVersionTable.PSVersion.Major -ge 5 -and -not ("Dataplat.Dbatools.WorkerInformationHost" -as [type])) {
+        if (-not ("Dataplat.Dbatools.WorkerDiagnosticHost" -as [type])) {
             $hostSource = @'
 using System;
 using System.Collections.Concurrent;
@@ -516,12 +516,12 @@ using System.Management.Automation.Host;
 using System.Security;
 
 namespace Dataplat.Dbatools {
-    public sealed class WorkerInformationHost : PSHost {
+    public sealed class WorkerDiagnosticHost : PSHost {
         private readonly Guid id = Guid.NewGuid();
-        private readonly InformationUI ui = new InformationUI();
+        private readonly DiagnosticUI ui = new DiagnosticUI();
 
         public override Guid InstanceId { get { return id; } }
-        public override string Name { get { return "dbatools worker information host"; } }
+        public override string Name { get { return "dbatools worker diagnostic host"; } }
         public override Version Version { get { return new Version(1, 0); } }
         public override CultureInfo CurrentCulture { get { return CultureInfo.CurrentCulture; } }
         public override CultureInfo CurrentUICulture { get { return CultureInfo.CurrentUICulture; } }
@@ -536,35 +536,66 @@ namespace Dataplat.Dbatools {
             return worker.BeginInvoke<PSObject>(null, new PSInvocationSettings { Host = this }, null, null);
         }
 
-        public bool WasDisplayed(InformationRecord record) {
-            return ui.Displayed.ContainsKey(record);
+        public string[] GetWarnings() { return ui.Warnings.ToArray(); }
+        public string[] GetVerboseMessages() { return ui.VerboseMessages.ToArray(); }
+
+#if HAS_INFORMATION_STREAM
+        public InformationDiagnostic[] GetInformation() { return ui.Information.ToArray(); }
+
+        public sealed class InformationDiagnostic {
+            public readonly InformationRecord Record;
+            public volatile bool WasDisplayed;
+
+            public InformationDiagnostic(InformationRecord record) { Record = record; }
         }
+#endif
 
-        private sealed class InformationUI : PSHostUserInterface {
-            private InformationRecord pending;
-            public readonly ConcurrentDictionary<InformationRecord, byte> Displayed =
-                new ConcurrentDictionary<InformationRecord, byte>();
+        private sealed class DiagnosticUI : PSHostUserInterface {
+            public readonly ConcurrentQueue<string> Warnings = new ConcurrentQueue<string>();
+            public readonly ConcurrentQueue<string> VerboseMessages = new ConcurrentQueue<string>();
 
-            public override void WriteInformation(InformationRecord record) { pending = record; }
+#if HAS_INFORMATION_STREAM
+            private InformationDiagnostic pending;
+            public readonly ConcurrentQueue<InformationDiagnostic> Information = new ConcurrentQueue<InformationDiagnostic>();
+
+            public override void WriteInformation(InformationRecord record) {
+                pending = new InformationDiagnostic(record);
+                Information.Enqueue(pending);
+            }
+#endif
 
             // PowerShell sends both silent and displayed records to WriteInformation. It then
             // writes the text to the UI only when the worker requested display.
             public override void Write(string value) {
-                InformationRecord record = pending;
+#if HAS_INFORMATION_STREAM
+                InformationDiagnostic item = pending;
                 pending = null;
-                if (record != null && record.ToString() == value) {
-                    Displayed.TryAdd(record, 0);
+                if (item != null && item.Record.ToString() == value) {
+                    item.WasDisplayed = true;
                 }
+#endif
+            }
+
+            private void ClearPendingInformation() {
+#if HAS_INFORMATION_STREAM
+                pending = null;
+#endif
             }
 
             public override void Write(ConsoleColor foreground, ConsoleColor background, string value) { Write(value); }
             public override void WriteLine(string value) { Write(value); }
             public override void WriteLine(ConsoleColor foreground, ConsoleColor background, string value) { Write(value); }
-            public override void WriteDebugLine(string message) { pending = null; }
-            public override void WriteErrorLine(string value) { pending = null; }
-            public override void WriteProgress(long sourceId, ProgressRecord record) { pending = null; }
-            public override void WriteVerboseLine(string message) { pending = null; }
-            public override void WriteWarningLine(string message) { pending = null; }
+            public override void WriteDebugLine(string message) { ClearPendingInformation(); }
+            public override void WriteErrorLine(string value) { ClearPendingInformation(); }
+            public override void WriteProgress(long sourceId, ProgressRecord record) { ClearPendingInformation(); }
+            public override void WriteVerboseLine(string message) {
+                ClearPendingInformation();
+                VerboseMessages.Enqueue(message);
+            }
+            public override void WriteWarningLine(string message) {
+                ClearPendingInformation();
+                Warnings.Enqueue(message);
+            }
             public override PSHostRawUserInterface RawUI { get { return null; } }
             public override string ReadLine() { throw new NotSupportedException(); }
             public override SecureString ReadLineAsSecureString() { throw new NotSupportedException(); }
@@ -576,11 +607,14 @@ namespace Dataplat.Dbatools {
     }
 }
 '@
+            if ($PSVersionTable.PSVersion.Major -ge 5) {
+                $hostSource = "#define HAS_INFORMATION_STREAM$([Environment]::NewLine)$hostSource"
+            }
             try {
                 Add-Type -TypeDefinition $hostSource -ErrorAction Stop
             } catch {
                 # Another invocation may have loaded the same type while this one compiled it.
-                if (-not ("Dataplat.Dbatools.WorkerInformationHost" -as [type])) {
+                if (-not ("Dataplat.Dbatools.WorkerDiagnosticHost" -as [type])) {
                     throw
                 }
             }
@@ -659,18 +693,14 @@ namespace Dataplat.Dbatools {
                 $powershell.RunspacePool = $runspacepool
 
                 #Create a temporary collection for each runspace
-                $temp = "" | Select-Object PowerShell, StartTime, object, Runspace, InformationHost
+                $temp = "" | Select-Object PowerShell, StartTime, object, Runspace, DiagnosticHost
                 $temp.PowerShell = $powershell
                 $temp.StartTime = Get-Date
                 $temp.object = $object
 
                 #Save the handle output when calling BeginInvoke() that will be used later to end the runspace
-                if ($PSVersionTable.PSVersion.Major -ge 5) {
-                    $temp.InformationHost = New-Object Dataplat.Dbatools.WorkerInformationHost
-                    $temp.Runspace = $temp.InformationHost.BeginInvoke($powershell)
-                } else {
-                    $temp.Runspace = $powershell.BeginInvoke()
-                }
+                $temp.DiagnosticHost = New-Object Dataplat.Dbatools.WorkerDiagnosticHost
+                $temp.Runspace = $temp.DiagnosticHost.BeginInvoke($powershell)
                 $startedCount++
 
                 #Add the temp tracking info to $runspaces collection
