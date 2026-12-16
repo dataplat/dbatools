@@ -9,6 +9,9 @@ function Invoke-Parallel {
             Note that each runspace will not have access to variables and commands loaded in your session or in other runspaces by default.
             This behaviour can be changed with parameters.
 
+            Worker warnings, verbose messages and information records are forwarded when each worker finishes.
+            Only the overall progress bar is displayed.
+
     .PARAMETER ScriptFile
         File to run against all input objects.  Must include parameter to take in the input object, or use $args.  Optionally, include parameter to take in parameter.  Example: C:\script.ps1
 
@@ -170,6 +173,7 @@ function Invoke-Parallel {
         [switch]$ImportModules,
         [switch]$ImportFunctions,
 
+        [ValidateRange(1, [int]::MaxValue)]
         [int]$Throttle = 20,
         [int]$SleepTimer = 200,
         [int]$RunspaceTimeout = 0,
@@ -194,6 +198,11 @@ function Invoke-Parallel {
             $script:MaxQueue = $MaxQueue
         }
         $ProgressId = Get-Random
+        # NoTypeInformation is the default since PowerShell 6 and warns on every conversion in 7.7.
+        $splatLogCsv = @{ Delimiter = ";" }
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            $splatLogCsv.NoTypeInformation = $true
+        }
         Write-Verbose "Throttle: '$throttle' SleepTimer '$sleepTimer' runSpaceTimeout '$runspaceTimeout' maxQueue '$maxQueue' logFile '$logFile'"
 
         #If they want to import variables or modules, create a clean runspace, get loaded items, use those to exclude items
@@ -289,25 +298,42 @@ function Invoke-Parallel {
 
                         $script:completedCount++
 
+                        $streams = $runspace.powershell.Streams
                         #check if there were errors
-                        if ($runspace.powershell.Streams.Error.Count -gt 0) {
+                        if ($streams.Error.Count -gt 0) {
                             #set the logging info and move the file to completed
                             $log.status = "CompletedWithErrors"
-                            Write-Verbose ($log | ConvertTo-Csv -Delimiter ";" -NoTypeInformation)[1]
-                            foreach ($ErrorRecord in $runspace.powershell.Streams.Error) {
+                            Write-Verbose ($log | ConvertTo-Csv @splatLogCsv)[1]
+                            foreach ($ErrorRecord in $streams.Error) {
                                 Write-Error -ErrorRecord $ErrorRecord
                             }
                         } else {
                             #add logging details and cleanup
                             $log.status = "Completed"
-                            Write-Verbose ($log | ConvertTo-Csv -Delimiter ";" -NoTypeInformation)[1]
+                            Write-Verbose ($log | ConvertTo-Csv @splatLogCsv)[1]
                         }
 
                         #everything is logged, clean up the runspace
-                        $runspace.powershell.EndInvoke($runspace.Runspace)
-                        $runspace.powershell.dispose()
-                        $runspace.Runspace = $null
-                        $runspace.powershell = $null
+                        try {
+                            $runspace.powershell.EndInvoke($runspace.Runspace)
+                        } finally {
+                            $runspace.powershell.Dispose()
+                            $runspace.Runspace = $null
+                            $runspace.powershell = $null
+
+                            # EndInvoke can throw after the worker has already written diagnostics.
+                            foreach ($record in $streams.Warning) {
+                                Write-Warning -Message $record.Message
+                            }
+                            foreach ($record in $streams.Verbose) {
+                                Write-Verbose -Message $record.Message
+                            }
+                            if ($PSVersionTable.PSVersion.Major -ge 5) {
+                                foreach ($record in $streams.Information) {
+                                    $PSCmdlet.WriteInformation($record)
+                                }
+                            }
+                        }
                     }
                     #If runtime exceeds max, dispose the runspace
                     ElseIf ( $runspaceTimeout -ne 0 -and $runtime.totalseconds -gt $runspaceTimeout) {
@@ -316,7 +342,7 @@ function Invoke-Parallel {
 
                         #add logging details and cleanup
                         $log.status = "TimedOut"
-                        Write-Verbose ($log | ConvertTo-Csv -Delimiter ";" -NoTypeInformation)[1]
+                        Write-Verbose ($log | ConvertTo-Csv @splatLogCsv)[1]
                         Write-Error "Runspace timed out at $($runtime.totalseconds) seconds for the object:`n$($runspace.object | Out-String)"
 
                         #Depending on how it hangs, we could still get stuck here as dispose calls a synchronous method on the powershell instance
@@ -334,7 +360,7 @@ function Invoke-Parallel {
 
                     #log the results if a log file was indicated
                     if ($logFile -and $log) {
-                        ($log | ConvertTo-Csv -Delimiter ";" -NoTypeInformation)[1] | Out-File $LogFile -append
+                        ($log | ConvertTo-Csv @splatLogCsv)[1] | Out-File $LogFile -append
                     }
                 }
 
@@ -422,7 +448,6 @@ function Invoke-Parallel {
 
         #If specified, add variables and modules/snapins to session state
         $sessionstate = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-        $sessionstate.Variables.Add((New-Object -TypeName System.Management.Automation.Runspaces.SessionStateVariableEntry -ArgumentList 'WarningPreference', 'SilentlyContinue', $null))
         if ($ImportVariables -and $UserVariables.count -gt 0) {
             foreach ($Variable in $UserVariables) {
                 $sessionstate.Variables.Add((New-Object -TypeName System.Management.Automation.Runspaces.SessionStateVariableEntry -ArgumentList $Variable.Name, $Variable.Value, $null) )
@@ -447,7 +472,9 @@ function Invoke-Parallel {
         }
 
         #Create runspace pool
-        $runspacepool = [runspacefactory]::CreateRunspacePool(1, $Throttle, $sessionstate, $Host)
+        # Sharing $Host prevents API hosts from receiving the caller's streams after a worker runs.
+        $runspacepool = [runspacefactory]::CreateRunspacePool($sessionstate)
+        $null = $runspacepool.SetMaxRunspaces($Throttle)
         $runspacepool.Open()
 
         Write-Verbose "Creating empty collection to hold runspace jobs"
@@ -462,7 +489,7 @@ function Invoke-Parallel {
         #Set up log file if specified
         if ( $LogFile -and (-not (Test-Path $LogFile) -or $AppendLog -eq $false)) {
             New-Item -ItemType file -Path $logFile -Force | Out-Null
-            ("" | Select-Object -Property Date, Action, Runtime, Status, Details | ConvertTo-Csv -NoTypeInformation -Delimiter ";")[0] | Out-File $LogFile
+            ("" | Select-Object -Property Date, Action, Runtime, Status, Details | ConvertTo-Csv @splatLogCsv)[0] | Out-File $LogFile
         }
 
         #write initial log entry
@@ -473,7 +500,7 @@ function Invoke-Parallel {
         $log.Status = "Started"
         $log.Details = $null
         if ($logFile) {
-            ($log | ConvertTo-Csv -Delimiter ";" -NoTypeInformation)[1] | Out-File $LogFile -Append
+            ($log | ConvertTo-Csv @splatLogCsv)[1] | Out-File $LogFile -Append
         }
         $timedOutTasks = $false
         #endregion INIT
