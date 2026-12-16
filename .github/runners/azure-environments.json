@@ -1,0 +1,54 @@
+{
+  "environments": {
+    "sponsorship": {
+      "subscriptionId": "fda988ac-f308-440e-ad06-ad1c3f026218",
+      "runnerLabel": "dbatools-modern",
+      "location": "eastus",
+      "resourceGroup": "dbatools-ci",
+      "vmss": "dbatools-runners",
+      "galleryResourceGroup": "dbatools-ci-images",
+      "gallery": "dbatoolsGallery",
+      "functionApp": "dbatools-fleet-controller",
+      "functionLocation": "eastus",
+      "storageAccount": "dbatoolsfleetsa",
+      "keyVault": "dbatools-fleet-kv",
+      "oidcIdentity": "entraApp",
+      "budgetUsd": 600,
+      "janitor": {
+        "intervalHours": 6,
+        "hardCapHours": 0
+      }
+    },
+    "msdn": {
+      "subscriptionId": "65a430fb-5a9a-49ff-969e-05d1beaa88fb",
+      "runnerLabel": "dbatools-modern-msdn",
+      "location": "eastus",
+      "resourceGroup": "dbatools-ci",
+      "vmss": "dbatools-runners",
+      "galleryResourceGroup": "dbatools-ci-images",
+      "gallery": "dbatoolsGallery",
+      "functionApp": "dbatools-fleet-controller-msdn",
+      "functionLocation": "eastus",
+      "storageAccount": "dbatoolsfleetmsdn",
+      "keyVault": "dbatools-fleet-kv-msdn",
+      "oidcIdentity": "managedIdentity",
+      "quotaReader": true,
+      "quotaFallbackCores": 20,
+      "quotaCeilingCores": 80,
+      "fleetName": "msdn",
+      "notify": "ownerRole",
+      "demandPools": "potatoqualitee andreasjordan niphlod community",
+      "budgetUsd": 125,
+      "janitor": {
+        "intervalHours": 1,
+        "hardCapHours": 4
+      },
+      "spendLimit": {
+        "limitUsd": 125,
+        "returnBelowUsd": 110,
+        "usdPerVmHour": 0.45,
+        "billingPeriodStartDay": 21
+      }
+    }
+  }
+}

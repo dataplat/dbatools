@@ -920,6 +920,20 @@ Describe "capacity step ordering" {
         Should -Invoke Get-FleetCapacityStep -ModuleName FleetCore -Times 1 -Exactly -ParameterFilter $freshInventoryFilter
     }
 
+    It "dispatches marked pushes only on the primary" {
+        $script:FleetListsVms = $false
+        Mock -ModuleName FleetCore Get-RunnerDemand { @{ Dispatch = @{ ref = "test" }; Desired = @{} } }
+        Mock -ModuleName FleetCore Invoke-MarkedCiDispatch { }
+        InModuleScope FleetCore {
+            $script:Fleet | Add-Member -NotePropertyName SingletonDuties -NotePropertyValue $false
+        }
+        Invoke-FleetReconcile
+        Should -Invoke Invoke-MarkedCiDispatch -ModuleName FleetCore -Times 0 -Exactly
+        InModuleScope FleetCore { $script:Fleet.SingletonDuties = $true }
+        Invoke-FleetReconcile
+        Should -Invoke Invoke-MarkedCiDispatch -ModuleName FleetCore -Times 1 -Exactly
+    }
+
     It "bails out of the pass when the capacity read comes back without a sku" {
         # [int]$null coerces to 0, and a falsely-zero nominal turns the compensated
         # scale-out into a down-PATCH from Azure's real figure. The pass has to end
@@ -1078,7 +1092,11 @@ Describe "fail-closed settings" {
             REPO                   = "dataplat/dbatools"
             RG                     = "dbatools-ci"
             VMSS                   = "dbatools-runners"
-            SUBSCRIPTION_ID        = "00000000-0000-0000-0000-000000000000"
+            SUBSCRIPTION_ID        = ((Get-FleetConfig).FLEETS -split "\s+")[0].Split("=")[0]
+            RUNNER_LABEL           = ""
+            FLEETS                 = ""
+            QUOTA_FALLBACK_CORES   = ""
+            QUOTA_CEILING_CORES    = ""
             GITHUB_APP_ID          = "1234567"
             GITHUB_INSTALLATION_ID = "7654321"
             GITHUB_APP_PRIVATE_KEY = "not-a-real-key"
@@ -1101,7 +1119,51 @@ Describe "fail-closed settings" {
 
     BeforeEach {
         $env:DRY_RUN = "true"
+        $env:RUNNER_LABEL = ""
+        $env:FLEETS = ""
+        $env:QUOTA_FALLBACK_CORES = ""
+        $env:QUOTA_CEILING_CORES = ""
+        $env:SUBSCRIPTION_ID = $script:RequiredForInit.SUBSCRIPTION_ID
         $env:DEMAND_POOLS = ""
+    }
+
+    It "warns the primary but refuses incomplete secondary pools" {
+        $null = Initialize-FleetContext -WarningVariable warnings
+        "$warnings" | Should -Match "DEMAND_POOLS missing"
+        $pair = ((Get-FleetConfig).FLEETS -split "\s+")[1].Split("=")
+        $env:SUBSCRIPTION_ID = $pair[0]
+        $env:RUNNER_LABEL = $pair[1]
+        { Initialize-FleetContext } | Should -Throw "*DEMAND_POOLS missing*"
+        $env:DEMAND_POOLS = (Get-FleetConfig).BOOST_USERS + " community"
+        (Initialize-FleetContext).SingletonDuties | Should -BeFalse
+    }
+
+    It "rejects invalid limits before planning" {
+        $env:QUOTA_FALLBACK_CORES = "3"
+        { Initialize-FleetContext } | Should -Throw "*QUOTA_FALLBACK_CORES*"
+        $env:QUOTA_FALLBACK_CORES = "20"
+        $env:QUOTA_CEILING_CORES = "3.5"
+        { Initialize-FleetContext } | Should -Throw "*QUOTA_CEILING_CORES*"
+        $env:QUOTA_CEILING_CORES = "-1"
+        { Initialize-FleetContext } | Should -Throw "*QUOTA_CEILING_CORES*"
+    }
+
+    It "binds labels to subscriptions regardless of app overrides" {
+        $env:FLEETS = "unknown=dbatools-modern"
+        (Initialize-FleetContext).SingletonDuties | Should -BeTrue
+        $env:SUBSCRIPTION_ID = "unknown"
+        { Initialize-FleetContext } | Should -Throw "*unknown*dbatools-modern*"
+        $env:SUBSCRIPTION_ID = $script:RequiredForInit.SUBSCRIPTION_ID
+        $env:RUNNER_LABEL = "dbatools-modern-msdn"
+        { Initialize-FleetContext } | Should -Throw "*RUNNER_LABEL*msdn*"
+    }
+
+    It "supports the original configuration without a list" {
+        $path = Join-Path $TestDrive "single.psd1"
+        Set-Content -Path $path -Value "@{ RUNNER_LABEL = ""single"" }"
+        $context = Initialize-FleetContext -ConfigPath $path
+        $context.RunnerLabels | Should -Be @("single")
+        $context.SingletonDuties | Should -BeTrue
     }
 
     It "enables only the named pools and ignores duplicate names" {
@@ -1193,6 +1255,7 @@ Describe "controller-infra rerun safety" {
         # Rerunning controller-infra.ps1 is the documented way to finish the wiring, and it
         # used to recompute the blockers from this invocation's parameters alone. A rerun that
         # only meant to refresh a Key Vault reference therefore switched off a working tick.
+        $LASTEXITCODE = 0
         function az {
             if ($args[0] -eq "functionapp") {
                 return "[{`"name`":`"GITHUB_APP_ID`",`"value`":`"1234567`"},{`"name`":`"GITHUB_INSTALLATION_ID`",`"value`":`"7654321`"},{`"name`":`"DRY_RUN`",`"value`":`"false`"}]"
@@ -1214,12 +1277,27 @@ Describe "controller-infra rerun safety" {
         $settings | Should -Not -Contain "DRY_RUN=true"
     }
 
-    It "keeps the tick off when the app carries nothing to run on" {
+    It "stops before disabling the tick after a denied secret read" {
+        $LASTEXITCODE = 0
         function az {
             if ($args[0] -eq "functionapp") {
                 return "[]"
             }
-            ""
+            Set-Variable -Name LASTEXITCODE -Value 1 -Scope 1
+            "Forbidden"
+        }
+        $settings = @()
+        { . $script:TickDecision } | Should -Throw "*Could not check secret*"
+    }
+
+    It "keeps the tick off when the app carries nothing to run on" {
+        $LASTEXITCODE = 0
+        function az {
+            if ($args[0] -eq "functionapp") {
+                return "[]"
+            }
+            Set-Variable -Name LASTEXITCODE -Value 1 -Scope 1
+            "SecretNotFound"
         }
         $FunctionAppName = "dbatools-fleet-controller"
         $ResourceGroup = "dbatools-ci"
@@ -1237,11 +1315,13 @@ Describe "controller-infra rerun safety" {
     It "keeps the tick off while the private key is still outside Key Vault" {
         # An App ID with no key fails initialization exactly as a missing App ID does, so the
         # secrets count as blockers too
+        $LASTEXITCODE = 0
         function az {
             if ($args[0] -eq "functionapp") {
                 return "[{`"name`":`"GITHUB_APP_ID`",`"value`":`"1234567`"},{`"name`":`"GITHUB_INSTALLATION_ID`",`"value`":`"7654321`"}]"
             }
-            ""
+            Set-Variable -Name LASTEXITCODE -Value 1 -Scope 1
+            "SecretNotFound"
         }
         $FunctionAppName = "dbatools-fleet-controller"
         $ResourceGroup = "dbatools-ci"
@@ -1532,5 +1612,65 @@ Describe "runner version check" {
         $deployScript = Get-Content -Path "$script:ControllerRoot/../deploy-controller.ps1" -Raw
         $deployScript | Should -Match ([regex]::Escape("`"RunnerVersionCheck/function.json`""))
         $deployScript | Should -Match ([regex]::Escape("`"RunnerVersionCheck/run.ps1`""))
+    }
+}
+
+Describe "Fleet-specific duties and limits" {
+    BeforeEach {
+        InModuleScope FleetCore {
+            $script:Fleet = @{
+                DryRun             = $false
+                SingletonDuties    = $false
+                FleetName          = "msdn"
+                Repo               = "test/repo"
+                ResourceGroup      = "dbatools-ci"
+                QuotaFallbackCores = 144
+                QuotaCeilingCores  = 80
+            }
+            Mock Initialize-FleetContext { }
+            Mock Invoke-ArmJson { @{ properties = @{ rows = @(, @(3)) } } }
+            Mock Invoke-GhJson {
+                if ($Method -eq "Post") {
+                    return @{ number = 42 }
+                }
+                @{ items = @() }
+            }
+        }
+    }
+
+    It "limits capacity independently of the subscription quota" {
+        InModuleScope FleetCore {
+            Get-FleetQuotaSlots -Actual 18 | Should -Be 2
+            Get-FleetQuotaSlots -Actual 20 | Should -Be 0
+            $script:Fleet.QuotaCeilingCores = 0
+            Get-FleetQuotaSlots -Actual 18 | Should -Be 18
+            $script:Fleet.QuotaFallbackCores = 20
+            Get-FleetQuotaSlots -Actual 4 | Should -Be 1
+        }
+    }
+
+    It "leaves version checks and tracker creation to the live primary" {
+        InModuleScope FleetCore {
+            Invoke-RunnerVersionCheck
+            Should -Invoke Invoke-GhJson -Times 0 -Exactly
+            Invoke-FleetSpendReport
+            $script:Fleet.SingletonDuties = $true
+            $script:Fleet.DryRun = $true
+            Invoke-FleetSpendReport
+            Should -Invoke Invoke-GhJson -Times 0 -Exactly -ParameterFilter { $Method -eq "Post" }
+            $script:Fleet.DryRun = $false
+            Invoke-FleetSpendReport
+            Should -Invoke Invoke-GhJson -Times 1 -Exactly -ParameterFilter { $Body.title -eq "CI cost tracker" }
+        }
+    }
+
+    It "marks the second fleet in comments on an existing tracker" {
+        InModuleScope FleetCore {
+            Mock Invoke-GhJson { @{ items = @([pscustomobject]@{ number = 42 }) } }
+            Invoke-FleetSpendReport
+            Should -Invoke Invoke-GhJson -Times 1 -Exactly -ParameterFilter {
+                $Path -like "*/issues/42/comments" -and $Body.body -like "*(msdn) as of*"
+            }
+        }
     }
 }

@@ -166,4 +166,75 @@ IF EXISTS (SELECT 1 FROM sys.servers WHERE name = N'dbatoolsci_netname')
             $dacSessions | Should -Be 0
         }
     }
+
+    Context "When the dedicated admin connection cannot be opened" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # SQL Server allows only one dedicated admin connection per instance, so the command cannot open its own while
+            # the test holds it. A blocked DAC port or remote admin connections switched off fail on the same line.
+            $heldDac = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy1 -DedicatedAdminConnection
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $null = $heldDac | Disconnect-DbaInstance
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Warns that the passwords need the dedicated admin connection" {
+            $dacResult = Copy-DbaLinkedServer -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 -WarningAction SilentlyContinue
+            $dacResult | Should -BeNullOrEmpty
+            # The warning variable also holds the warning of Connect-DbaInstance, which the command keeps off the console.
+            @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to $($TestConfig.InstanceCopy1), which is needed to decrypt the passwords.*Use -ExcludePassword to skip the passwords, or read them over a DAC on the host*commands.passworddecryption.dac -Value Local*" }) | Should -HaveCount 1
+        }
+
+        Context "With the configuration commands.passworddecryption.dac set to Local" {
+            BeforeAll {
+                $previousDacLocation = Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac"
+                Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value "Local"
+            }
+
+            AfterAll {
+                Set-DbatoolsConfig -FullName "commands.passworddecryption.dac" -Value $previousDacLocation
+            }
+
+            It "Opens no dedicated admin connection of its own" {
+                # The passwords are read over a dedicated admin connection on the host, which fails while the test holds the
+                # DAC. The warning names that one, and the DAC that the command opens without the configuration is not tried.
+                $splatLocalDacCopy = @{
+                    Source        = $TestConfig.InstanceCopy1
+                    Destination   = $TestConfig.InstanceCopy2
+                    LinkedServer  = "dbatoolsci_nosuchlinkedserver"
+                    WarningAction = "SilentlyContinue"
+                }
+                $localDacResult = Copy-DbaLinkedServer @splatLocalDacCopy
+                $localDacResult | Should -BeNullOrEmpty
+                @($WarnVar | Where-Object { "$PSItem" -like "*Could not open the dedicated admin connection on * over tcp:*" }) | Should -Not -BeNullOrEmpty
+                @($WarnVar | Where-Object { "$PSItem" -like "*Could not open a dedicated admin connection (DAC) to*" }) | Should -BeNullOrEmpty
+            }
+
+            It "Leaves the linked server on the destination alone when the passwords cannot be read, also with -Force" {
+                # Without the passwords, -Force replaced the linked server on the destination with one whose login had none.
+                # A replaced linked server gets a new server_id.
+                $serverIdQuery = @"
+SELECT server_id FROM sys.servers WHERE name = N'dbatoolsci_localhost'
+"@
+                $serverIdBefore = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $serverIdQuery).server_id
+                $splatForcedCopy = @{
+                    Source        = $TestConfig.InstanceCopy1
+                    Destination   = $TestConfig.InstanceCopy2
+                    LinkedServer  = "dbatoolsci_localhost"
+                    Force         = $true
+                    WarningAction = "SilentlyContinue"
+                }
+                $forcedResult = Copy-DbaLinkedServer @splatForcedCopy
+                $forcedResult | Should -BeNullOrEmpty
+                @($WarnVar | Where-Object { "$PSItem" -like "*Failed to decrypt the linked server passwords on *, so no linked server is copied.*" }) | Should -HaveCount 1
+                $serverIdBefore | Should -Not -BeNullOrEmpty
+                (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $serverIdQuery).server_id | Should -Be $serverIdBefore
+            }
+        }
+    }
 }

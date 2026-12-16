@@ -12,7 +12,10 @@ function Get-DbaCommandStructureFinding {
         Stop-Function continues with -Continue (default mode) and with -SilentlyContinue (under
         EnableException), so either switch requires the target. The search for the target stops at a
         function or scriptblock boundary: a loop around a helper definition or a callback is not proof,
-        because the continue then binds to whatever loop is running when it executes.
+        because the continue then binds to whatever loop is running when it executes. A plain continue
+        or break is held to the same rule, with a trap as a further target, because without a target
+        of its own PowerShell looks for one up the call stack: it skips an item of a loop of the caller,
+        or ends the whole calling script when there is none.
 
         Rule 3: when begin can set the command's interrupt flag, process starts with
         if (Test-FunctionInterrupt) { return }. Stop-Function sets the flag in its caller's scope
@@ -447,6 +450,54 @@ function Get-DbaCommandStructureFinding {
         }
         & $newFinding "1" $call $message
     }
+
+    # A plain continue or break needs the same local target (#10806). A trap is a target as well: there
+    # continue resumes after the statement that failed and break ends the scope, both without leaving it.
+    $jumps = @($Ast.FindAll({
+                param($Node)
+                $Node -is [System.Management.Automation.Language.ContinueStatementAst] -or $Node -is [System.Management.Automation.Language.BreakStatementAst]
+            }, $true))
+    foreach ($jump in $jumps) {
+        if ($jump -is [System.Management.Automation.Language.ContinueStatementAst]) {
+            $keyword = "continue"
+        } else {
+            $keyword = "break"
+        }
+
+        $label = $null
+        if ($jump.Label) {
+            $label = & $getLabel $jump.Label
+        }
+        if ($label -eq "unknown") {
+            & $newFinding "1" $jump "$keyword names a label that cannot be read statically, so its target cannot be checked"
+            continue
+        }
+
+        $hasTarget = $false
+        $parent = $jump.Parent
+        while ($parent) {
+            if ($parent -is [System.Management.Automation.Language.FunctionDefinitionAst] -or $parent -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { break }
+            if ($parent -is [System.Management.Automation.Language.LoopStatementAst] -or $parent -is [System.Management.Automation.Language.SwitchStatementAst]) {
+                if (-not $label -or $parent.Label -eq $label) {
+                    $hasTarget = $true
+                    break
+                }
+            }
+            if ($parent -is [System.Management.Automation.Language.TrapStatementAst] -and -not $label) {
+                $hasTarget = $true
+                break
+            }
+            $parent = $parent.Parent
+        }
+        if ($hasTarget) { continue }
+
+        if ($label) {
+            $message = "$keyword names :$label, and no loop or switch with that label encloses it in the same function or scriptblock"
+        } else {
+            $message = "$keyword has no loop, switch or trap around it in the same function or scriptblock"
+        }
+        & $newFinding "1" $jump $message
+    }
     #endregion Rule 1
 
     #region Rule 3
@@ -679,6 +730,235 @@ function Get-DbaBareQueryFinding {
             Function = $functionName
             Line     = $call.Extent.StartLineNumber
             Message  = "the value of Query() goes to the output, and it is `$null for a batch without a result set"
+        }
+    }
+}
+
+function Get-DbaProgressCompletionFinding {
+    <#
+    .SYNOPSIS
+        Finds the progress bars that the block drawing them does not complete in a finally.
+
+    .DESCRIPTION
+        Used by the "command structure" Describe in dbatools.Tests.ps1, and by its fixtures.
+
+        A bar stays on the screen of the user until a completed record with its Id arrives (#10548). A
+        throw, a stopped pipeline (Ctrl+C) and Select-Object -First skip a completion on the success
+        path, and a bar drawn in begin is never completed when process does not run, because the
+        pipeline is empty. So every bar that a function draws with Write-Progress or
+        Write-ProgressHelper has to be completed by the finally of a try that encloses the drawing call,
+        or of the try that is the very next statement after it - the shape draw; try { } finally { }.
+        A call in a scriptblock, such as the row handler of a bulk copy, runs at a time the check cannot
+        place, so for it a completion in any finally of the same named block - begin, process or end -
+        of the function counts. A call in a nested function counts for the nested function.
+
+        The host knows a bar by its Id, not by its text, so the check matches Ids, compared as written
+        without blanks and case. The Id of a call is the argument of -Id, by name or by position, or 0
+        without one, which is the default of both commands. A splat carries every Id that its function
+        puts into the hashtable, with a literal or with an assignment to the Id key, and 0 when there is
+        none; each of them has to be completed. Only a bare -Completed, in any abbreviation, or
+        -Completed:$true completes a bar; a call with any other value of it, or with Completed in a
+        splat, counts as drawing one. Findings are objects with Rule, File, Function, Line and Message.
+
+    .PARAMETER Ast
+        The parsed file.
+
+    .PARAMETER File
+        The name to report the findings under.
+    #>
+    param(
+        [Parameter(Mandatory)]
+        [System.Management.Automation.Language.Ast]$Ast,
+        [Parameter(Mandatory)]
+        [string]$File
+    )
+
+    # The innermost function around a node, or $null for top-level code.
+    $getFunction = {
+        param($Node)
+        $parent = $Node.Parent
+        while ($parent) {
+            if ($parent -is [System.Management.Automation.Language.FunctionDefinitionAst]) { return $parent }
+            $parent = $parent.Parent
+        }
+        return $null
+    }
+
+    # The Ids that a function puts into the hashtable of a splat: from a literal assigned to the
+    # variable, and from an assignment to its Id key by index or by member.
+    $splatIdCache = @{ }
+    $getSplatId = {
+        param($Function, $VariableName)
+        $cacheKey = "$($Function.Extent.StartOffset):$VariableName"
+        if ($splatIdCache.ContainsKey($cacheKey)) { return $splatIdCache[$cacheKey] }
+        $isVariable = {
+            param($Node)
+            $Node -is [System.Management.Automation.Language.VariableExpressionAst] -and $Node.VariablePath.UserPath -eq $VariableName
+        }
+        $isIdKey = {
+            param($Node)
+            $Node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $Node.Value -eq "Id"
+        }
+        $assignments = $Function.Body.FindAll({ param($Node) $Node -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)
+        $ids = @(foreach ($assignment in $assignments) {
+                if ((& $getFunction $assignment) -ne $Function) { continue }
+                $left = $assignment.Left
+                if (& $isVariable $left) {
+                    if ($assignment.Right -isnot [System.Management.Automation.Language.CommandExpressionAst]) { continue }
+                    $hashtable = $assignment.Right.Expression
+                    if ($hashtable -is [System.Management.Automation.Language.ConvertExpressionAst]) { $hashtable = $hashtable.Child }
+                    if ($hashtable -isnot [System.Management.Automation.Language.HashtableAst]) { continue }
+                    foreach ($pair in $hashtable.KeyValuePairs) {
+                        if (& $isIdKey $pair.Item1) { $pair.Item2.Extent.Text }
+                    }
+                } elseif ($left -is [System.Management.Automation.Language.IndexExpressionAst] -and (& $isVariable $left.Target) -and (& $isIdKey $left.Index)) {
+                    $assignment.Right.Extent.Text
+                } elseif ($left -is [System.Management.Automation.Language.MemberExpressionAst] -and (& $isVariable $left.Expression) -and (& $isIdKey $left.Member)) {
+                    $assignment.Right.Extent.Text
+                }
+            })
+        $splatIdCache[$cacheKey] = $ids
+        return $ids
+    }
+
+    $calls = @($Ast.FindAll({
+                param($Node)
+                $Node -is [System.Management.Automation.Language.CommandAst] -and $Node.GetCommandName() -in "Write-Progress", "Write-ProgressHelper"
+            }, $true))
+
+    # The switches of both commands, which take no value, and the position of -Id: Write-Progress
+    # declares Activity, Status and Id at the positions 0 to 2, Write-ProgressHelper declares no
+    # positions, so all its parameters except the switches are positional in the order of its param
+    # block, which puts Id at 4.
+    $progressSwitches = @("Completed", "ExcludePercent", "NoProgress")
+    $idPosition = @{
+        "Write-Progress"       = 2
+        "Write-ProgressHelper" = 4
+    }
+
+    $sites = foreach ($call in $calls) {
+        # Up to the function: the outermost named block on the way is the one of the function, not one
+        # of a scriptblock inside it.
+        $function = $null
+        $block = $null
+        $inFinally = $false
+        $inScriptBlock = $false
+        $child = $call
+        $parent = $call.Parent
+        while ($parent) {
+            if ($parent -is [System.Management.Automation.Language.TryStatementAst] -and $parent.Finally -eq $child) { $inFinally = $true }
+            if ($parent -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
+                $function = $parent
+                break
+            }
+            if ($parent -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { $inScriptBlock = $true }
+            if ($parent -is [System.Management.Automation.Language.NamedBlockAst]) { $block = $parent }
+            $child = $parent
+            $parent = $parent.Parent
+        }
+        if (-not $function) { continue }
+
+        $isCompletion = $false
+        $idText = $null
+        $splatNames = @()
+        $positionalArguments = @()
+        $elements = $call.CommandElements
+        for ($i = 1; $i -lt $elements.Count; $i++) {
+            $element = $elements[$i]
+            if ($element -is [System.Management.Automation.Language.CommandParameterAst]) {
+                $parameterName = $element.ParameterName
+                $isSwitch = @($progressSwitches | Where-Object { $PSItem.StartsWith($parameterName, [System.StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
+                $hasValueElement = -not $isSwitch -and -not $element.Argument -and $i + 1 -lt $elements.Count -and $elements[$i + 1] -isnot [System.Management.Automation.Language.CommandParameterAst]
+                if ("Completed".StartsWith($parameterName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $isCompletion = -not $element.Argument -or $element.Argument.Extent.Text -eq "`$true"
+                } elseif ("Id".StartsWith($parameterName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    if ($element.Argument) {
+                        $idText = $element.Argument.Extent.Text
+                    } elseif ($hasValueElement) {
+                        $idText = $elements[$i + 1].Extent.Text
+                    }
+                }
+                # The next element is the value of this parameter, not a positional argument
+                if ($hasValueElement) { $i++ }
+            } elseif ($element -is [System.Management.Automation.Language.VariableExpressionAst] -and $element.Splatted) {
+                $splatNames += $element.VariablePath.UserPath
+            } else {
+                $positionalArguments += $element
+            }
+        }
+        if ($null -eq $idText -and $positionalArguments.Count -gt $idPosition[$call.GetCommandName()]) {
+            $idText = $positionalArguments[$idPosition[$call.GetCommandName()]].Extent.Text
+        }
+
+        if ($null -ne $idText) {
+            $ids = @($idText)
+        } else {
+            $ids = @(foreach ($splatName in $splatNames) { & $getSplatId $function $splatName })
+            if (-not $ids) { $ids = @("0") }
+        }
+        [PSCustomObject]@{
+            Call          = $call
+            Function      = $function
+            Block         = $block
+            InFinally     = $inFinally
+            InScriptBlock = $inScriptBlock
+            IsCompletion  = $isCompletion
+            Ids           = @($ids | ForEach-Object { ($PSItem -replace "\s", "").ToLowerInvariant() } | Select-Object -Unique)
+        }
+    }
+
+    $completions = @($sites | Where-Object IsCompletion)
+
+    # $true when the finally of the try completes every Id, by calls of the function itself.
+    $finallyCompletes = {
+        param($Try, $Function, $Ids)
+        $finallyExtent = $Try.Finally.Extent
+        $completedIds = @($completions | Where-Object { $PSItem.Function -eq $Function -and $PSItem.Call.Extent.StartOffset -ge $finallyExtent.StartOffset -and $PSItem.Call.Extent.EndOffset -le $finallyExtent.EndOffset } | ForEach-Object { $PSItem.Ids })
+        return (@($Ids | Where-Object { $PSItem -notin $completedIds }).Count -eq 0)
+    }
+
+    foreach ($site in ($sites | Where-Object { -not $PSItem.IsCompletion })) {
+        # A try around the call, up to the function. Its own finally does not count for a call in it.
+        $covered = $false
+        $child = $site.Call
+        $parent = $site.Call.Parent
+        while ($parent -and $parent -ne $site.Function) {
+            if ($parent -is [System.Management.Automation.Language.TryStatementAst] -and $parent.Finally -and $parent.Finally -ne $child -and (& $finallyCompletes $parent $site.Function $site.Ids)) {
+                $covered = $true
+                break
+            }
+            $child = $parent
+            $parent = $parent.Parent
+        }
+        if ($covered) { continue }
+
+        # The try that is the very next statement after the one of the call.
+        $statement = $site.Call
+        while ($statement.Parent -and $statement.Parent -isnot [System.Management.Automation.Language.StatementBlockAst] -and $statement.Parent -isnot [System.Management.Automation.Language.NamedBlockAst]) {
+            $statement = $statement.Parent
+        }
+        if ($statement.Parent) {
+            $siblings = @($statement.Parent.Statements)
+            $index = [array]::IndexOf($siblings, $statement)
+            if ($index -ge 0 -and $index + 1 -lt $siblings.Count) {
+                $nextStatement = $siblings[$index + 1]
+                if ($nextStatement -is [System.Management.Automation.Language.TryStatementAst] -and $nextStatement.Finally -and (& $finallyCompletes $nextStatement $site.Function $site.Ids)) { continue }
+            }
+        }
+
+        # A call in a scriptblock: any finally of the same block of the function.
+        if ($site.InScriptBlock) {
+            $blockIds = @($completions | Where-Object { $PSItem.InFinally -and $PSItem.Function -eq $site.Function -and $PSItem.Block -eq $site.Block } | ForEach-Object { $PSItem.Ids })
+            if (@($site.Ids | Where-Object { $PSItem -notin $blockIds }).Count -eq 0) { continue }
+        }
+
+        $blockName = "$($site.Block.BlockKind)".ToLowerInvariant()
+        [PSCustomObject]@{
+            Rule     = "Progress"
+            File     = $File
+            Function = $site.Function.Name
+            Line     = $site.Call.Extent.StartLineNumber
+            Message  = "$($site.Call.GetCommandName()) draws the bar with Id $($site.Ids -join " and ") in $blockName, and no finally of a try around it or right after it completes it"
         }
     }
 }

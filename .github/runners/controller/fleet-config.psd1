@@ -6,6 +6,15 @@
 # which is the emergency lever: change one number in the portal, no redeploy. The
 # committed values here are what the fleet runs on normally.
 @{
+    # Base runner label of every fleet, by subscription id. The first is the primary:
+    # read from this file only. An app setting cannot override it.
+    FLEETS                  = "fda988ac-f308-440e-ad06-ad1c3f026218=dbatools-modern 65a430fb-5a9a-49ff-969e-05d1beaa88fb=dbatools-modern-msdn"
+
+    FLEET_NAME              = ""
+    QUOTA_FALLBACK_CORES    = 65
+    # Cores this fleet may use at most, whatever the subscription allows. 0 = no ceiling.
+    QUOTA_CEILING_CORES     = 0
+
     # Hard VMSS ceiling. Get-DesiredRunnerPools throws rather than exceed it.
     MAX_RUNNERS             = 35
 

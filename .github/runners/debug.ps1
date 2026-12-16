@@ -36,24 +36,37 @@ param(
     [string]$Script,
     [string]$ResourceGroup = "dbatools-ci",
     [string]$NsgName = "dbatools-ci-nsg",
-    [string]$Repo = "dataplat/dbatools"
+    [string]$Repo = "dataplat/dbatools",
+    [string]$Environment = "sponsorship"
 )
 
 $ErrorActionPreference = "Stop"
+
+. "$PSScriptRoot/fleet-environment.ps1"
+$fleetEnvironment = Get-FleetEnvironment -Name $Environment
+if (-not $PSBoundParameters.ContainsKey("ResourceGroup")) {
+    $ResourceGroup = $fleetEnvironment.resourceGroup
+}
+$subscriptionId = $fleetEnvironment.subscriptionId
 
 function Invoke-FleetCommand {
     param(
         [string]$VmName,
         [string]$CommandText
     )
-    az vm run-command invoke --resource-group $ResourceGroup --name $VmName --command-id RunPowerShellScript --scripts $CommandText --query "value[0].message" --output tsv --only-show-errors
+    az vm run-command invoke --resource-group $ResourceGroup --name $VmName --command-id RunPowerShellScript --scripts $CommandText --query "value[0].message" --output tsv --subscription $subscriptionId --only-show-errors
+    Assert-FleetAz "run debug command"
 }
 
 switch ($Action) {
     "list" {
-        az vm list --resource-group $ResourceGroup --show-details --query "[].{name: name, power: powerState, created: timeCreated, ip: publicIps}" --output table --only-show-errors
+        az vm list --resource-group $ResourceGroup --show-details --query "[].{name: name, power: powerState, created: timeCreated, ip: publicIps}" --output table --subscription $subscriptionId --only-show-errors
+        Assert-FleetAz "run debug command"
         Write-Host ""
         gh api "repos/$Repo/actions/runners?per_page=100" --jq ".runners[] | .name + \"  \" + .status + \"  busy=\" + (.busy | tostring)"
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not read the runner list"
+        }
     }
     "tail-runner" {
         Invoke-FleetCommand -VmName $InstanceName -CommandText "Get-ChildItem C:\github-runner\_diag\*.log | Sort-Object LastWriteTime -Descending | Select-Object -First 1 | ForEach-Object { Get-Content -Path (`$_.FullName) -Tail 40 }"
@@ -65,7 +78,8 @@ switch ($Action) {
         Invoke-FleetCommand -VmName $InstanceName -CommandText "Get-Process | Sort-Object CPU -Descending | Select-Object -First 12 Name, Id, CPU, WorkingSet | Format-Table | Out-String"
     }
     "screenshot" {
-        az vm boot-diagnostics get-boot-log-uris --resource-group $ResourceGroup --name $InstanceName --output table --only-show-errors
+        az vm boot-diagnostics get-boot-log-uris --resource-group $ResourceGroup --name $InstanceName --output table --subscription $subscriptionId --only-show-errors
+        Assert-FleetAz "run debug command"
     }
     "run" {
         if (-not $Script) {
@@ -88,15 +102,18 @@ switch ($Action) {
             "--source-address-prefixes", "$myIp/32",
             "--output", "none"
         )
-        az @splatRule --only-show-errors
+        az @splatRule --subscription $subscriptionId --only-show-errors
+        Assert-FleetAz "run debug command"
         Write-Host "RDP open from $myIp -- run ./debug.ps1 -Action close-rdp when done"
     }
     "close-rdp" {
-        az network nsg rule delete --resource-group $ResourceGroup --nsg-name $NsgName --name "temp-rdp" --only-show-errors
+        az network nsg rule delete --resource-group $ResourceGroup --nsg-name $NsgName --name "temp-rdp" --subscription $subscriptionId --only-show-errors
+        Assert-FleetAz "run debug command"
         Write-Host "RDP rule removed"
     }
     "delete" {
-        az vm delete --resource-group $ResourceGroup --name $InstanceName --yes --no-wait --only-show-errors
+        az vm delete --resource-group $ResourceGroup --name $InstanceName --yes --no-wait --subscription $subscriptionId --only-show-errors
+        Assert-FleetAz "run debug command"
         Write-Host "$InstanceName deleting; reconcile will replace it if the floor requires"
     }
 }

@@ -354,11 +354,6 @@ function Install-DbaMaintenanceSolution {
             }
         }
 
-        if ($ReplaceExisting -eq $true) {
-            Write-ProgressHelper -ExcludePercent -Message "If Ola Hallengren's scripts are found, we will drop and recreate them"
-        }
-
-
         # does this machine have internet access to download the files if required?
         if (-not $isLinux -and -not $isMacOs) {
             if ((Get-Command -Name Get-NetConnectionProfile -ErrorAction SilentlyContinue)) {
@@ -456,6 +451,11 @@ function Install-DbaMaintenanceSolution {
         }
 
         try {
+            # Drawn here and not in begin: the finally below completes the bar, and an empty pipeline never runs process
+            if ($ReplaceExisting -eq $true) {
+                Write-ProgressHelper -ExcludePercent -Message "If Ola Hallengren's scripts are found, we will drop and recreate them"
+            }
+
             foreach ($instance in $SqlInstance) {
                 # Connect-DbaInstance tells us whether it opened a connection for us. We must only close what we opened
                 # ourselves, because closing a connection of the caller takes their session with it. See #10554.

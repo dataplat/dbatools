@@ -8,11 +8,16 @@ function Get-DecryptedObject {
         This is necessary because SQL Server does not allow retrieval of plaintext passwords for security reasons.
         By leveraging the service master key and the encryption mechanism used by SQL Server, this function can extract the actual passwords for credentials and linked servers.
 
-        Two connections to the instance are needed and both are established from the machine running the command:
+        Two connections to the instance are needed and by default both are established from the machine running the command:
         - The dedicated admin connection (DAC) passed in as SqlInstance, needed to read master.sys.syslnklgns and sys.sysobjvalues. Callers open it with Connect-DbaInstance -DedicatedAdminConnection, which uses ADMIN:localhost for a local instance and a remote DAC otherwise. Only the remote case needs remote admin connections enabled and the DAC port reachable.
         - Access to the Windows host, needed to unprotect the service master key with the entropy stored in the registry. Invoke-Command2 uses PowerShell remoting for a remote host and runs the script block locally otherwise.
 
         Up to dbatools 2.7 this function opened a local DAC itself from inside the PowerShell remoting session, which did not need remote admin connections. That was removed in #10174 so that one DAC can be opened early and shared across all commands that need it, because SQL Server only allows one DAC per instance.
+
+        The configuration commands.passworddecryption.dac brings that back as an option (#10549). Set to Local, the callers open no DAC and pass in a normal connection. This function then runs the password query over a DAC on the host, through Invoke-Command2 like the service master key, and at the DAC port that SQL Server writes to the registry when it starts:
+        - tcp:127.0.0.1,<port> for a standalone instance. A DAC over the loopback address needs neither remote admin connections nor SQL Browser.
+        - tcp:<virtual network name>,<port> for a failover cluster instance, on the node that owns it. Its DAC does not listen on the loopback address, so remote admin connections must be enabled.
+        That DAC uses Windows authentication as the remoting identity, and it is the only DAC of the whole operation. On the host itself, Invoke-Command2 opens no remoting session and does not use -Credential, so there the DAC opens as the current user, as the service master key is read. A DAC that is passed in is always used, because SQL Server allows only one per instance.
 
         This function is used by the following public functions:
         - Copy-DbaCredential
@@ -27,7 +32,7 @@ function Get-DecryptedObject {
         License: BSD 3-Clause http://opensource.org/licenses/BSD-3-Clause
 
     .PARAMETER SqlInstance
-        Dedicated admin connection (DAC) to the SQL Server instance.
+        Dedicated admin connection (DAC) to the SQL Server instance. A normal connection makes this function read the passwords over a DAC on the host, see the description.
 
     .PARAMETER Credential
         This command requires access to the Windows OS via PowerShell remoting. Use this credential to connect to Windows using alternative credentials.
@@ -138,12 +143,86 @@ function Get-DecryptedObject {
         }
     }
 
-    Write-Message -Level Verbose -Message "Query password information from the Db."
-    try {
-        $results = $server.Query($sql)
-    } catch {
-        Stop-Function -Message "Can't execute password query on $sourceName." -Target $server -ErrorRecord $_
-        return
+    if (Test-DacConnection -InputObject $server) {
+        Write-Message -Level Verbose -Message "Query password information from the Db."
+        try {
+            $results = $server.Query($sql)
+        } catch {
+            Stop-Function -Message "Can't execute password query on $sourceName." -Target $server -ErrorRecord $_
+            return
+        }
+    } else {
+        # The caller opened no dedicated admin connection, because the configuration commands.passworddecryption.dac is Local.
+        if ($server.IsClustered) {
+            # A failover cluster instance does not listen for the DAC on the loopback address of its node, and SQL Server
+            # treats a DAC over its virtual network name as remote. dbatools does not switch the setting on by itself.
+            if ($server.Configuration.RemoteDacConnectionsEnabled.RunValue -ne 1) {
+                Stop-Function -Message "$sourceName is a failover cluster instance, which accepts a dedicated admin connection on its host only with remote admin connections enabled: Set-DbaSpConfigure -SqlInstance $sourceName -Name RemoteDacConnectionsEnabled -Value 1" -Target $server
+                return
+            }
+            $dacHost = $server.NetName
+        } else {
+            $dacHost = "127.0.0.1"
+        }
+
+        Write-Message -Level Verbose -Message "Query password information over a dedicated admin connection on $fullComputerName."
+        try {
+            # ErrorAction Stop turns an error thrown on a remote host into a terminating one here, as it is on the local host.
+            $splatHostDac = @{
+                Raw          = $true
+                ComputerName = $fullComputerName
+                Credential   = $Credential
+                ArgumentList = $serviceInstanceId, $dacHost, $sql
+                ErrorAction  = "Stop"
+            }
+            $passwordXml = Invoke-Command2 @splatHostDac -ScriptBlock {
+                $serviceInstanceId = $args[0]
+                $dacHost = $args[1]
+                $sql = $args[2]
+                # SQL Server writes the port of the DAC to the registry when it starts listening for it. Connecting to that port
+                # needs no SQL Browser, which otherwise is the only way to find the DAC port of a named instance.
+                $dacPort = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\$serviceInstanceId\MSSQLServer\SuperSocketNetLib\AdminConnection\Tcp" -ErrorAction SilentlyContinue).TcpDynamicPorts
+                if (-not $dacPort) {
+                    throw "Found no port of the dedicated admin connection in the registry of $env:COMPUTERNAME. SQL Server writes it when it listens for the DAC, which SQL Server Express does only with trace flag 7806."
+                }
+                $dacAddress = "tcp:$dacHost,$dacPort"
+                $connection = New-Object System.Data.SqlClient.SqlConnection "Data Source=$dacAddress;Integrated Security=True;Pooling=False"
+                try {
+                    try {
+                        $connection.Open()
+                    } catch {
+                        # The message names the host and the address, so that a caller that passes on only the error still tells
+                        # where the DAC failed.
+                        $openException = $_.Exception
+                        if ($openException.InnerException) {
+                            $openException = $openException.InnerException
+                        }
+                        throw "Could not open the dedicated admin connection on $env:COMPUTERNAME over $($dacAddress): $($openException.Message)"
+                    }
+                    $command = New-Object System.Data.SqlClient.SqlCommand $sql, $connection
+                    $table = New-Object System.Data.DataTable "Passwords"
+                    $table.Load($command.ExecuteReader())
+                    # PowerShell remoting turns DBNull into an empty string, and Export-DbaLinkedServer tells a missing remote user
+                    # by DBNull. As XML with its schema, the rows come back as they are, with DBNull and the binary columns.
+                    $writer = New-Object System.IO.StringWriter
+                    $table.WriteXml($writer, [System.Data.XmlWriteMode]::WriteSchema)
+                    $writer.ToString()
+                } finally {
+                    $connection.Dispose()
+                }
+            }
+            $passwordTable = New-Object System.Data.DataTable
+            $null = $passwordTable.ReadXml((New-Object System.IO.StringReader $passwordXml))
+            $results = $passwordTable.Rows
+        } catch {
+            $splatHostDacFailure = @{
+                Message     = "Could not read the passwords over a dedicated admin connection on the host of $sourceName."
+                Target      = $server
+                ErrorRecord = $_
+            }
+            Stop-Function @splatHostDacFailure
+            return
+        }
     }
 
     Write-Message -Level Verbose -Message "Go through each row in results"

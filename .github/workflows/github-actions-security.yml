@@ -10,6 +10,7 @@ on:
       - ".github/scripts/Build-MinioCiImage.sh"
       - ".github/scripts/Test-MinioCiSupplyChain.ps1"
       - ".github/scripts/Test-Ps3SmokeCleanup.sh"
+      - ".github/scripts/Test-FleetLookup.sh"
       - ".github/scripts/integration_impact.py"
       - ".github/scripts/test_integration_impact.py"
       - ".github/docker/minio/**"
@@ -27,6 +28,7 @@ on:
       - ".github/scripts/Build-MinioCiImage.sh"
       - ".github/scripts/Test-MinioCiSupplyChain.ps1"
       - ".github/scripts/Test-Ps3SmokeCleanup.sh"
+      - ".github/scripts/Test-FleetLookup.sh"
       - ".github/scripts/integration_impact.py"
       - ".github/scripts/test_integration_impact.py"
       - ".github/docker/minio/**"
@@ -101,3 +103,4 @@ jobs:
             sudo apt-get install -y python3-yaml
           fi
           ./.github/scripts/Test-Ps3SmokeCleanup.sh
+          bash .github/scripts/Test-FleetLookup.sh

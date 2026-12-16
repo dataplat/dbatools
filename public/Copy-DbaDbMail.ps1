@@ -16,6 +16,8 @@ function Copy-DbaDbMail {
 
         The service master key is read and unprotected on the source Windows host. When the source host is remote, this uses PowerShell remoting. When the command runs directly on the source host, everything runs locally, so remote admin connections and PowerShell remoting are not required.
 
+        To do without remote admin connections and a reachable DAC port, set the configuration commands.passworddecryption.dac to Local (Set-DbatoolsConfig -FullName commands.passworddecryption.dac -Value Local). The command then opens no DAC itself, and the passwords are read over a DAC on the source host, through PowerShell remoting like the service master key. That DAC uses Windows authentication as the remoting identity (-Credential, or the current user), which must be sysadmin on the source instance; -SourceSqlCredential is not used for it. When the command runs on the source host itself, nothing goes through PowerShell remoting and -Credential is not used: the DAC opens as the current user, as the service master key is read. To open it there with -SourceSqlCredential, keep the default Remote, which on the source host itself uses ADMIN:localhost and needs no remote admin connections either. A failover cluster instance still needs remote admin connections enabled. A DAC that is passed in as -Source is used either way.
+
         Use -ExcludePassword to skip password decryption entirely; no DAC is opened and the Windows host is not accessed then.
 
     .PARAMETER Source
@@ -303,15 +305,8 @@ function Copy-DbaDbMail {
             $sourceMailServers = $sourceServer.Mail.Accounts.MailServers
             $destMailServers = $destServer.Mail.Accounts.MailServers
 
-            if (-not $ExcludePassword) {
-                Write-Message -Message "Getting mail server credentials." -Level Verbose
-                $sql = "SELECT credentials.name AS credential_name, sysmail_server.account_id FROM sys.credentials JOIN msdb.dbo.sysmail_server ON credentials.credential_id = sysmail_server.credential_id"
-                $credentialAccounts = @($sourceServer.Query($sql))
-                if ($credentialAccounts.Count -gt 0) {
-                    $decryptedCredentials = Get-DecryptedObject -SqlInstance $sourceServer -Credential $Credential -Type Credential -EnableException:$EnableException | Where-Object { $_.Name -in $credentialAccounts.credential_name }
-                }
-            }
-
+            # $credentialAccounts and $decryptedCredentials, the passwords of the mail servers, are read once in process,
+            # before anything changes on a destination.
             Write-Message -Message "Migrating mail servers." -Level Verbose
             foreach ($mailServer in $sourceMailServers) {
                 $mailServerName = [string]$mailServer.name
@@ -399,17 +394,35 @@ function Copy-DbaDbMail {
                 # Do we have a dedicated admin connection already?
                 $dacConnected = Test-DacConnection -InputObject $Source
 
+                # With the configuration commands.passworddecryption.dac set to Local, Get-DecryptedObject reads the passwords over a
+                # dedicated admin connection on the host, so none is opened here. One that is passed in is still used.
+                if ($dacNeeded -and -not $dacConnected -and (Get-DbatoolsConfigValue -FullName "commands.passworddecryption.dac") -eq "Local") {
+                    Write-Message -Level Verbose -Message "The passwords are read over a dedicated admin connection on the host."
+                    $dacNeeded = $false
+                }
+
                 if ($dacNeeded) {
                     if ($dacConnected) {
                         Write-Message -Level Verbose -Message "Reusing dedicated admin connection for password retrieval."
                         $sourceServer = $Source.InputObject
                     } else {
                         Write-Message -Level Verbose -Message "Opening dedicated admin connection for password retrieval."
-                        $sourceServer = Connect-DbaInstance -SqlInstance $Source -SqlCredential $SourceSqlCredential -MinimumVersion 9 -DedicatedAdminConnection -WarningAction SilentlyContinue
+                        try {
+                            $sourceServer = Connect-DbaInstance -SqlInstance $Source -SqlCredential $SourceSqlCredential -MinimumVersion 9 -DedicatedAdminConnection -WarningAction SilentlyContinue
+                        } catch {
+                            $splatDacFailure = @{
+                                Message     = (Get-DacFailureMessage -SqlInstance $Source)
+                                Category    = "ConnectionError"
+                                ErrorRecord = $_
+                                Target      = $Source
+                            }
+                            Stop-Function @splatDacFailure
+                            return
+                        }
                         $dacOpened = $true
                     }
                 } else {
-                    Write-Message -Level Verbose -Message "Opening or reusing normal connection because passwords are excluded."
+                    Write-Message -Level Verbose -Message "Opening or reusing normal connection because passwords are excluded or read on the host."
                     $sourceServer = Connect-DbaInstance -SqlInstance $Source -SqlCredential $SourceSqlCredential -MinimumVersion 9
                 }
                 $sourceServerName = $sourceServer.DomainInstanceName
@@ -419,6 +432,36 @@ function Copy-DbaDbMail {
             }
             $mail = $sourceServer.mail
             $sourceRegEx = [RegEx]::Escape($source)
+
+            # Without the passwords, -Force would replace a working account on the destination with one whose mail server has
+            # none, so nothing is copied when they cannot be read. The accounts are copied before the mail servers, so the
+            # passwords are read before the first destination changes.
+            $credentialAccounts = @()
+            $decryptedCredentials = $null
+            if (-not $ExcludePassword -and (-not $Type -or $Type -contains "MailServers")) {
+                Write-Message -Message "Getting mail server credentials." -Level Verbose
+                $sql = "SELECT credentials.name AS credential_name, sysmail_server.account_id FROM sys.credentials JOIN msdb.dbo.sysmail_server ON credentials.credential_id = sysmail_server.credential_id"
+                $credentialAccounts = @($sourceServer.Query($sql))
+                if ($credentialAccounts.Count -gt 0) {
+                    $splatDecryptMailServer = @{
+                        SqlInstance     = $sourceServer
+                        Credential      = $Credential
+                        Type            = "Credential"
+                        EnableException = $true
+                    }
+                    try {
+                        $decryptedCredentials = Get-DecryptedObject @splatDecryptMailServer | Where-Object { $_.Name -in $credentialAccounts.credential_name }
+                    } catch {
+                        $splatDecryptFailure = @{
+                            Message     = "Failed to decrypt the passwords of the mail servers on $sourceServerName, so no Database Mail object is copied. Use -ExcludePassword to copy them without the passwords."
+                            ErrorRecord = $_
+                            Target      = $sourceServer
+                        }
+                        Stop-Function @splatDecryptFailure
+                        return
+                    }
+                }
+            }
 
             foreach ($destinstance in $Destination) {
                 try {

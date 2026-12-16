@@ -23,6 +23,7 @@ Describe $CommandName {
         foreach ($folder in @("tests", "public", "private")) {
             Copy-Item -Path "$root/$folder" -Destination $repo -Recurse
         }
+        Copy-Item -LiteralPath "$root/dbatools.psm1" -Destination $repo
         $null = New-Item -Path "$repo/.claude/hooks" -ItemType Directory -Force
         $fleet = Join-Path $repo ".github/runners"
         $null = New-Item -Path $fleet -ItemType Directory -Force
@@ -98,7 +99,7 @@ Describe $CommandName {
         ($matrix.include | Where-Object scenario -EQ RESTART).InstanceRestart | Should -Be "sql2019"
     }
 
-    It "keeps the selected SQL tests separate from the general check" {
+    It "runs a short selection of SQL tests and the general check on one worker" {
         $paths = @(
             "tests/Get-DbaAgentJob.Tests.ps1"
             "tests/New-DbaAgentJob.Tests.ps1"
@@ -108,11 +109,112 @@ Describe $CommandName {
             "tests/Add-DbaComputerCertificate.Tests.ps1"
         )
         $matrix = Get-PlanForChange -Paths $paths
-        $single = @($matrix.include | Where-Object scenario -EQ SINGLE)
-        $single.Count | Should -BeIn @(1, 2)
-        $single.files -split "\|" | Sort-Object | Should -Be @($paths -replace "^tests/" | Sort-Object)
-        $matrix.include.Count | Should -Be ($single.Count + 1)
-        ($matrix.include | Where-Object scenario -EQ default).files | Should -Be "dbatools.Tests.ps1"
+        $matrix.include.Count | Should -Be 1
+        $matrix.include[0].InstanceSingle | Should -Be "sql2022"
+        $expected = @($paths -replace "^tests/") + "dbatools.Tests.ps1"
+        $matrix.include[0].files -split "\|" | Sort-Object | Should -Be @($expected | Sort-Object)
+    }
+
+    It "keeps all six files from run 1344 and both COPY instances on one worker" {
+        $paths = @(
+            "public/Copy-DbaLogin.ps1"
+            "public/Get-DbaManagementObject.ps1"
+            "public/Invoke-DbaXEReplay.ps1"
+            "tests/Copy-DbaLogin.Tests.ps1"
+            "tests/Get-DbaManagementObject.Tests.ps1"
+            "tests/Invoke-DbaXEReplay.Tests.ps1"
+        )
+        $matrix = Get-PlanForChange -Paths $paths
+        $matrix.include.Count | Should -Be 1
+        $row = $matrix.include[0]
+        $row.InstanceSingle | Should -Be "sql2022"
+        $row.InstanceCopy1 | Should -Be "sql2017"
+        $row.InstanceCopy2 | Should -Be "sql2022"
+        $row.files -split "\|" | Sort-Object | Should -Be @(
+            "Copy-DbaLogin.Tests.ps1"
+            "dbatools.Tests.ps1"
+            "Get-DbaManagementObject.Tests.ps1"
+            "Invoke-DbaXEReplay.Tests.ps1"
+            "Start-DbaMigration.Tests.ps1"
+            "Sync-DbaAvailabilityGroup.Tests.ps1"
+        )
+    }
+
+    It "shares the 2017 and 2022 engines but keeps both SQL 2019 scenarios isolated" {
+        $paths = @(
+            "tests/Get-DbaAgentJob.Tests.ps1"
+            "tests/Import-DbaCsv.Tests.ps1"
+            "tests/Copy-DbaLogin.Tests.ps1"
+            "tests/Add-DbaAgReplica.Tests.ps1"
+            "tests/Remove-DbaNetworkCertificate.Tests.ps1"
+        )
+        $matrix = Get-PlanForChange -Paths $paths
+        $matrix.include.Count | Should -Be 3
+        $shared = $matrix.include[0]
+        $shared.InstanceSingle | Should -Be "sql2022"
+        $shared.InstanceMulti1 | Should -Be "sql2022"
+        $shared.InstanceMulti2 | Should -Be "sql2017"
+        $shared.InstanceCopy1 | Should -Be "sql2017"
+        $shared.InstanceCopy2 | Should -Be "sql2022"
+        $shared.InstanceHadr | Should -BeNullOrEmpty
+        $shared.InstanceRestart | Should -BeNullOrEmpty
+        $matrix.include[1].files | Should -Be "Add-DbaAgReplica.Tests.ps1"
+        $matrix.include[2].files | Should -Be "Remove-DbaNetworkCertificate.Tests.ps1"
+        $expected = @($paths -replace "^tests/") + "dbatools.Tests.ps1"
+        $matrix.include.files -split "\|" | Sort-Object | Should -Be @($expected | Sort-Object)
+    }
+
+    It "keeps short selections together and still splits expensive selections" {
+        $names = 1..16 | ForEach-Object { "Test-DbaSample$PSItem.Tests.ps1" }
+        $splatSplit = @{
+            Files         = $names
+            Seconds       = @{}
+            TargetSeconds = 480
+        }
+        foreach ($name in $names) {
+            $splatSplit.Seconds[$name] = 26
+        }
+        $short = @(Split-AzureSingleTest @splatSplit)
+        $short.Count | Should -Be 1
+        $short.Files | Sort-Object | Should -Be @($names | Sort-Object)
+        foreach ($name in $names) {
+            $splatSplit.Seconds[$name] = 50
+        }
+        $long = @(Split-AzureSingleTest @splatSplit)
+        $long.Count | Should -Be 2
+        $long.Files | Sort-Object | Should -Be @($names | Sort-Object)
+    }
+
+    It "counts the separate SSPI step when deciding whether another scenario fits" {
+        $splatJoin = @{
+            Rows          = @(
+                [ordered]@{
+                    scenario       = "SINGLE"
+                    label          = "SINGLE, 1/1, sql2022"
+                    part           = "1/1"
+                    InstanceSingle = "sql2022"
+                    files          = "Connect-DbaInstance.WindowsSspi.Tests.ps1"
+                    sspi           = $true
+                }
+                [ordered]@{
+                    scenario = "default"
+                    label    = "default"
+                    files    = "dbatools.Tests.ps1"
+                    sspi     = $false
+                }
+            )
+            Seconds       = @{
+                "Connect-DbaInstance.WindowsSspi.Tests.ps1" = 1
+                "dbatools.Tests.ps1"                        = 95
+            }
+            TargetSeconds = 113
+        }
+        @(Join-AzureTestJob @splatJoin).Count | Should -Be 2
+        $splatJoin.TargetSeconds = 114
+        $jobs = @(Join-AzureTestJob @splatJoin)
+        $jobs.Count | Should -Be 1
+        $jobs[0].sspi | Should -BeTrue
+        $jobs[0].files | Should -Be "Connect-DbaInstance.WindowsSspi.Tests.ps1|dbatools.Tests.ps1"
     }
 
     It "requests only one worker for an indivisible family exactly at the setup threshold" {
@@ -257,12 +359,20 @@ Describe $CommandName {
             "tests/Backup-DbaComputerCertificate.Tests.ps1"
         )
         $matrix = Get-PlanForChange -Paths $paths
-        $matrix.include.scenario | Should -Be @("SINGLE", "RESTART", "default")
+        $matrix.include.Count | Should -Be 2
+        $matrix.include[0].InstanceSingle | Should -Be "sql2022"
+        $matrix.include[1].InstanceRestart | Should -Be "sql2019"
         @($matrix.include | Where-Object sspi).Count | Should -Be 0
         $expected = @{
-            SINGLE  = @("Add-DbaComputerCertificate", "Get-DbaComputerCertificate", "New-DbaComputerCertificate")
+            SINGLE  = @(
+                "Add-DbaComputerCertificate"
+                "Backup-DbaComputerCertificate"
+                "dbatools"
+                "Get-DbaComputerCertificate"
+                "New-DbaComputerCertificate"
+                "Test-DbaComputerCertificateExpiration"
+            )
             RESTART = @("Set-DbaNetworkCertificate", "Update-DbaServiceAccount")
-            default = @("Backup-DbaComputerCertificate", "dbatools", "Test-DbaComputerCertificateExpiration")
         }
 
         # Each worker only receives its own matrix entry, including on retry.
@@ -286,6 +396,40 @@ Describe $CommandName {
         $matrix.include[0].files | Should -Be "dbatools.Tests.ps1"
     }
 
+    It "leaves fleet provisioning to the fleet suite while retaining the module checks" {
+        $paths = @(
+            ".github/runners/Copy-FleetSecret.ps1"
+            ".github/runners/Register-FleetWebhook.ps1"
+            ".github/runners/azure-environments.json"
+            ".github/runners/build-modern-image.ps1"
+            ".github/runners/controller-infra.ps1"
+            ".github/runners/debug.ps1"
+            ".github/runners/deploy-controller.ps1"
+            ".github/runners/fleet-environment.ps1"
+            ".github/runners/fleet-request.ps1"
+            ".github/runners/infra.ps1"
+            ".github/runners/janitor-infra.ps1"
+        )
+        $matrix = Get-PlanForChange -Paths $paths
+        $matrix.include.Count | Should -Be 1
+        $matrix.include[0].files | Should -Be "dbatools.Tests.ps1"
+    }
+
+    It "includes callers of a nested helper alongside command structure and direct test changes" {
+        $paths = @(
+            "private/functions/flowcontrol/Invoke-Parallel.ps1"
+            "tests/dbatools.CommandStructure.ps1"
+            "tests/Get-DbaAgentJob.Tests.ps1"
+        )
+        $matrix = Get-PlanForChange -Paths $paths
+        $files = $matrix.include.files -split "\|"
+        $files | Should -Contain "dbatools.Tests.ps1"
+        $files | Should -Contain "Get-DbaAgentJob.Tests.ps1"
+        $files | Should -Contain "Update-DbaInstance.Tests.ps1"
+        $files | Should -Contain "Invoke-DbaPfRelog.Tests.ps1"
+        $files | Should -Not -Contain "Get-DbaComputerCertificate.Tests.ps1"
+    }
+
     It "runs only the general module check for a Claude hook and its documentation" {
         $paths = @(
             ".claude/hooks/stop-codex-review.sh"
@@ -299,9 +443,8 @@ Describe $CommandName {
 
     It "keeps the affected test alongside the general check when Claude settings also change" {
         $matrix = Get-PlanForChange -Paths @(".claude/settings.json", "tests/Get-DbaComputerCertificate.Tests.ps1")
-        $matrix.include.scenario | Should -Be @("SINGLE", "default")
-        $matrix.include[0].files | Should -Be "Get-DbaComputerCertificate.Tests.ps1"
-        $matrix.include[1].files | Should -Be "dbatools.Tests.ps1"
+        $matrix.include.Count | Should -Be 1
+        $matrix.include[0].files -split "\|" | Sort-Object | Should -Be @("dbatools.Tests.ps1", "Get-DbaComputerCertificate.Tests.ps1")
     }
 
     It "keeps only the general module check for the policy and janitor" {
@@ -314,10 +457,12 @@ Describe $CommandName {
     BeforeDiscovery {
         $sharedChanges = @(
             @{ SharedPath = "tests/appveyor.common.ps1" }
+            @{ SharedPath = "private/functions/configuration/Read-DbatoolsConfigPersisted.ps1" }
             @{ SharedPath = ".github/runners/azure-test-matrix.ps1" }
             @{ SharedPath = ".github/runners/bootstrap-runner.ps1" }
             @{ SharedPath = ".github/runners/image-scripts/step1-tools.ps1" }
             @{ SharedPath = ".github/runners/tests/helper.ps1" }
+            @{ SharedPath = ".github/runners/unknown.ps1" }
         )
     }
 
@@ -391,10 +536,10 @@ Describe $CommandName {
 
     It "keeps a change to the Windows SSPI test scoped and runs its PowerShell 7 check once" {
         $matrix = Get-PlanForChange -Paths "tests/Connect-DbaInstance.WindowsSspi.Tests.ps1"
-        $matrix.include.scenario | Should -Be @("SINGLE", "default")
-        $matrix.include[0].files | Should -Be "Connect-DbaInstance.WindowsSspi.Tests.ps1"
+        $matrix.include.Count | Should -Be 1
+        $matrix.include[0].files -split "\|" | Sort-Object | Should -Be @("Connect-DbaInstance.WindowsSspi.Tests.ps1", "dbatools.Tests.ps1")
         $matrix.include[0].sspi | Should -BeTrue
-        $matrix.include[1].sspi | Should -BeFalse
+        $matrix.include[0].InstanceSingle | Should -Be "sql2022"
     }
 
     It "finds a private helper called with parentheses alongside an unrelated test" {

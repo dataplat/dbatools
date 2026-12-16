@@ -113,4 +113,68 @@ Describe $CommandName -Tag IntegrationTests {
             $result | Should -BeNullOrEmpty
         }
     }
+
+    Context "When only a background session of the engine uses the database" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A database with a memory-optimized table gets a background session of the engine (XTP_OFFLINE_CKPT) that
+            # carries the ID of the database, like the DB MIRROR session that database mirroring leaves behind until the
+            # instance restarts. Such a session does not prevent the detach and cannot be killed.
+            $dbBackground = "dbatoolsci_detach_background_$(Get-Random)"
+            $server = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            $dataPath = $server.Query("SELECT CAST(SERVERPROPERTY('InstanceDefaultDataPath') AS nvarchar(260)) AS DataPath").DataPath
+            $server.Query("CREATE DATABASE [$dbBackground]")
+            $server.Query("ALTER DATABASE [$dbBackground] ADD FILEGROUP [dbatoolsci_xtp] CONTAINS MEMORY_OPTIMIZED_DATA")
+            $server.Query("ALTER DATABASE [$dbBackground] ADD FILE (NAME = N'dbatoolsci_xtp', FILENAME = N'$dataPath$($dbBackground)_xtp') TO FILEGROUP [dbatoolsci_xtp]")
+            $server.Query("CREATE TABLE dbo.dbatoolsci_inmemory (id int NOT NULL PRIMARY KEY NONCLUSTERED) WITH (MEMORY_OPTIMIZED = ON, DURABILITY = SCHEMA_AND_DATA)", $dbBackground)
+
+            $backgroundFileStructure = New-Object System.Collections.Specialized.StringCollection
+            foreach ($file in (Get-DbaDbFile -SqlInstance $TestConfig.InstanceSingle -Database $dbBackground).PhysicalName) {
+                $null = $backgroundFileStructure.Add($file)
+            }
+
+            # The background session starts a moment after the first memory-optimized table.
+            $backgroundSessions = $null
+            foreach ($attempt in 1..20) {
+                $backgroundSessions = Get-DbaProcess -SqlInstance $TestConfig.InstanceSingle -Database $dbBackground | Where-Object IsSystem
+                if ($backgroundSessions) {
+                    break
+                }
+                Start-Sleep -Milliseconds 500
+            }
+
+            # The user sessions of the setup go, so that only the background session uses the database.
+            $null = Get-DbaProcess -SqlInstance $TestConfig.InstanceSingle -Database $dbBackground | Where-Object IsSystem -eq $false | Stop-DbaProcess
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            if (-not (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $dbBackground)) {
+                $splatMountBackground = @{
+                    SqlInstance   = $TestConfig.InstanceSingle
+                    Database      = $dbBackground
+                    FileStructure = $backgroundFileStructure
+                }
+                $null = Mount-DbaDatabase @splatMountBackground
+            }
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $dbBackground
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Has a background session of the engine in the database" {
+            $backgroundSessions | Should -Not -BeNullOrEmpty
+        }
+
+        It "Should detach the database without -Force" {
+            $result = Dismount-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $dbBackground
+            $WarnVar | Should -BeNullOrEmpty
+            $result.DetachResult | Should -Be "Success"
+            Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $dbBackground | Should -BeNullOrEmpty
+        }
+    }
 }
