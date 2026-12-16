@@ -106,6 +106,52 @@ Describe "Fleet environments" -Tag UnitTests {
         { Invoke-FleetRequest @splatSchedule -AllowMissing } | Should -Throw "*HTTP 403*"
     }
 
+    It "verifies the existing hourly janitor cap from the individual schedule link" {
+        $fixture = @{ id = [guid]::NewGuid().ToString(); cap = "4"; reads = 0 }
+        function az {
+            $global:LASTEXITCODE = 0
+            switch ($args[0]) {
+                "account" { [guid]::NewGuid().ToString() }
+                "role" {
+                    if ($args[1] -eq "definition") {
+                        "operator"
+                    } else {
+                        "[{""scope"":""$($args[4])"",""principalId"":""principal"",""roleDefinitionId"":""role/operator""}]"
+                    }
+                }
+                default { throw "Unexpected CLI operation" }
+            }
+        }
+        function Invoke-WebRequest {
+            param($Uri, $Method)
+            $link = @{
+                jobScheduleId = $fixture.id
+                schedule      = @{ name = "every-1-hours" }
+                runbook       = @{ name = "Remove-RunawayRunner" }
+            }
+            $data = switch -Wildcard ($Uri) {
+                "*/jobSchedules/*" {
+                    if ($Method -ne "Get" -or $Uri -notlike "*/jobSchedules/$($fixture.id)?api-version=*") {
+                        throw "Unexpected schedule write or id"
+                    }
+                    $fixture.reads++
+                    $link.parameters = @{ HardCapHours = $fixture.cap }
+                    @{ properties = $link }
+                }
+                "*/jobSchedules?api-version=*" { @{ value = @(@{ properties = $link }) } }
+                "*/schedules/*" { @{ properties = @{ isEnabled = $true; frequency = "Hour"; interval = 1 } } }
+                "*/runbooks/*" { @{ properties = @{ state = "Published" } } }
+                "*/automationAccounts/dbatools-ci-janitor?api-version=*" { @{ identity = @{ principalId = "principal" } } }
+                default { throw "Unexpected request" }
+            }
+            @{ StatusCode = 200; Content = ($data | ConvertTo-Json -Depth 6) }
+        }
+        & "$script:root/janitor-infra.ps1" -Environment msdn
+        $fixture.reads | Should -Be 1
+        $fixture.cap = "0"
+        { & "$script:root/janitor-infra.ps1" -Environment msdn } | Should -Throw "*Unexpected existing janitor link*"
+    }
+
     It "routes the MSDN budget to Owners with no email address under SkipVmss" {
         $fixture = @{ bodies = @(); budgetStatus = 200 }
         function az {
