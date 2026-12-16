@@ -25,7 +25,7 @@ Describe $CommandName {
         }
         Copy-Item -LiteralPath "$root/dbatools.psm1" -Destination $repo
         $null = New-Item -Path "$repo/.claude/hooks" -ItemType Directory -Force
-        foreach ($folder in @(".github/workflows", ".github/scripts", ".vscode")) {
+        foreach ($folder in @(".github/workflows", ".github/scripts", ".vscode", "en-us", "opt", "xml")) {
             $null = New-Item -Path "$repo/$folder" -ItemType Directory -Force
         }
         Copy-Item -LiteralPath "$root/.github/workflows/azure-migration-tests.yml" -Destination "$repo/.github/workflows"
@@ -60,21 +60,46 @@ Describe $CommandName {
             $matrix | ConvertTo-Json -Depth 5 -Compress | ConvertFrom-Json
         }
 
-        # A PR branch with two pushes and the merge commit that GitHub plans from.
-        # Returns the planner arguments with the first push as the tested head.
-        function Get-PushedChange {
-            param([string[]]$First, [string[]]$Second, [string[]]$Development)
+        # The merge commits that GitHub plans from for two pushes to one PR branch, each
+        # with its plan and the key of what that plan tests. Development can move between
+        # the pushes, and the second push can take files back to their state on the base.
+        function Get-PushedPlan {
+            param([string[]]$First, [string[]]$Second, [string[]]$Development, [string[]]$Revert)
             $base = git -C $repo rev-parse HEAD
             $branch = "push-$([guid]::NewGuid().ToString("N"))"
+            function Get-MergedPlan {
+                git -C $repo checkout -q --detach $base
+                git -C $repo merge -q --no-edit --no-ff $branch
+                if ($LASTEXITCODE) {
+                    throw "Could not build the merge commit."
+                }
+                $splatPlan = @{
+                    ModuleBase = $repo
+                    BaseSha    = git -C $repo rev-parse "HEAD^1"
+                    HeadSha    = git -C $repo rev-parse HEAD
+                }
+                $json = New-AzureTestMatrix @splatPlan | ConvertTo-Json -Depth 5 -Compress
+                $splatKey = @{
+                    ModuleBase = $repo
+                    HeadSha    = $splatPlan.HeadSha
+                    Plan       = $json
+                }
+                [pscustomobject]@{
+                    Files = @(($json | ConvertFrom-Json).include.files -split "\|" | Where-Object { $PSItem })
+                    Plan  = $json
+                    Sha   = $splatPlan.HeadSha
+                    Key   = Get-AzureTestInputKey @splatKey
+                }
+            }
             git -C $repo checkout -q -b $branch
             foreach ($path in $First) {
                 Add-Content -LiteralPath (Join-Path $repo $path) -Value " "
             }
             git -C $repo add --all
             git -C $repo commit -q -m "First push"
-            $tested = git -C $repo rev-parse HEAD
-            git -C $repo checkout -q --detach $base
+            Get-MergedPlan
             if ($Development) {
+                git -C $repo checkout -q --detach $base
                 foreach ($path in $Development) {
                     Add-Content -LiteralPath (Join-Path $repo $path) -Value " "
                 }
@@ -89,21 +114,12 @@ Describe $CommandName {
             foreach ($path in $Second) {
                 Add-Content -LiteralPath (Join-Path $repo $path) -Value " "
             }
+            foreach ($path in $Revert) {
+                git -C $repo checkout -q $base -- $path
+            }
             git -C $repo add --all
-            if ($Second) {
-                git -C $repo commit -q -m "Second push"
-            }
-            git -C $repo checkout -q --detach $base
-            git -C $repo merge -q --no-edit --no-ff $branch
-            if ($LASTEXITCODE) {
-                throw "Could not build the merge commit."
-            }
-            @{
-                ModuleBase = $repo
-                BaseSha    = git -C $repo rev-parse "HEAD^1"
-                HeadSha    = git -C $repo rev-parse HEAD
-                TestedSha  = $tested
-            }
+            git -C $repo commit -q --allow-empty -m "Second push"
+            Get-MergedPlan
         }
     }
 
@@ -576,6 +592,9 @@ Describe $CommandName {
             @{ SharedPath = ".github/scripts/install-dbatools-library.ps1" }
             @{ SharedPath = ".github/dbatools-library-version.json" }
             @{ SharedPath = ".github/unknown.json" }
+            @{ SharedPath = "en-us/dbatools.dll-help.xml" }
+            @{ SharedPath = "private/configurations/README.md" }
+            @{ SharedPath = "opt/README.md" }
         )
     }
 
@@ -728,52 +747,115 @@ Describe $CommandName {
         $matrix.include.Count | Should -BeLessThan 10
     }
 
-    It "requests no worker when the push after a passed head only changes another workflow" {
+    It "keeps the key when the second push only changes files that no test reads" {
         $splatPush = @{
             First  = "tests/Get-DbaAgentJob.Tests.ps1"
-            Second = ".github/workflows/azure-migration-tests.yml", ".github/scripts/Build-MinioCiImage.sh"
+            Second = @(
+                ".github/workflows/azure-migration-tests.yml"
+                ".github/scripts/Build-MinioCiImage.sh"
+                ".vscode/settings.json"
+                "tests/CLAUDE.md"
+                "readme.md"
+            )
         }
-        $splatPlan = Get-PushedChange @splatPush
-        $matrix = New-AzureTestMatrix @splatPlan
-        @($matrix.include).Count | Should -Be 0
-
-        # Without a passed head the same merge commit plans the whole PR.
-        $splatPlan.Remove("TestedSha")
-        $matrix = New-AzureTestMatrix @splatPlan
-        @($matrix.include).Count | Should -Be 1
-        $matrix.include[0].files -split "\|" | Sort-Object | Should -Be @("dbatools.Tests.ps1", "Get-DbaAgentJob.Tests.ps1")
+        $first, $second = Get-PushedPlan @splatPush
+        $first.Key | Should -Match "^[a-f0-9]{64}$"
+        $second.Sha | Should -Not -Be $first.Sha
+        $second.Files | Sort-Object | Should -Be @("dbatools.Tests.ps1", "Get-DbaAgentJob.Tests.ps1")
+        $second.Plan | Should -Be $first.Plan
+        $second.Key | Should -Be $first.Key
     }
 
-    It "plans the whole PR when the push after a passed head changes <Second>" -ForEach @(
-        @{ Second = "tests/New-DbaAgentJob.Tests.ps1" }
-        @{ Second = ".github/scripts/gh-actions.ps1" }
-    ) {
-        $splatPlan = Get-PushedChange -First "tests/Get-DbaAgentJob.Tests.ps1" -Second $Second
-        $matrix = New-AzureTestMatrix @splatPlan
-        $files = $matrix.include.files -split "\|"
-        $files | Should -Contain "Get-DbaAgentJob.Tests.ps1"
-        $files | Should -Contain "dbatools.Tests.ps1"
-    }
-
-    It "does not count the files that the branch took in from development" {
+    It "keeps the key when development only changes files that no test reads" {
         $splatPush = @{
             First       = "tests/Get-DbaAgentJob.Tests.ps1"
-            Development = "tests/appveyor.common.ps1", "public/Get-DbaBuild.ps1"
+            Development = ".github/workflows/azure-migration-tests.yml", ".github/dependabot.yml"
         }
-        $splatPlan = Get-PushedChange @splatPush
-        $matrix = New-AzureTestMatrix @splatPlan
-        @($matrix.include).Count | Should -Be 0
+        $first, $second = Get-PushedPlan @splatPush
+        $second.Plan | Should -Be $first.Plan
+        $second.Key | Should -Be $first.Key
     }
 
-    It "plans the whole PR and returns a successful native status when the passed head is <Reason>" -ForEach @(
-        @{ Reason = "unavailable"; Sha = "0" * 40 }
-        @{ Reason = "no commit id"; Sha = "--output=passed" }
+    It "changes the key when the second push changes <Second>" -ForEach @(
+        @{ Second = "tests/Get-DbaAgentJob.Tests.ps1" }
+        @{ Second = "tests/New-DbaAgentJob.Tests.ps1" }
+        @{ Second = ".github/scripts/gh-actions.ps1" }
+        @{ Second = "dbatools.psm1" }
     ) {
-        $splatPlan = Get-PushedChange -First "tests/Get-DbaAgentJob.Tests.ps1" -Second ".vscode/settings.json"
-        $splatPlan.TestedSha = $Sha
-        $matrix = New-AzureTestMatrix @splatPlan 2>$null 3>$null
+        $first, $second = Get-PushedPlan -First "tests/Get-DbaAgentJob.Tests.ps1" -Second $Second
+        $second.Files | Should -Contain "Get-DbaAgentJob.Tests.ps1"
+        $second.Key | Should -Match "^[a-f0-9]{64}$"
+        $second.Key | Should -Not -Be $first.Key
+    }
+
+    It "changes the key when the second push takes the fix back and keeps its test" {
+        # The retained test would now fail, and the file that differs between the two
+        # heads is not part of the PR diff any more. No other command calls this one, so
+        # both pushes select the same tests and only the content of the command differs.
+        $splatPush = @{
+            First  = "public/Get-DbaDbccHelp.ps1", "tests/Get-DbaDbccHelp.Tests.ps1"
+            Revert = "public/Get-DbaDbccHelp.ps1"
+        }
+        $first, $second = Get-PushedPlan @splatPush
+        git -C $repo diff --name-only "HEAD^1" HEAD | Should -Be "tests/Get-DbaDbccHelp.Tests.ps1"
+        $second.Files | Sort-Object | Should -Be @("dbatools.Tests.ps1", "Get-DbaDbccHelp.Tests.ps1")
+        $second.Plan | Should -Be $first.Plan
+        $second.Key | Should -Not -Be $first.Key
+    }
+
+    It "changes the key when the full plan stays the same and the second push changes <Second>" -ForEach @(
+        @{ Second = "en-us/dbatools.dll-help.xml" }
+        @{ Second = "private/configurations/README.md" }
+        @{ Second = "opt/README.md" }
+        @{ Second = "xml/dbatools.Format.ps1xml" }
+    ) {
+        # The module imports every file of private/configurations and opt, and a test
+        # rebuilds its index from the help file. None of them is documentation.
+        $first, $second = Get-PushedPlan -First "dbatools.psm1" -Second $Second
+        @(($second.Plan | ConvertFrom-Json).include).Count | Should -Be 10
+        $second.Plan | Should -Be $first.Plan
+        $second.Key | Should -Not -Be $first.Key
+    }
+
+    It "changes the key when development changes <Development> and the plan stays the same" -ForEach @(
+        @{ Development = "tests/appveyor.common.ps1" }
+        @{ Development = "public/Get-DbaAgentJob.ps1" }
+        @{ Development = "private/testing/Get-TestConfig.ps1" }
+    ) {
+        $first, $second = Get-PushedPlan -First "tests/Get-DbaAgentJob.Tests.ps1" -Development $Development
+        git -C $repo diff --name-only "HEAD^1" HEAD | Should -Be "tests/Get-DbaAgentJob.Tests.ps1"
+        $second.Plan | Should -Be $first.Plan
+        $second.Key | Should -Not -Be $first.Key
+    }
+
+    It "changes the key with the plan on the same checkout" {
+        $first, $second = Get-PushedPlan -First "tests/Get-DbaAgentJob.Tests.ps1"
+        $splatKey = @{
+            ModuleBase = $repo
+            HeadSha    = $second.Sha
+            Plan       = $second.Plan
+        }
+        Get-AzureTestInputKey @splatKey | Should -Be $second.Key
+        $splatKey.Plan = $second.Plan -replace "Get-DbaAgentJob", "New-DbaAgentJob"
+        Get-AzureTestInputKey @splatKey | Should -Not -Be $second.Key
+    }
+
+    It "returns no key and a successful native status for <Reason>" -ForEach @(
+        @{ Reason = "a checkout of another commit"; Sha = "HEAD~1" }
+        @{ Reason = "an unknown commit"; Sha = "0" * 40 }
+        @{ Reason = "an option in place of a commit"; Sha = "--output=passed" }
+    ) {
+        $splatKey = @{
+            ModuleBase = $repo
+            HeadSha    = $Sha
+            Plan       = "{}"
+        }
+        if ($Sha -eq "HEAD~1") {
+            $splatKey.HeadSha = git -C $repo rev-parse "HEAD~1"
+        }
+        $key = Get-AzureTestInputKey @splatKey 3>$null
         $LASTEXITCODE | Should -Be 0
-        @($matrix.include).Count | Should -Be 1
+        $key | Should -BeNullOrEmpty
         Test-Path -LiteralPath "$repo/passed" | Should -BeFalse
     }
 }

@@ -93,6 +93,8 @@ jobs:
       runner-label: ${{ steps.fleet.outputs.runner-label }}
       matrix: ${{ steps.plan.outputs.matrix }}
       jobs: ${{ steps.plan.outputs.jobs }}
+      key: ${{ steps.plan.outputs.key }}
+      passed: ${{ steps.passed.outputs.cache-hit }}
       run-ci: ${{ steps.policy.outputs.run-ci }}
     steps:
       - name: Check whether this run needs Azure workers
@@ -103,8 +105,6 @@ jobs:
           CI_POOL_USER: ${{ inputs.pool_user }}
           CI_PR: ${{ github.event.pull_request.number }}
           CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          CI_ACTION: ${{ github.event.action }}
-          CI_BEFORE: ${{ github.event.before }}
           CI_MESSAGE: ${{ github.event.head_commit.message || github.event.pull_request.title || inputs.message }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -173,30 +173,7 @@ jobs:
               echo "::warning::Could not look for a newer run, so this one runs the suite."
             fi
           fi
-          # A push to a PR that touches nothing a test reads (another workflow, a script
-          # of another suite, a merge of development) cannot change the result of the
-          # head before it. Name that head for the planner, but only when this workflow
-          # finished green for it: a failed, cancelled or missing run is no result, and
-          # the planner then plans the whole PR. A run that skipped its tests this way is
-          # green as well, and it stands for the tested head before it. A re-run is
-          # deliberate and plans the whole PR.
-          tested_sha=""
-          if [ "$CI_EVENT" = "pull_request" ] && [ "$GITHUB_RUN_ATTEMPT" = "1" ] && [ "$CI_ACTION" = "synchronize" ] && [[ "$CI_BEFORE" =~ ^[0-9a-f]{40}$ ]]; then
-            if passed=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci-azure.yml/runs" \
-              -f event=pull_request -f head_sha="$CI_BEFORE" -f per_page=50 \
-              --jq '[.workflow_runs[] | select(.event == "pull_request" and .head_sha == env.CI_BEFORE)]
-                | max_by(.run_number)
-                | select(.status == "completed" and .conclusion == "success")
-                | .head_sha // empty'); then
-              if [ "$passed" = "$CI_BEFORE" ]; then
-                tested_sha="$CI_BEFORE"
-              fi
-            else
-              echo "::warning::Could not look for the run of the previous head, so this one plans the whole PR."
-            fi
-          fi
           echo "run-ci=$run_ci" >> "$GITHUB_OUTPUT"
-          echo "tested-sha=$tested_sha" >> "$GITHUB_OUTPUT"
 
       - name: Choose the Azure runner fleet
         id: fleet
@@ -272,9 +249,6 @@ jobs:
       - name: Select tests before requesting Azure runners
         if: steps.policy.outputs.run-ci == 'true'
         id: plan
-        env:
-          CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          CI_TESTED_SHA: ${{ steps.policy.outputs.tested-sha }}
         shell: pwsh
         run: |
           . ./.github/runners/azure-test-matrix.ps1
@@ -284,20 +258,6 @@ jobs:
               $splatPlan.BaseSha = git rev-parse --verify "HEAD^1"
               if ($LASTEXITCODE) { throw "Cannot identify the PR base." }
               $splatPlan.HeadSha = $env:DBATOOLS_BUILD_SHA
-              if ($env:CI_TESTED_SHA) {
-                  # The checkout holds the merge commit and its parents only. Without the
-                  # tested head the planner has nothing to compare and plans the whole PR.
-                  $head = git rev-parse --verify --quiet "HEAD^2"
-                  if ($head -eq $env:CI_PR_HEAD) {
-                      git fetch --quiet --depth=1 origin $env:CI_TESTED_SHA
-                  }
-                  if ($head -eq $env:CI_PR_HEAD -and -not $LASTEXITCODE) {
-                      $splatPlan.TestedSha = $env:CI_TESTED_SHA
-                  } else {
-                      Write-Host "::warning::Could not fetch the previous head, so this run plans the whole PR."
-                  }
-                  $global:LASTEXITCODE = 0
-              }
           } elseif ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch" -and $env:DBATOOLS_COMMIT_MESSAGE -match "\(do [^)]+\)") {
               # Only explicit dispatch filters still need the module on the worker.
               $splatPlan.UseCommitMessage = $true
@@ -306,12 +266,46 @@ jobs:
           $json = $matrix | ConvertTo-Json -Depth 5 -Compress
           "matrix=$json" >> $env:GITHUB_OUTPUT
           # A change that no test reads plans no job, and an empty matrix is an error.
-          "jobs=$(@($matrix.include).Count)" >> $env:GITHUB_OUTPUT
+          $jobs = @($matrix.include).Count
+          "jobs=$jobs" >> $env:GITHUB_OUTPUT
+          if ($env:GITHUB_EVENT_NAME -eq "pull_request" -and $jobs) {
+              # Names the planned tests and every file of this checkout that they can read.
+              $splatKey = @{
+                  ModuleBase = $PWD.Path
+                  HeadSha    = $env:DBATOOLS_BUILD_SHA
+                  Plan       = $json
+              }
+              "key=$(Get-AzureTestInputKey @splatKey)" >> $env:GITHUB_OUTPUT
+          }
+
+      # An entry with this key exists only when the record job below wrote it, after every
+      # test of an earlier run passed with the same plan on the same files. Only runs of a
+      # pull request write one, and GitHub scopes what they write to the merge ref of that
+      # pull request: a later run of the same pull request can read it, another pull request
+      # or branch cannot. A push that only touches another workflow, a script of another
+      # suite or a document therefore finds the entry of the push before it. A change to the
+      # module, a test or the harness changes the key, also when it arrives through
+      # development or takes a file back to its state there.
+      # A re-run is deliberate and runs the tests. So does a failed lookup.
+      - name: Look for a passed run of the same tests on the same files
+        if: steps.plan.outputs.key != '' && github.run_attempt == 1
+        id: passed
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ci-azure-passed
+          key: ci-azure-passed-${{ steps.plan.outputs.key }}
+          lookup-only: true
+
+      - name: Report the reused result
+        if: steps.passed.outputs.cache-hit == 'true'
+        shell: bash
+        run: echo "::notice::Tests skipped. The same tests already passed on the same files in this pull request."
 
   test:
     name: test (${{ matrix.label }})
     needs: authorize
-    if: needs.authorize.outputs.run-ci == 'true' && needs.authorize.outputs.jobs != '0'
+    if: needs.authorize.outputs.run-ci == 'true' && needs.authorize.outputs.jobs != '0' && needs.authorize.outputs.passed != 'true'
     runs-on:
       - self-hosted
       - ${{ needs.authorize.outputs.runner-label || 'dbatools-modern' }}
@@ -458,3 +452,26 @@ jobs:
       # runner-reconcile.yml a worker slot had freed up, the way AppVeyor replenishes
       # one as soon as a matrix job ends. The controller learns the same thing from the
       # workflow_job.completed webhook, without a step in the critical path.
+
+  record:
+    # The only writer of the entries that authorize looks for. It needs every job of the
+    # matrix to succeed, so a failed, cancelled or skipped test job records nothing.
+    name: record passed tests
+    needs: [authorize, test]
+    if: github.event_name == 'pull_request' && needs.test.result == 'success' && needs.authorize.outputs.key != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Name what passed
+        shell: bash
+        env:
+          CI_KEY: ${{ needs.authorize.outputs.key }}
+        run: printf '%s\n' "$CI_KEY" > ci-azure-passed
+
+      - name: Remember that these tests passed on these files
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ci-azure-passed
+          key: ci-azure-passed-${{ needs.authorize.outputs.key }}

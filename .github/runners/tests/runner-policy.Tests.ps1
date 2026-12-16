@@ -1250,28 +1250,57 @@ Describe "Runner workflow policy wiring" {
         $script:CiWorkflow | Should -Match ([regex]::Escape('select(.status != "completed")'))
     }
 
-    It "names a previous PR head for the planner only when its latest run finished green" {
-        # A failed or cancelled run is no result. Trusting it would let a push that only
-        # touches a workflow turn a red PR green without running a single test.
-        $script:CiWorkflow | Should -Match "\`$CI_ACTION`" = `"synchronize`" \] && \[\[ `"\`$CI_BEFORE`" =~ \^\[0-9a-f\]\{40\}\`$ \]\]"
-        $script:CiWorkflow | Should -Match "max_by\(\.run_number\)\s+\| select\(\.status == `"completed`" and \.conclusion == `"success`"\)"
-        # The name starts empty and has one assignment, inside the comparison with the
-        # head that the lookup returned. The exported value is that variable.
-        $guarded = "(?s)tested_sha=`"`"\r?\n.*if \[ `"\`$passed`" = `"\`$CI_BEFORE`" \]; then\s+tested_sha=`"\`$CI_BEFORE`"\s+fi\r?\n"
-        $script:CiWorkflow | Should -Match $guarded
-        [regex]::Matches($script:CiWorkflow, "(?m)^\s*tested_sha=").Count | Should -Be 2
-        $exported = [regex]::Matches($script:CiWorkflow, "tested-sha=[^`"\r\n]*")
-        $exported.Count | Should -Be 1
-        $exported[0].Value | Should -Be "tested-sha=`$tested_sha"
-        $script:CiWorkflow | Should -Match "echo `"tested-sha=\`$tested_sha`" >> `"\`$GITHUB_OUTPUT`""
-        $script:CiWorkflow | Should -Match "CI_TESTED_SHA: \`$\{\{ steps\.policy\.outputs\.tested-sha \}\}"
+    It "starts no test job for an empty plan or for a plan that already passed on the same files" {
+        # \x27 is the single quote of the workflow expression.
+        $script:CiWorkflow | Should -Match "(?m)^    if: needs\.authorize\.outputs\.run-ci == \x27true\x27 && needs\.authorize\.outputs\.jobs != \x270\x27 && needs\.authorize\.outputs\.passed != \x27true\x27\r?$"
+        $script:CiWorkflow | Should -Match "(?m)^      jobs: \`$\{\{ steps\.plan\.outputs\.jobs \}\}\r?$"
+        $script:CiWorkflow | Should -Match "(?m)^      key: \`$\{\{ steps\.plan\.outputs\.key \}\}\r?$"
+        $script:CiWorkflow | Should -Match "(?m)^      passed: \`$\{\{ steps\.passed\.outputs\.cache-hit \}\}\r?$"
+        $script:CiWorkflow | Should -Match "(?m)^          `"jobs=\`$jobs`" >> \`$env:GITHUB_OUTPUT\r?$"
+        $script:CiWorkflow | Should -Match "(?m)^          \`$jobs = @\(\`$matrix\.include\)\.Count\r?$"
     }
 
-    It "starts no test job for an empty plan" {
-        # \x27 is the single quote of the workflow expression.
-        $script:CiWorkflow | Should -Match "(?m)^\s+if: needs\.authorize\.outputs\.run-ci == \x27true\x27 && needs\.authorize\.outputs\.jobs != \x270\x27\r?$"
-        $script:CiWorkflow | Should -Match "(?m)^\s+jobs: \`$\{\{ steps\.plan\.outputs\.jobs \}\}\r?$"
-        $script:CiWorkflow | Should -Match "`"jobs=\`$\(@\(\`$matrix\.include\)\.Count\)`" >> \`$env:GITHUB_OUTPUT"
+    It "looks for a passed plan only on the first attempt of a pull request run and never downloads it" {
+        # The lookup is one step. A re-run is deliberate, and a key exists for pull requests only.
+        $lookup = [regex]::Match($script:CiWorkflow, "(?s)      - name: Look for a passed run of the same tests on the same files\r?\n.*?\r?\n\r?\n").Value
+        $lookup | Should -Match "(?m)^        if: steps\.plan\.outputs\.key != \x27\x27 && github\.run_attempt == 1\r?$"
+        $lookup | Should -Match "(?m)^        id: passed\r?$"
+        $lookup | Should -Match "(?m)^        continue-on-error: true\r?$"
+        $lookup | Should -Match "(?m)^        uses: actions/cache/restore@[0-9a-f]{40} # v\d"
+        $lookup | Should -Match "(?m)^          path: ci-azure-passed\r?$"
+        $lookup | Should -Match "(?m)^          key: ci-azure-passed-\`$\{\{ steps\.plan\.outputs\.key \}\}\r?$"
+        $lookup | Should -Match "(?m)^          lookup-only: true\r?$"
+        $lookup | Should -Not -Match "restore-keys"
+        $script:CiWorkflow | Should -Match "(?m)^          if \(\`$env:GITHUB_EVENT_NAME -eq `"pull_request`" -and \`$jobs\) \{\r?$"
+        [regex]::Matches($script:CiWorkflow, "`"key=").Count | Should -Be 1
+        # The key has to come from the planned merge commit and the plan itself.
+        $script:CiWorkflow | Should -Match "(?m)^              `"key=\`$\(Get-AzureTestInputKey @splatKey\)`" >> \`$env:GITHUB_OUTPUT\r?$"
+        $splatKey = [regex]::Match($script:CiWorkflow, "(?s)\`$splatKey = @\{\r?\n(.*?)\r?\n\s+\}").Groups[1].Value
+        $splatKey | Should -Match "(?m)^\s+ModuleBase = \`$PWD\.Path\r?$"
+        $splatKey | Should -Match "(?m)^\s+HeadSha    = \`$env:DBATOOLS_BUILD_SHA\r?$"
+        $splatKey | Should -Match "(?m)^\s+Plan       = \`$json\r?$"
+        $script:CiWorkflow | Should -Match "(?m)^          \`$json = \`$matrix \| ConvertTo-Json -Depth 5 -Compress\r?$"
+        [regex]::Matches($script:CiWorkflow, "actions/cache/restore@").Count | Should -Be 1
+    }
+
+    It "records a passed plan in one place, after every test job of a pull request run succeeded" {
+        # A record without that condition would let a failed or cancelled run stand for a pass.
+        $record = [regex]::Match($script:CiWorkflow, "(?s)\r?\n  record:\r?\n.*").Value
+        $record | Should -Match "(?m)^    needs: \[authorize, test\]\r?$"
+        $record | Should -Match "(?m)^    if: github\.event_name == \x27pull_request\x27 && needs\.test\.result == \x27success\x27 && needs\.authorize\.outputs\.key != \x27\x27\r?$"
+        $record | Should -Match "(?m)^        uses: actions/cache/save@[0-9a-f]{40} # v\d"
+        $record | Should -Match "(?m)^          path: ci-azure-passed\r?$"
+        $record | Should -Match "(?m)^          key: ci-azure-passed-\`$\{\{ needs\.authorize\.outputs\.key \}\}\r?$"
+        $record | Should -Not -Match "always\(\)|continue-on-error|failure\(\)|cancelled\(\)"
+        # A test job that tolerates a failed step would still report success to the record job.
+        $test = [regex]::Match($script:CiWorkflow, "(?s)\r?\n  test:\r?\n.*?\r?\n  record:\r?\n").Value
+        $test | Should -Match "(?m)^    needs: authorize\r?$"
+        $test | Should -Not -Match "continue-on-error"
+        [regex]::Matches($script:CiWorkflow, "actions/cache/save@").Count | Should -Be 1
+        [regex]::Matches($script:CiWorkflow, "actions/cache@").Count | Should -Be 0
+        # Lookup and record must name the same action release, or the entry formats can differ.
+        $pins = [regex]::Matches($script:CiWorkflow, "actions/cache/(?:restore|save)@([0-9a-f]{40})") | ForEach-Object { $PSItem.Groups[1].Value }
+        @($pins | Select-Object -Unique).Count | Should -Be 1
     }
 
     It "defines all four pool labels" {

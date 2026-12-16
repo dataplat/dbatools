@@ -29,17 +29,19 @@ function Get-AzureUnreadScope {
     # and repository settings. The list names what is known to be unread, so a new
     # file under .github/ stays unmapped. Two files there do reach the worker:
     # ci-azure.yml defines the job and appveyor.prep runs install-dbatools-library.ps1
-    # with the pin in dbatools-library-version.json.
+    # with the pin in dbatools-library-version.json. en-us/ is no part of the list either:
+    # Find-DbaCommand.Tests.ps1 rebuilds its index from the help file there.
     $unread = @(
         "^\.(?:aider|claude|devcontainer|vscode)/"
-        "^en-us/"
         "^\.github/(?:ISSUE_TEMPLATE|docker|prompts)/"
         "^\.github/workflows/(?!ci-azure\.yml$)"
         "^\.github/scripts/(?!install-dbatools-library\.ps1$)"
         "^\.github/(?:CODEOWNERS|FUNDING\.yml|actionlint\.yaml|dependabot\.yml|smo-resource-floors\.json)$"
         "^\.(?:gitignore|markdownlint\.json)$"
     ) -join "|"
-    if ($Path -match "\.md$") {
+    # Markdown is documentation, except in a folder of the module. dbatools.psm1 imports
+    # every file of private/configurations and opt, whatever its extension.
+    if ($Path -match "\.md$" -and $Path -cnotmatch "^(?:bin|opt|private|public|xml)/") {
         return "none"
     }
     $exists = Test-Path -LiteralPath (Join-Path $ModuleBase $Path) -PathType Leaf
@@ -201,6 +203,49 @@ function Get-AzureRelatedTest {
     $Tests | Where-Object { $selected[$PSItem.Name] }
 }
 
+# Name what a plan tests: the plan itself and every file of the checkout that a test
+# can read, with its mode and content. Equal keys mean the same tests on the same
+# files, so a result can stand for both. A file that no test reads is left out, and a
+# change to it keeps the key. Compare checkouts, never the heads of a PR: the tests run
+# on the merge commit, which also changes when development moves or when a push takes
+# a file back to its state on development.
+function Get-AzureTestInputKey {
+    param(
+        [Parameter(Mandatory)]
+        [string]$ModuleBase,
+        [Parameter(Mandatory)]
+        [string]$HeadSha,
+        [Parameter(Mandatory)]
+        [string]$Plan
+    )
+
+    # No key means that no result is reused, so every failure here runs the tests.
+    $entries = @()
+    if ($HeadSha -match "^[a-f0-9]{40}$" -and (git -C $ModuleBase rev-parse HEAD) -eq $HeadSha) {
+        $entries = @(git -C $ModuleBase ls-tree -r $HeadSha)
+    }
+    if ($LASTEXITCODE -ne 0 -or -not $entries.Count) {
+        Write-Warning "Git could not list the files of the planned checkout. No earlier result is reused."
+        $global:LASTEXITCODE = 0
+        return
+    }
+    $read = foreach ($entry in $entries) {
+        # Mode, type and object id, then a tab and the path.
+        $path = ($entry -split "\t", 2)[1]
+        if ((Get-AzureUnreadScope -ModuleBase $ModuleBase -Path $path) -ne "none") {
+            $entry
+        }
+    }
+    $text = (@($read) + $Plan) -join "`n"
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text))
+    } finally {
+        $sha256.Dispose()
+    }
+    -join ($hash | ForEach-Object { $PSItem.ToString("x2") })
+}
+
 function Get-AzureTestSeconds {
     param([string]$Name, [hashtable]$Seconds)
 
@@ -339,7 +384,6 @@ function New-AzureTestMatrix {
         [string]$ModuleBase,
         [string]$BaseSha,
         [string]$HeadSha,
-        [string]$TestedSha,
         [switch]$UseCommitMessage
     )
     $ErrorActionPreference = "Stop"
@@ -382,25 +426,6 @@ function New-AzureTestMatrix {
                 if ($paths.Count -and -not $read.Count) {
                     Write-Host "::notice::Tests skipped: this pull request changes no file that an Azure test reads."
                     return [pscustomobject]@{ include = @() }
-                }
-                # TestedSha is an earlier head of this PR that passed this workflow.
-                # When the commits since then touched none of the files that count,
-                # the result is known. Files that only differ because the branch took
-                # in development are not part of the PR diff and do not count either.
-                if ($TestedSha) {
-                    $compared = $TestedSha -match "^[a-f0-9]{40}$"
-                    if ($compared) {
-                        # The second parent of the merge commit is the PR head.
-                        $pushed = @(git -C $ModuleBase diff --no-renames --name-only $TestedSha "$HeadSha^2" --)
-                        $compared = $LASTEXITCODE -eq 0
-                    }
-                    if (-not $compared) {
-                        Write-Warning "Git could not compare the PR head with the tested head. Planning the whole PR."
-                        $global:LASTEXITCODE = 0
-                    } elseif (-not ($read | Where-Object { $PSItem -cin $pushed })) {
-                        Write-Host "::notice::Tests skipped: the push changed no file that an Azure test reads, and the previous head $($TestedSha.Substring(0, 9)) passed."
-                        return [pscustomobject]@{ include = @() }
-                    }
                 }
                 $splatSelection = @{
                     ModuleBase   = $ModuleBase

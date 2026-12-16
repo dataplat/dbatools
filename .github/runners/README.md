@@ -135,7 +135,8 @@ The Windows runner fleet workflow covers controller, runner policy, janitor,
 fleet tests and the provisioning tools listed in `Get-AzureUnreadScope`.
 The same function lists what no Azure job reads at all: the other workflows,
 the scripts and images of the other suites under `.github/scripts/` and
-`.github/docker/`, `.claude/`, editor and repository settings.
+`.github/docker/`, `.claude/`, editor and repository settings, and Markdown
+outside the folders of the module.
 For a PowerShell file among all of these, the Azure matrix keeps one worker
 running `dbatools.Tests.ps1`.
 That check scans PowerShell files for byte order marks, tabs and trailing spaces.
@@ -154,14 +155,23 @@ sources and unavailable diffs retain full coverage. Check the hosted planning
 log for the path or command that caused a fallback.
 Dynamic invocation can escape static caller discovery.
 
-A later push to the same PR plans no job either when it touches nothing that
-a test reads and the head before it finished this workflow green. The policy
-step finds that run through the `before` commit of the `synchronize` event,
-and the planner compares it with the new head. Only files of the PR diff
-count, so a merge of development into the branch is no change. A failed,
-cancelled or missing run, a re-run and a head that cannot be fetched all plan
-the whole PR. A push that touches one file that counts also plans the whole
-PR, not only that file.
+A PR run also starts no test job when the same plan already passed on the
+same files in that PR. `Get-AzureTestInputKey` hashes the plan together with
+the mode, content and path of every file in the merge checkout that a test can
+read. It leaves out what `Get-AzureUnreadScope` calls unread. After every test
+job of a PR run succeeded, the hosted `record` job stores an Actions cache
+entry named after that key. `authorize` looks the key up before it releases
+the matrix, without downloading anything. GitHub scopes an entry written by a
+PR run to the merge ref of that PR, so another PR or branch cannot supply one.
+
+A push that only touches another workflow, a script of another suite or a
+document keeps the key and reuses the result of the push before it. The key
+describes the merge commit, not the PR head. It therefore changes when
+development changes a file a test reads, when a push takes a file back to its
+state on development, and when the selection or the split of the tests
+changes. A failed, cancelled or superseded run records nothing. A re-run, a
+failed lookup and an evicted entry run the tests. GitHub evicts an entry that
+nobody read for seven days.
 
 Only nonempty scenarios request VMs on a planned run. The planner uses
 `Get-TestsForScenario` from `tests/appveyor.common.ps1` and the instance markers
