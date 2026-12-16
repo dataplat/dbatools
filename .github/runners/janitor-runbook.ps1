@@ -64,6 +64,13 @@ $maintainerPoolSize = 10
 $warmFloor = 3
 $orphanGraceMinutes = 15
 $utcNow = (Get-Date).ToUniversalTime()
+$vmss = Get-AzVmss -ResourceGroupName $rg -VMScaleSetName "dbatools-runners" -ErrorAction SilentlyContinue
+# The existing manual override belongs to the sponsorship only. This runbook
+# runs standalone in Automation. The tests check the scope against the fleet file.
+$sponsorshipId = "fda988ac-f308-440e-ad06-ad1c3f026218"
+$sponsorshipScope = "/subscriptions/$sponsorshipId/resourceGroups/$rg/providers/Microsoft.Compute"
+$sponsorshipVmss = "$sponsorshipScope/virtualMachineScaleSets/dbatools-runners"
+$circuitOpen = $vmss -and $vmss.Id -eq $sponsorshipVmss -and $vmss.Tags -and $vmss.Tags.fleetCircuitOpenAt
 
 # ---- recent pool activity (anonymous API, public repo) -------------------------
 $mode = "github-unreachable"
@@ -337,7 +344,17 @@ if ($null -eq $desiredPoolSize) {
     $desiredPoolSize = 0
 }
 
+if ($circuitOpen) {
+    $mode = "circuit-open"
+    $desiredPools = @{ }
+    $desiredPoolSize = 0
+}
+
 switch ($mode) {
+    "circuit-open" {
+        $runnerMaxHours = 0
+        Write-Warning "mode=circuit-open: deleting every runner VM and forcing capacity to zero"
+    }
     "active" {
         # 4h clears the worst legitimate VM lifetime: 45m to register (:403-404) + 20m
         # completion grace + 90m job timeout (ci-azure.yml) = ~2.6h. Age is
@@ -419,6 +436,12 @@ Write-Output "found $(@($vms).Count) VM(s) in $rg"
 foreach ($vm in $vms) {
     $cap = $null
     if ($vm.Name -like "dbatools-runners_*") {
+        if ($circuitOpen) {
+            Write-Warning "CIRCUIT OPEN: deleting runner $($vm.Name) regardless of age or active CI"
+            $null = Remove-AzVM -ResourceGroupName $rg -Name $vm.Name -Force
+            $deleted++
+            continue
+        }
         $pastCap = $HardCapHours -gt 0 -and $vm.TimeCreated -and ($utcNow - $vm.TimeCreated.ToUniversalTime()).TotalHours -gt $HardCapHours
         if ($pastCap) {
             Write-Output "Hard cap exceeded on $($vm.Name), even active lanes expire after $HardCapHours hours"
@@ -526,8 +549,18 @@ foreach ($pip in Get-AzPublicIpAddress -ResourceGroupName $rg) {
     }
 }
 
+# Refresh capacity after cleanup and respect a tag cleared during the run.
 $vmss = Get-AzVmss -ResourceGroupName $rg -VMScaleSetName "dbatools-runners" -ErrorAction SilentlyContinue
-if ($vmss -and $vmss.Sku.Capacity -gt 35) {
+if ($circuitOpen -and $vmss.Id -eq $sponsorshipVmss -and $vmss.Tags.fleetCircuitOpenAt -and $vmss.Sku.Capacity -gt 0) {
+    $vmss.Sku.Capacity = 0
+    $splatVmssUpdate = @{
+        ResourceGroupName      = $rg
+        Name                   = $vmss.Name
+        VirtualMachineScaleSet = $vmss
+    }
+    $null = Update-AzVmss @splatVmssUpdate
+    Write-Warning "CIRCUIT OPEN: requested zero VMSS capacity"
+} elseif ($vmss -and $vmss.Sku.Capacity -gt 35) {
     Write-Warning "VMSS capacity is $($vmss.Sku.Capacity) -- above the hard fleet limit (MAX_RUNNERS is 35)"
 }
 

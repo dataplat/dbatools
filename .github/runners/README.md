@@ -412,6 +412,10 @@ pwsh .github/runners/infra.ps1 -Environment sponsorship -ImageId <gallery image 
   after completion, then stops protecting the expired lane; the five-minute controller
   performs exact scale-to-zero. For community, the janitor protects five runners while CI
   is live and the warm floor during grace, while the controller performs demand sizing.
+  On sponsorship only, the existing manual `fleetCircuitOpenAt` scale set tag
+  overrides this protection. A nonempty value tells the janitor to remove all
+  runner VMs, including busy ones, and request zero capacity. The controller
+  does not check this tag and may provision again if there is demand.
   Excess runners older than 4h are deleted -- VM age runs from
   creation, and 45m to register plus 20m completion grace plus a 90m job timeout is ~2.6h
   of legitimate life, so a tighter cap would kill busy VMs.
