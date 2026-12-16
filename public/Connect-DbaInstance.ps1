@@ -76,6 +76,7 @@ function Connect-DbaInstance {
     .PARAMETER FailoverPartner
         Specifies the failover partner server name for database mirroring configurations.
         Use this when connecting to databases configured for database mirroring to enable automatic failover if the primary server becomes unavailable.
+        SqlClient needs a database together with a failover partner, so without -Database (or a database in -AppendConnectionString) the connection uses master.
 
     .PARAMETER LockTimeout
         Sets the lock timeout in seconds for transactions on this connection.
@@ -1138,8 +1139,9 @@ function Connect-DbaInstance {
                     $sqlConnectionInfo.AdditionalParameters += "$AppendConnectionString;"
                 }
                 if ($FailoverPartner) {
-                    Write-Message -Level Debug -Message "AdditionalParameters will be appended by 'FailoverPartner=$FailoverPartner;'"
-                    $sqlConnectionInfo.AdditionalParameters += "FailoverPartner=$FailoverPartner;"
+                    # Microsoft.Data.SqlClient knows only the keyword with the space and refuses FailoverPartner
+                    Write-Message -Level Debug -Message "AdditionalParameters will be appended by 'Failover Partner=$FailoverPartner;'"
+                    $sqlConnectionInfo.AdditionalParameters += "Failover Partner=$FailoverPartner;"
                 }
                 if ($MultiSubnetFailover) {
                     Write-Message -Level Debug -Message "AdditionalParameters will be appended by 'MultiSubnetFailover=True;'"
@@ -1224,6 +1226,10 @@ function Connect-DbaInstance {
                 if ($Database) {
                     Write-Message -Level Debug -Message "Database will be set to '$Database'"
                     $sqlConnectionInfo.DatabaseName = $Database
+                } elseif ($FailoverPartner -and $sqlConnectionInfo.AdditionalParameters -notmatch "(?i)\b(?:Initial Catalog|Database)\s*=") {
+                    # SqlClient refuses a failover partner without a database, so master is used, as for a connection string
+                    Write-Message -Level Debug -Message "Database will be set to 'master', because a failover partner needs a database"
+                    $sqlConnectionInfo.DatabaseName = "master"
                 }
 
                 if ($instance -notmatch "localdb") {
