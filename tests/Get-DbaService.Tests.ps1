@@ -108,6 +108,22 @@ Describe $CommandName -Tag IntegrationTests {
             $allServicesResults = Get-DbaService -ComputerName $TestConfig.InstanceSingle
             $agentServicesResults = Get-DbaService -ComputerName $TestConfig.InstanceSingle -Type Agent
             $specificInstanceResults = Get-DbaService -ComputerName $TestConfig.InstanceSingle -InstanceName $instanceName -Type Agent -AdvancedProperties
+
+            # The tests below change the start mode of the Agent, so it is restored in AfterAll. It differs between the
+            # CI image (Manual), the lab (Automatic) and a failover cluster instance, whose services stay on Manual on
+            # every node because the cluster starts them.
+            $agentStartMode = $specificInstanceResults.StartMode
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $agentService = Get-DbaService -ComputerName $TestConfig.InstanceSingle -Type Agent -InstanceName $instanceName
+            if ($agentService.StartMode -ne $agentStartMode) {
+                $null = $agentService.ChangeStartMode($agentStartMode)
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
 
         It "shows some services" {

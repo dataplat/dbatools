@@ -1034,7 +1034,8 @@ Describe "$ModuleName command structure" -Tag Compliance {
     <#
     The command invariants in CLAUDE.md that the AST can prove, checked over public\ and
     private\functions\. Rule 1: a Stop-Function that can continue has a loop or switch to continue in
-    the same function or scriptblock. Rule 3: a begin block that can set the interrupt flag is followed
+    the same function or scriptblock, and so has a plain continue or break, for which a trap counts as
+    well. Rule 3: a begin block that can set the interrupt flag is followed
     by if (Test-FunctionInterrupt) { return } as the first statement of process. Next to them: no
     Query() call writes its value into the output, unless it is listed as meant (#10794). The analyzer
     is in dbatools.CommandStructure.ps1, its own fixtures are in the next Describe.
@@ -1096,6 +1097,12 @@ Describe "$ModuleName command structure" -Tag Compliance {
                 Function = "Invoke-DbaPfRelog"
                 Sites    = 9
                 Reason   = "in the relog scriptblock that is invoked once per file inside the foreach; documented at the sites (#10643)"
+            },
+            [PSCustomObject]@{
+                File     = "Stop-Function.ps1"
+                Function = "Stop-Function"
+                Sites    = 4
+                Reason   = "the plain continue of -Continue, -ContinueLabel and -SilentlyContinue is the mechanism itself; the check holds every call of Stop-Function that can continue to a local target instead"
             },
             [PSCustomObject]@{
                 File     = "Test-ElevationRequirement.ps1"
@@ -1261,8 +1268,8 @@ Describe "$ModuleName command structure" -Tag Compliance {
         $argumentFindings | Should -BeNullOrEmpty -Because "a parameter that binds to nothing fails the call, and a switch the check cannot read cannot be checked"
     }
 
-    It "every Stop-Function that can continue has a loop or switch to continue in the same function" {
-        $continueFindings | Should -BeNullOrEmpty -Because "without a local target the continue leaves the command and skips an item of the loop of the caller, or ends the whole calling script when a label matches nothing (CLAUDE.md, rule 1)"
+    It "every continue, break and Stop-Function that can continue has a target in the same function" {
+        $continueFindings | Should -BeNullOrEmpty -Because "without a local target the jump leaves the command and skips an item of the loop of the caller, or ends the whole calling script when there is no loop or a label matches nothing (CLAUDE.md, rule 1)"
     }
 
     It "every begin block that can set the interrupt flag is followed by the process guard" {
@@ -1623,6 +1630,83 @@ function Get-Fixture {
 '@
             & $findingsOf $code "Arguments" | Should -BeNullOrEmpty
             & $findingsOf $code "1" | Should -HaveCount 1
+        }
+
+        It "reports a plain continue and break without a target, with the line and function" {
+            $code = @'
+function Get-Fixture {
+    begin {
+        if (-not $Operation) { break }
+    }
+    process {
+        if ($InputObject.Name -notin $Event) { continue }
+    }
+}
+'@
+            $findings = & $findingsOf $code "1"
+            $findings | Should -HaveCount 2
+            $findings.Line -join ", " | Should -Be "3, 6"
+            $findings[0].Function | Should -Be "Get-Fixture"
+            $findings[0].Message | Should -BeLike "break *"
+            $findings[1].Message | Should -BeLike "continue *"
+        }
+
+        It "accepts a plain continue and break inside a loop, a switch and a trap" {
+            $code = @'
+function Get-Fixture {
+    process {
+        foreach ($item in $InputObject) { if ($item) { continue } else { break } }
+        do { break } while ($true)
+        switch ($InputObject) { "a" { continue } default { break } }
+        trap { continue }
+        trap [System.IO.IOException] { break }
+    }
+}
+'@
+            & $findingsOf $code "1" | Should -BeNullOrEmpty
+        }
+
+        It "accepts a plain jump with a label that names an enclosing loop and reports the other labels" {
+            $code = @'
+function Get-Fixture {
+    process {
+        :main foreach ($instance in $SqlInstance) {
+            foreach ($database in $Database) {
+                continue main
+                break other
+                continue $labelName
+            }
+        }
+        trap { continue main }
+    }
+}
+'@
+            # The traps of a block come before its statements in the tree, so the findings are sorted by line.
+            $findings = @(& $findingsOf $code "1" | Sort-Object -Property Line)
+            $findings | Should -HaveCount 3
+            $findings.Line -join ", " | Should -Be "6, 7, 10"
+            $findings[1].Message | Should -BeLike "*cannot be read statically*"
+        }
+
+        It "reports a plain continue in a nested helper or a callback even when a loop surrounds it" {
+            $code = @'
+function Get-Fixture {
+    process {
+        foreach ($item in $InputObject) {
+            function Invoke-Helper {
+                continue
+            }
+            Invoke-Helper
+            $item | ForEach-Object { if ($PSItem) { continue } }
+            $item | ForEach-Object { foreach ($part in $PSItem) { continue } }
+        }
+    }
+}
+'@
+            $findings = & $findingsOf $code "1"
+            $findings | Should -HaveCount 2
+            $findings[0].Function | Should -Be "Invoke-Helper"
+            $findings[1].Line | Should -Be 8
         }
     }
 
