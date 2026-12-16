@@ -86,6 +86,37 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "When a console worker enables its own diagnostics" {
+        BeforeAll {
+            $commandPath = Join-Path -Path $PSScriptRoot -ChildPath "../private/functions/flowcontrol/Invoke-Parallel.ps1"
+            $commandPath = (Resolve-Path -LiteralPath $commandPath).ProviderPath.Replace("'", "''")
+            $consoleScript = @"
+. '$commandPath'
+1..2 | Invoke-Parallel -Throttle 2 -ScriptBlock {
+    Write-Verbose "Worker `$_ verbose" -Verbose
+    Microsoft.PowerShell.Utility\Write-Information "Worker `$_ visible information" -InformationAction Continue
+    Write-Information "Worker `$_ silent information" -InformationAction SilentlyContinue
+    Write-Host "Worker `$_ host message"
+}
+"@
+            $encodedScript = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($consoleScript))
+            $executableName = if ($PSVersionTable.PSEdition -eq "Desktop") { "powershell.exe" } else { "pwsh" }
+            $executable = Join-Path -Path $PSHOME -ChildPath $executableName
+            $consoleOutput = & $executable -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $encodedScript | Out-String
+            $consoleExitCode = $LASTEXITCODE
+        }
+
+        It "shows worker-enabled diagnostics once and keeps silent information off the console" {
+            $consoleExitCode | Should -Be 0
+            foreach ($worker in 1..2) {
+                [regex]::Matches($consoleOutput, "Worker $worker verbose").Count | Should -Be 1
+                [regex]::Matches($consoleOutput, "Worker $worker visible information").Count | Should -Be 1
+                [regex]::Matches($consoleOutput, "Worker $worker host message").Count | Should -Be 1
+            }
+            $consoleOutput | Should -Not -Match "silent information"
+        }
+    }
+
     Context "When a worker error stops the caller" {
         BeforeAll {
             $commandPath = Join-Path -Path $PSScriptRoot -ChildPath "../private/functions/flowcontrol/Invoke-Parallel.ps1"
@@ -94,12 +125,13 @@ Describe $CommandName -Tag IntegrationTests {
                 . $commandPath
 
                 $splatStrict = @{
-                    ErrorAction = "Stop"
-                    Verbose     = $true
-                    ScriptBlock = {
+                    ErrorAction       = "Stop"
+                    WarningAction     = "Stop"
+                    InformationAction = "Stop"
+                    ScriptBlock       = {
                         $jobResult = Start-Job -ScriptBlock { "Job output" } | Receive-Job -Wait -AutoRemoveJob
-                        Write-Warning "Worker received $jobResult"
-                        Write-Verbose "Verbose before failure"
+                        Write-Warning "Worker received $jobResult" -WarningAction Continue
+                        Write-Verbose "Verbose before failure" -Verbose
                         Write-Information "Information before failure" -Tags "Worker"
                         Write-Error "First worker error"
                         throw "Later worker failure"
