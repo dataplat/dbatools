@@ -85,7 +85,7 @@ Describe "Fleet environments" -Tag UnitTests {
     }
 
     It "routes the MSDN budget to Owners with no email address under SkipVmss" {
-        $fixture = @{ bodies = @() }
+        $fixture = @{ bodies = @(); budgetStatus = 200 }
         function az {
             $global:LASTEXITCODE = 0
             $command = $args -join " "
@@ -98,7 +98,13 @@ Describe "Fleet environments" -Tag UnitTests {
                 "role definition list *" { "operator" }
                 "role assignment list *" { "[]" }
                 "role assignment create *" { }
-                "rest *--method get *" { "{""startDate"":""2026-01-01"",""endDate"":""2030-01-01""}" }
+                "rest *--method get *" {
+                    if ($fixture.budgetStatus -ne 200) {
+                        $global:LASTEXITCODE = 1
+                        return "ERROR: Not Found({""error"":{""code"":""$($fixture.budgetStatus)"",""message"":""No budget found matching budgetName: dbatools-ci-budget""}})"
+                    }
+                    "{""startDate"":""2026-01-01"",""endDate"":""2030-01-01""}"
+                }
                 "rest *--method put *" { $fixture.bodies += ($input | Out-String) }
                 default { throw "Unexpected CLI operation" }
             }
@@ -112,6 +118,13 @@ Describe "Fleet environments" -Tag UnitTests {
         $budget.properties.amount | Should -Be 125
         $budget.properties.timePeriod.startDate | Should -Be "2026-01-01"
         $budget.properties.notifications.actual100.contactGroups[0] | Should -BeLike "*/dbatools-ci-outage"
+        $fixture.bodies = @()
+        $fixture.budgetStatus = 404
+        & "$script:root/infra.ps1" -Environment msdn -SkipVmss 6>$null
+        ($fixture.bodies[2] | ConvertFrom-Json).properties.amount | Should -Be 125
+        $fixture.budgetStatus = 403
+        { & "$script:root/infra.ps1" -Environment msdn -SkipVmss 6>$null } | Should -Throw "*Cannot verify the budget period*"
+        $global:LASTEXITCODE = 0
     }
 }
 

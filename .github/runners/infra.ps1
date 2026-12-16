@@ -325,7 +325,9 @@ $budgetPath = "Microsoft.Consumption/budgets/dbatools-ci-budget?api-version=2023
 $budgetUri = "https://management.azure.com$rgScope/providers/$budgetPath"
 $period = az rest --subscription $subscriptionId --method get --uri $budgetUri --query properties.timePeriod --output json --only-show-errors 2>&1
 if ($LASTEXITCODE -ne 0) {
-    if ("$period" -notmatch "\b(BudgetNotFound|ResourceNotFound|NotFound)\b") {
+    # Consumption returns a numeric code for an absent resource-group budget.
+    $missingBudget = "$period" -match """code""\s*:\s*""404""" -and "$period" -match "No budget found matching budgetName: dbatools-ci-budget\b"
+    if (-not $missingBudget -and "$period" -notmatch "\b(BudgetNotFound|ResourceNotFound|NotFound)\b") {
         throw "Cannot verify the budget period"
     }
     $start = [datetime]::UtcNow

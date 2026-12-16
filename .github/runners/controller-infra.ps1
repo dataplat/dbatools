@@ -361,7 +361,7 @@ Assert-FleetAz "resolve directory access"
 $signedInUserId = $null
 if ($graphToken) {
     $splatGraph = @{
-        Uri        = "https://graph.microsoft.com/v1.0/me"
+        Uri        = "https://graph.microsoft.com/v1.0/me?%24select=id"
         Headers    = @{ Authorization = "Bearer $graphToken" }
         TimeoutSec = 30
     }
