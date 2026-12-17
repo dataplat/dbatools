@@ -31,6 +31,7 @@ function Get-FleetVmHours {
     $hours = @{}
     $live = @{}
     $open = @{}
+    $creationOps = @{}
     $last = @{}
     $intervals = New-Object -TypeName System.Collections.Queue
     foreach ($vm in $Inventory) {
@@ -47,13 +48,24 @@ function Get-FleetVmHours {
         }
         if ($change.change -eq "Create") {
             if ($open.ContainsKey($id)) {
+                # Resource Graph can mark both a tag write and the VM write
+                # as Create during provisioning. Count from the earlier event.
+                $pair = @($creationOps[$id], $change.resourceOp)
+                if ($pair -contains "Microsoft.Resources/tags/write" -and
+                    $pair -contains "Microsoft.Compute/virtualMachines/write" -and
+                    ($time - $open[$id]).TotalSeconds -le 2) {
+                    $creationOps.Remove($id)
+                    continue
+                }
                 throw "Repeated VM creation"
             }
             $open[$id] = $time
+            $creationOps[$id] = $change.resourceOp
         } else {
             if ($open.ContainsKey($id)) {
                 $start = $open[$id]
                 $open.Remove($id)
+                $creationOps.Remove($id)
             } elseif (-not $last.ContainsKey($id)) {
                 $start = $Window
             } else {
@@ -347,7 +359,7 @@ resourcechanges
 | where properties.targetResourceType =~ 'microsoft.compute/virtualmachines'
 | where change in ('Create', 'Delete') and id contains '/resourcegroups/$ResourceGroup/'
 | where ts >= datetime($start)
-| project ts, change, id
+| project ts, change, id, resourceOp = tostring(properties.changeAttributes.operation)
 | order by ts asc
 "@
     $inventory = @"

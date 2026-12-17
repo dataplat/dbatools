@@ -140,6 +140,38 @@ Describe "Resource Graph lifetime reconciliation" -Tag UnitTests {
         $hours["20261215"] | Should -Be 6
     }
 
+    It "counts the earlier of a tag write and VM write reported together as creation" {
+        $script:create.ts = $script:window.AddDays(1).AddMilliseconds(-500)
+        $script:create.resourceOp = "Microsoft.Resources/tags/write"
+        $vmWrite = @{
+            id         = "vm"
+            ts         = $script:create.ts.AddMilliseconds(676)
+            change     = "Create"
+            resourceOp = "Microsoft.Compute/virtualMachines/write"
+        }
+        $script:splatHours.Events = @($script:create, $vmWrite, $script:delete)
+        $hours = Get-FleetVmHours @script:splatHours
+        $hours["20261214"] | Should -Be ([timespan]::FromMilliseconds(500).TotalHours)
+        $hours["20261215"] | Should -Be 1
+        $script:splatHours.Events = @($script:create, $vmWrite, $vmWrite, $script:delete)
+        { Get-FleetVmHours @script:splatHours } | Should -Throw "*Repeated*"
+        $vmWrite.ts = $script:create.ts.AddSeconds(3)
+        $script:splatHours.Events = @($script:create, $vmWrite, $script:delete)
+        { Get-FleetVmHours @script:splatHours } | Should -Throw "*Repeated*"
+    }
+
+    It "accepts the VM write first too, but never two VM writes or a missing operation" {
+        $script:create.resourceOp = "Microsoft.Compute/virtualMachines/write"
+        $second = $script:create.Clone()
+        $second.ts = $script:create.ts.AddSeconds(1)
+        $script:splatHours.Events = @($script:create, $second, $script:delete)
+        { Get-FleetVmHours @script:splatHours } | Should -Throw "*Repeated*"
+        $second.resourceOp = $null
+        { Get-FleetVmHours @script:splatHours } | Should -Throw "*Repeated*"
+        $second.resourceOp = "Microsoft.Resources/tags/write"
+        (Get-FleetVmHours @script:splatHours)["20261214"] | Should -Be 2
+    }
+
     It "rejects repeated events, missing inventory and mismatches" {
         $script:splatHours.Events = @($script:create, $script:create)
         { Get-FleetVmHours @script:splatHours } | Should -Throw "*Repeated*"
