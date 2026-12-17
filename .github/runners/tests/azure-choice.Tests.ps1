@@ -525,7 +525,9 @@ Describe "Azure fleet decision" -Tag UnitTests {
         $script:msdnCost = 25
         $script:partnerCost = $null
         $script:trialPeriod = Get-FleetPeriod -Now "2026-12-18T12:00Z" -StartDay 1
+        $script:msdnPeriod = Get-FleetPeriod -Now "2026-12-18T12:00Z" -StartDay 21
         Mock Get-FleetPeriod { $script:trialPeriod } -ParameterFilter { $StartDay -eq 1 }
+        Mock Get-FleetPeriod { $script:msdnPeriod } -ParameterFilter { $StartDay -eq 21 }
         Mock Read-PartnerBudget { 0d }
         Mock Read-FleetHours {
             $TrialHistory.Value = $true
