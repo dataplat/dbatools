@@ -156,7 +156,7 @@ Describe "Resource Graph lifetime reconciliation" -Tag UnitTests {
 
 Describe "Decision inputs" -Tag UnitTests {
     It "keeps both workflow allowlists and the linter aligned with the controller labels" {
-        $expected = @($script:primary, $script:secondary)
+        $expected = @($script:primary, $script:secondary, $script:environments.partner.runnerLabel)
         $workflowRoot = "$PSScriptRoot/../../workflows"
         foreach ($workflow in "ci-azure", "ps3-smoke") {
             $source = Get-Content "$workflowRoot/$workflow.yml" -Raw
@@ -254,5 +254,136 @@ Describe "Azure reader completeness" -Tag UnitTests {
         } finally {
             $env:GITHUB_REPOSITORY = $saved
         }
+    }
+}
+
+Describe "Partner routing" -Tag UnitTests {
+    BeforeEach {
+        $entries = (Get-Content "$PSScriptRoot/../azure-environments.json" -Raw | ConvertFrom-Json).environments
+        $entries.partner.resourceGroup = "example"
+        $script:splatPartner = @{
+            Environments = $entries
+            Name         = "partner"
+            Period       = Get-FleetPeriod -Now "2026-12-16T12:00Z" -StartDay 1
+            Readings     = @{
+                SignedIn = $true
+                State    = "Enabled"
+                Cost     = @(@{ Day = "20261214"; Cost = 139.99; Group = "example"; Currency = "USD" })
+                Hours    = @{}
+                Previous = $script:secondary
+            }
+        }
+    }
+
+    It "switches at 140 including unreported hours and cannot be pinned past the limit" {
+        (Get-FleetChoice @script:splatPartner).Label | Should -Be "dbatools-modern-partner"
+        $script:splatPartner.Readings.Hours["20261216"] = 1
+        (Get-FleetChoice @script:splatPartner).Label | Should -Be $script:primary
+        $script:splatPartner.Readings.Hours = @{}
+        $script:splatPartner.Readings.Cost[0].Cost = 140
+        (Get-FleetChoice @script:splatPartner -Pin partner).Label | Should -Be $script:primary
+    }
+
+    It "retains MSDN hysteresis after a partner decision" {
+        $script:splatPartner.Name = "msdn"
+        $script:splatPartner.Readings.Previous = "dbatools-modern-partner"
+        $script:splatPartner.Readings.Cost[0].Cost = 120
+        (Get-FleetChoice @script:splatPartner).Rule | Should -Be "Waiting to return"
+    }
+
+    It "reads only the configured group and rejects foreign charges" {
+        Mock Read-FleetArm {
+            @{ properties = @{
+                columns = @("Cost", "UsageDate", "ResourceGroupName", "Currency") | ForEach-Object { @{ name = $PSItem } }
+                rows    = @(, @(1, 20261214, "example", "USD"))
+            } }
+        }
+        $splatRead = @{
+            Subscription  = "sub"
+            Period        = $script:splatPartner.Period
+            ResourceGroup = "example"
+        }
+        (Read-FleetCost @splatRead).Cost | Should -Be 1
+        Should -Invoke Read-FleetArm -ParameterFilter { $Uri.AbsolutePath -like "/subscriptions/sub/resourceGroups/example/providers/*" }
+        $splatRead.ResourceGroup = "another"
+        { Read-FleetCost @splatRead } | Should -Throw "*Unexpected partner charge*"
+    }
+}
+
+Describe "Scheduled fleet decision" -Tag UnitTests {
+    BeforeEach {
+        Copy-Item "$PSScriptRoot/../Get-AzureEnvironmentChoice.ps1" $TestDrive
+        Copy-Item "$PSScriptRoot/../fleet-environment.ps1" $TestDrive
+        . "$TestDrive/Get-AzureEnvironmentChoice.ps1"
+        $config = Get-Content "$PSScriptRoot/../azure-environments.json" -Raw | ConvertFrom-Json
+        $sub = [guid]::NewGuid().ToString()
+        $bytes = [Text.Encoding]::UTF8.GetBytes($sub)
+        $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace("-", "")
+        $config.environments.partner.subscriptionId = "sha256:$hash"
+        $config | ConvertTo-Json -Depth 10 | Set-Content "$TestDrive/azure-environments.json"
+        $settings = @{
+            GITHUB_OUTPUT                 = "$TestDrive/$sub-decision"
+            GITHUB_STEP_SUMMARY           = "$TestDrive/summary"
+            CI_AZURE_PARTNER_ENABLED      = "true"
+            CI_AZURE_ENVIRONMENT_PIN      = ""
+            CI_AZURE_RG_PARTNER           = "fixture"
+            AZURE_SUBSCRIPTION_ID_MSDN    = $config.environments.msdn.subscriptionId
+            AZURE_SUBSCRIPTION_ID_PARTNER = $sub
+            AZURE_CLIENT_ID_PARTNER       = [guid]::NewGuid().ToString()
+            AZURE_CLIENT_ID_MSDN          = [guid]::NewGuid().ToString()
+            AZURE_TENANT_ID_PARTNER       = [guid]::NewGuid().ToString()
+            AZURE_TENANT_ID_MSDN          = [guid]::NewGuid().ToString()
+        }
+        $script:savedSettings = @{}
+        foreach ($key in $settings.Keys) {
+            $script:savedSettings[$key] = [Environment]::GetEnvironmentVariable($key)
+            [Environment]::SetEnvironmentVariable($key, $settings[$key])
+        }
+        $script:msdnCost = 125
+        $script:partnerCost = 139
+        Mock Connect-FleetReader { }
+        Mock Read-PreviousFleet { "dbatools-modern-msdn" }
+        Mock Read-FleetArm { @{ state = "Enabled" } }
+        Mock Read-FleetHours { @{} }
+        Mock Read-FleetCost {
+            $amount = $script:msdnCost
+            if ($ResourceGroup -eq "fixture" -and $Subscription -eq $env:AZURE_SUBSCRIPTION_ID_PARTNER) {
+                $amount = $script:partnerCost
+            }
+            if ($null -ne $amount) {
+                @{ Cost = $amount; Day = $Period.Today.ToString("yyyyMMdd"); Group = $ResourceGroup; Currency = "USD" }
+            }
+        }
+    }
+
+    AfterEach {
+        foreach ($key in $script:savedSettings.Keys) {
+            [Environment]::SetEnvironmentVariable($key, $script:savedSettings[$key])
+        }
+    }
+
+    It "publishes one partner label only after independent sign-ins" {
+        Invoke-FleetDecision
+        Get-Content $env:GITHUB_OUTPUT | Should -Be "label=dbatools-modern-partner"
+        Should -Invoke Connect-FleetReader -Times 1 -Exactly -ParameterFilter { $Tenant -eq $env:AZURE_TENANT_ID_PARTNER }
+        Should -Invoke Connect-FleetReader -Times 1 -Exactly -ParameterFilter { $Tenant -eq $env:AZURE_TENANT_ID_MSDN }
+    }
+
+    It "stays on MSDN below 125 without contacting the partner" {
+        $script:msdnCost = 124
+        Invoke-FleetDecision
+        Get-Content $env:GITHUB_OUTPUT | Should -Be "label=dbatools-modern-msdn"
+        Should -Invoke Connect-FleetReader -Times 1 -Exactly
+    }
+
+    It "uses sponsorship for <_>" -ForEach @("disabled", "limit", "empty bill", "wrong subscription") {
+        switch ($PSItem) {
+            "disabled" { $env:CI_AZURE_PARTNER_ENABLED = "" }
+            "limit" { $script:partnerCost = 140 }
+            "empty bill" { $script:partnerCost = $null }
+            "wrong subscription" { $env:AZURE_SUBSCRIPTION_ID_PARTNER = $env:AZURE_SUBSCRIPTION_ID_MSDN }
+        }
+        Invoke-FleetDecision
+        Get-Content $env:GITHUB_OUTPUT | Should -Be "label=dbatools-modern"
     }
 }

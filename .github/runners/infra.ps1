@@ -73,6 +73,10 @@ if (-not $PSBoundParameters.ContainsKey("GalleryResourceGroup")) {
 if (-not $PSBoundParameters.ContainsKey("BudgetAmount")) {
     $BudgetAmount = $fleetEnvironment.budgetUsd
 }
+if ($Environment -eq "partner" -and ($ResourceGroup -ne $fleetEnvironment.resourceGroup -or
+        $GalleryResourceGroup -ne $ResourceGroup -or $BudgetAmount -ne $fleetEnvironment.budgetUsd)) {
+    throw "Partner resources must share the configured group and budget"
+}
 $subscriptionId = $fleetEnvironment.subscriptionId
 if ($OutageAlert -and $SkipVmss) {
     throw "OutageAlert requires the scale set"
@@ -274,10 +278,14 @@ if (-not $roleExists) {
 Write-Host "== role assignments" -ForegroundColor Cyan
 $operator = Get-FleetOperatorRole -SubscriptionId $subscriptionId -Scope $rgScope
 $galleryScope = "/subscriptions/$subscriptionId/resourceGroups/$GalleryResourceGroup"
+$costScope = "/subscriptions/$subscriptionId"
+if ($Environment -eq "partner") {
+    $costScope = $rgScope
+}
 $assignments = @(
     @{ Role = $operator; Scope = $rgScope }
     @{ Role = "acdd72a7-3385-48ef-bd42-f606fba81ae7"; Scope = $galleryScope }
-    @{ Role = "72fafb9e-0641-4937-9268-a91bfd8191a3"; Scope = "/subscriptions/$subscriptionId" }
+    @{ Role = "72fafb9e-0641-4937-9268-a91bfd8191a3"; Scope = $costScope }
 )
 foreach ($assignment in $assignments) {
     $splatGrant = @{

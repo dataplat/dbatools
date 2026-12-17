@@ -27,7 +27,7 @@ function Get-HookId {
 
 try {
     $target = Get-FleetEnvironment -Name $Environment
-    if ($target.Name -ne "msdn" -or ($SecretOnly -and $Rotate)) {
+    if ($target.Name -notin @("msdn", "partner") -or ($SecretOnly -and $Rotate)) {
         throw "Invalid target"
     }
     $splatVault = @{

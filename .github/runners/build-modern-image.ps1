@@ -62,6 +62,9 @@ $ErrorActionPreference = "Stop"
 
 . "$PSScriptRoot/fleet-environment.ps1"
 $fleetEnvironment = Get-FleetEnvironment -Name $Environment
+if ($Environment -eq "partner") {
+    throw "Build elsewhere and import the image into the partner group. Scratch groups are outside its budget."
+}
 if (-not $PSBoundParameters.ContainsKey("Location")) {
     $Location = $fleetEnvironment.location
 }

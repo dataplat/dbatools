@@ -42,19 +42,20 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          PARTNER_ENABLED: ${{ vars.CI_AZURE_PARTNER_ENABLED }}
           REQUESTED_LABEL: ${{ inputs.runner_label }}
         run: |
           set -uo pipefail
           is_known() {
             case "$1" in
-              dbatools-modern|dbatools-modern-msdn) return 0 ;;
+              dbatools-modern|dbatools-modern-msdn|dbatools-modern-partner) return 0 ;;
               *) return 1 ;;
             esac
           }
           label="dbatools-modern"
           source="fallback: no decision"
           if [ -n "${REQUESTED_LABEL:-}" ]; then
-            if ! is_known "$REQUESTED_LABEL"; then
+            if ! is_known "$REQUESTED_LABEL" || [[ "$REQUESTED_LABEL" == dbatools-modern-partner ]]; then
               echo "::error::Unknown runner_label."
               exit 1
             fi
@@ -85,7 +86,11 @@ jobs:
                 decided=$(date -u -d "$stamp" +%s 2>/dev/null) || decided=""
               fi
               now=$(date -u +%s)
-              if is_known "$routed" && [[ "$decided" =~ ^[0-9]+$ ]] &&
+              if [[ "$routed" == dbatools-modern-partner && "${PARTNER_ENABLED:-}" != true ]]; then
+                source="fallback: partner disabled"
+              elif [[ "$routed" == dbatools-modern-partner && "$decided" =~ ^[0-9]+$ ]] && [ $((now - decided)) -gt 2100 ]; then
+                source="fallback: partner reading older than 35 minutes"
+              elif is_known "$routed" && [[ "$decided" =~ ^[0-9]+$ ]] &&
                 [ $((now - decided)) -ge 0 ] && [ $((now - decided)) -le 4500 ]; then
                 label="$routed"
                 source="check run $run"
@@ -99,6 +104,15 @@ jobs:
           echo "::notice::Azure runner fleet: $label ($source)"
           echo "runner-label=$label" >> "$GITHUB_OUTPUT"
 
+      - name: Load the partner spending policy
+        if: steps.fleet.outputs.runner-label == 'dbatools-modern-partner'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: development
+          path: partner-policy
+          persist-credentials: false
+          sparse-checkout: .github/runners
+
       - name: Resolve the Azure account for boot and cleanup
         id: azure
         shell: bash
@@ -107,6 +121,10 @@ jobs:
           PRIMARY_CLIENT: ${{ vars.AZURE_CLIENT_ID }}
           PRIMARY_TENANT: ${{ vars.AZURE_TENANT_ID }}
           PRIMARY_SUB: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          AZURE_CLIENT_ID_PARTNER: ${{ secrets.AZURE_CLIENT_ID_PARTNER }}
+          AZURE_TENANT_ID_PARTNER: ${{ secrets.AZURE_TENANT_ID_PARTNER }}
+          AZURE_SUBSCRIPTION_ID_PARTNER: ${{ secrets.AZURE_SUBSCRIPTION_ID_PARTNER }}
+          CI_AZURE_RG_PARTNER: ${{ secrets.CI_AZURE_RG_PARTNER }}
           MSDN_CLIENT: ${{ vars.AZURE_CLIENT_ID_MSDN }}
           MSDN_TENANT: ${{ vars.AZURE_TENANT_ID_MSDN }}
           MSDN_SUB: ${{ vars.AZURE_SUBSCRIPTION_ID_MSDN }}
@@ -115,7 +133,22 @@ jobs:
           client="$PRIMARY_CLIENT"
           tenant="$PRIMARY_TENANT"
           subscription="$PRIMARY_SUB"
-          if [[ "$LABEL" == dbatools-modern-msdn ]]; then
+          gallery=DBATOOLS-CI-IMAGES
+          if [[ "$LABEL" == dbatools-modern-partner ]]; then
+            digest=$(jq -er '.environments.partner.subscriptionId' partner-policy/.github/runners/azure-environments.json)
+            if [[ -n "$AZURE_CLIENT_ID_PARTNER" && -n "$AZURE_TENANT_ID_PARTNER" &&
+                  "$CI_AZURE_RG_PARTNER" =~ ^[a-zA-Z0-9_-]{1,90}$ &&
+                  "sha256:$(printf %s "${AZURE_SUBSCRIPTION_ID_PARTNER,,}" | sha256sum | cut -d' ' -f1)" == "$digest" ]]; then
+              client="$AZURE_CLIENT_ID_PARTNER"
+              tenant="$AZURE_TENANT_ID_PARTNER"
+              subscription="$AZURE_SUBSCRIPTION_ID_PARTNER"
+              gallery="$CI_AZURE_RG_PARTNER"
+              echo "partner=true" >> "$GITHUB_OUTPUT"
+              echo "RG=$gallery" >> "$GITHUB_ENV"
+            else
+              echo "::warning::Incomplete partner account, using sponsorship"
+            fi
+          elif [[ "$LABEL" == dbatools-modern-msdn ]]; then
             if [[ -n "$MSDN_CLIENT" && -n "$MSDN_TENANT" && -n "$MSDN_SUB" ]]; then
               client="$MSDN_CLIENT"
               tenant="$MSDN_TENANT"
@@ -132,7 +165,7 @@ jobs:
             echo "AZ_CLIENT_ID=$client"
             echo "AZ_TENANT_ID=$tenant"
             echo "AZ_SUBSCRIPTION_ID=$subscription"
-            echo "LEGACY_IMAGE=/subscriptions/$subscription/resourceGroups/DBATOOLS-CI-IMAGES/providers/Microsoft.Compute/galleries/dbatoolsGallery/images/dbatools-golden-image/versions/1.0.0"
+            echo "LEGACY_IMAGE=/subscriptions/$subscription/resourceGroups/$gallery/providers/Microsoft.Compute/galleries/dbatoolsGallery/images/dbatools-golden-image/versions/1.0.0"
           } >> "$GITHUB_ENV"
           echo "resolved=true" >> "$GITHUB_OUTPUT"
 
@@ -142,6 +175,22 @@ jobs:
           client-id: ${{ env.AZ_CLIENT_ID }}
           tenant-id: ${{ env.AZ_TENANT_ID }}
           subscription-id: ${{ env.AZ_SUBSCRIPTION_ID }}
+
+      - name: Recheck partner costs before creating a standalone VM
+        if: steps.azure.outputs.partner == 'true'
+        shell: pwsh
+        run: |
+          . ./partner-policy/.github/runners/Get-AzureEnvironmentChoice.ps1
+          $token = az account get-access-token --subscription $env:AZ_SUBSCRIPTION_ID --query accessToken -o tsv
+          if ($LASTEXITCODE -ne 0) { throw "Cannot read partner costs" }
+          Protect-FleetToken -Value $token
+          $script:readerHeaders = @{ Authorization = "Bearer $token" }
+          $splatCheck = @{
+              Subscription  = $env:AZ_SUBSCRIPTION_ID
+              ResourceGroup = $env:RG
+              Additional    = 1
+          }
+          if (-not (Test-PartnerSpend @splatCheck)) { throw "Partner spending check failed" }
 
       - name: Boot legacy VM and run smoke
         timeout-minutes: 30

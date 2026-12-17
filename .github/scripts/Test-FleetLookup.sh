@@ -63,7 +63,7 @@ check() { # case name, expected exit code, expected label, expected text in the 
     out="$work/output"
     : > "$out"
     env -i PATH="$work/fake:$PATH" GITHUB_REPOSITORY=dataplat/dbatools GITHUB_OUTPUT="$out" \
-        RUNS="$work/runs.json" JOBS="$work/jobs.json" REQUESTED_LABEL="${REQ:-}" GH_FAIL="${GH_FAIL:-}" \
+        PARTNER_ENABLED="${ENABLED:-}" RUNS="$work/runs.json" JOBS="$work/jobs.json" REQUESTED_LABEL="${REQ:-}" GH_FAIL="${GH_FAIL:-}" \
         bash "$work/lookup.sh" > "$work/stdout" 2>&1
     rc=$?
     got="$(cat "$out")"
@@ -80,6 +80,12 @@ msdn="runner-label=dbatools-modern-msdn"
 
 runs; jobs "route dbatools-modern-msdn" 600
 check "fresh msdn decision" 0 "$msdn" "check run 777"
+runs; jobs "route dbatools-modern-partner" 600
+check "partner disabled" 0 "$sponsorship" "fallback"
+ENABLED=true check "fresh partner decision" 0 "runner-label=dbatools-modern-partner" "check run 777"
+runs; jobs "route dbatools-modern-partner" 2200
+ENABLED=true check "expired partner decision" 0 "$sponsorship" "fallback"
+ENABLED=true REQ=dbatools-modern-partner check "no direct partner dispatch" 1 "" "Unknown runner_label"
 runs; jobs "route dbatools-modern" 600
 check "fresh sponsorship decision" 0 "$sponsorship" "check run 777"
 runs; jobs "route dbatools-modern-msdn" 4600
