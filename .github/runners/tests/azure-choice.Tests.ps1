@@ -393,6 +393,7 @@ Describe "Scheduled fleet decision" -Tag UnitTests {
             GITHUB_OUTPUT                 = "$TestDrive/$sub-decision"
             GITHUB_STEP_SUMMARY           = "$TestDrive/summary"
             CI_AZURE_PARTNER_ENABLED      = "true"
+            CI_AZURE_PARTNER_FIRST_UNTIL  = ""
             CI_AZURE_ENVIRONMENT_PIN      = ""
             CI_AZURE_RG_PARTNER           = "fixture"
             AZURE_SUBSCRIPTION_ID_MSDN    = $config.environments.msdn.subscriptionId
@@ -443,6 +444,58 @@ Describe "Scheduled fleet decision" -Tag UnitTests {
         Invoke-FleetDecision
         Get-Content $env:GITHUB_OUTPUT | Should -Be "label=dbatools-modern-msdn"
         Should -Invoke Connect-FleetReader -Times 1 -Exactly
+    }
+
+    It "tries the partner first during a temporary preference without reading MSDN" {
+        $env:CI_AZURE_PARTNER_FIRST_UNTIL = [datetime]::UtcNow.AddHours(1).ToString("yyyy-MM-ddTHH:mm:ssZ")
+        $script:msdnCost = 25
+        Invoke-FleetDecision
+        Get-Content $env:GITHUB_OUTPUT | Should -Be "label=dbatools-modern-partner"
+        Should -Invoke Connect-FleetReader -Times 1 -Exactly
+        Should -Invoke Connect-FleetReader -Times 1 -Exactly -ParameterFilter { $Tenant -eq $env:AZURE_TENANT_ID_PARTNER }
+    }
+
+    It "retains MSDN priority for <_> preferences" -ForEach @("expired", "invalid", "disabled", "pinned") {
+        $env:CI_AZURE_PARTNER_FIRST_UNTIL = [datetime]::UtcNow.AddHours(1).ToString("yyyy-MM-ddTHH:mm:ssZ")
+        $script:msdnCost = 25
+        $expected = "dbatools-modern-msdn"
+        switch ($PSItem) {
+            "expired" { $env:CI_AZURE_PARTNER_FIRST_UNTIL = "2020-01-01T00:00:00Z" }
+            "invalid" { $env:CI_AZURE_PARTNER_FIRST_UNTIL = "2099-12-01" }
+            "disabled" { $env:CI_AZURE_PARTNER_ENABLED = "" }
+            "pinned" {
+                $env:CI_AZURE_ENVIRONMENT_PIN = "sponsorship"
+                $expected = "dbatools-modern"
+            }
+        }
+        Invoke-FleetDecision
+        Get-Content $env:GITHUB_OUTPUT | Should -Be "label=$expected"
+        Should -Invoke Connect-FleetReader -Times 0 -Exactly -ParameterFilter { $Tenant -eq $env:AZURE_TENANT_ID_PARTNER }
+    }
+
+    It "checks MSDN if the preferred partner has <_>" -ForEach @("empty bill", "missing budget", "wrong subscription", "hit limit", "unreported compute") {
+        $env:CI_AZURE_PARTNER_FIRST_UNTIL = [datetime]::UtcNow.AddHours(1).ToString("yyyy-MM-ddTHH:mm:ssZ")
+        $script:msdnCost = 25
+        switch ($PSItem) {
+            "empty bill" { $script:partnerCost = $null }
+            "missing budget" { Mock Read-PartnerBudget { throw "missing" } }
+            "wrong subscription" { $env:AZURE_SUBSCRIPTION_ID_PARTNER = $env:AZURE_SUBSCRIPTION_ID_MSDN }
+            "hit limit" { $script:partnerCost = 140 }
+            "unreported compute" {
+                Mock Read-FleetHours { @{ ($Period.Today.ToString("yyyyMMdd")) = 3 } } -ParameterFilter { $ResourceGroup -eq "fixture" }
+            }
+        }
+        Invoke-FleetDecision
+        Get-Content $env:GITHUB_OUTPUT | Should -Be "label=dbatools-modern-msdn"
+        Should -Invoke Connect-FleetReader -Times 1 -Exactly -ParameterFilter { $Tenant -eq $env:AZURE_TENANT_ID_MSDN }
+    }
+
+    It "uses sponsorship when both fleets reach their limits during the preference" {
+        $env:CI_AZURE_PARTNER_FIRST_UNTIL = [datetime]::UtcNow.AddHours(1).ToString("yyyy-MM-ddTHH:mm:ssZ")
+        $script:partnerCost = 140
+        Invoke-FleetDecision
+        Get-Content $env:GITHUB_OUTPUT | Should -Be "label=dbatools-modern"
+        Should -Invoke Connect-FleetReader -Times 2 -Exactly
     }
 
     It "uses sponsorship for <_>" -ForEach @("disabled", "limit", "empty bill", "missing budget", "wrong subscription", "unreadable subscription state") {

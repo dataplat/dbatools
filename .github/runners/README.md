@@ -34,7 +34,7 @@ six-hour schedule and no hard cap.
 
 ### Routing after the workflow rollout
 
-Every 30 minutes the environment workflow checks MSDN first. Its subscription
+Every 30 minutes the environment workflow normally checks MSDN first. Its subscription
 period starts on the 21st UTC. At $125 projected spend it tries the partner
 group if enabled, otherwise it selects sponsorship. It returns to MSDN below
 $110. The partner uses UTC calendar months and switches to sponsorship at
@@ -42,6 +42,20 @@ $140 projected spend. After sponsorship it waits for a projection below $125
 or a new month. Missing readings, disabled subscriptions and unexpected
 currencies send new jobs to sponsorship. The two thresholds total $265 when
 both periods line up. Each resets independently.
+
+For a temporary partner-first trial, set `CI_AZURE_PARTNER_ENABLED` to `true`,
+leave `CI_AZURE_ENVIRONMENT_PIN` empty and set the repository variable
+`CI_AZURE_PARTNER_FIRST_UNTIL` to a UTC timestamp in `yyyy-MM-ddTHH:mm:ssZ`
+format. The chooser then tries the partner, MSDN and sponsorship in that
+order. It skips the partner if the budget, billing, identity or VM checks
+fail or the spending limit is reached. The controller still checks costs
+before scaling. A missing, invalid or expired timestamp restores the normal
+order on the next decision. Existing jobs keep their selected fleet.
+
+After merging the workflow into `development`, dispatch the chooser and
+confirm a successful `route dbatools-modern-partner` before merging a test PR.
+Merging the chooser itself does not publish a new route. To end the trial
+early, delete the timestamp and dispatch the chooser again.
 
 ### Partner rollout is blocked pending spending protection
 
@@ -92,8 +106,8 @@ Before considering activation, verify all of the following with the subscription
    `AZURE_TENANT_ID_PARTNER`, `AZURE_SUBSCRIPTION_ID_PARTNER` and
    `CI_AZURE_RG_PARTNER`. Use the federated Actions identity to verify that ARM
    subscription GET returns `Enabled`, and that group cost, budget and VM-change
-   queries succeed. New jobs go to sponsorship until the first charges of the
-   month appear.
+   queries succeed. The partner stays ineligible until the first charges of
+   the month appear.
 5. Only after resolving the spending requirement, set `CI_AZURE_PARTNER_ENABLED`
    to `true` and dispatch the chooser. Direct partner dispatch and pins are
    unsupported. To withdraw, remove the switch and publish a fresh decision.

@@ -37,6 +37,7 @@ jobs:
           AZURE_SUBSCRIPTION_ID_PARTNER: ${{ secrets.AZURE_SUBSCRIPTION_ID_PARTNER }}
           CI_AZURE_RG_PARTNER: ${{ secrets.CI_AZURE_RG_PARTNER }}
           CI_AZURE_PARTNER_ENABLED: ${{ vars.CI_AZURE_PARTNER_ENABLED }}
+          CI_AZURE_PARTNER_FIRST_UNTIL: ${{ vars.CI_AZURE_PARTNER_FIRST_UNTIL }}
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: ./.github/runners/Get-AzureEnvironmentChoice.ps1

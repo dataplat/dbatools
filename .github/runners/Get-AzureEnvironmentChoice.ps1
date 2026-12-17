@@ -615,16 +615,42 @@ function Invoke-FleetDecision {
         Name    = "msdn"
         Now     = [datetimeoffset]::UtcNow
     }
-    $choice = Get-FleetAssessment @splatAssessment
-    $label = $choice.Label
-    if ($env:CI_AZURE_PARTNER_ENABLED -ceq "true" -and -not $env:CI_AZURE_ENVIRONMENT_PIN -and
-        $choice.Rule -in @("Spend limit", "Waiting to return")) {
+    $order = @("msdn")
+    if ($env:CI_AZURE_PARTNER_ENABLED -ceq "true" -and -not $env:CI_AZURE_ENVIRONMENT_PIN) {
+        $until = [datetimeoffset]::MinValue
+        $valid = [datetimeoffset]::TryParseExact(
+            $env:CI_AZURE_PARTNER_FIRST_UNTIL, "yyyy-MM-ddTHH:mm:ssZ",
+            [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$until
+        )
+        if ($valid -and $until -gt $splatAssessment.Now) {
+            $order = @("partner", "msdn")
+        } else {
+            $order = @("msdn", "partner")
+        }
+    }
+
+    $label = $entries.sponsorship.runnerLabel
+    foreach ($name in $order) {
+        $splatAssessment.Name = $name
+        if ($name -eq "msdn") {
+            $choice = Get-FleetAssessment @splatAssessment
+            # Only a verified spending decision can hand off from MSDN to the partner.
+            if ($choice.Rule -notin @("Spend limit", "Waiting to return")) {
+                $label = $choice.Label
+                break
+            }
+            continue
+        }
         try {
             $entries.partner = Get-FleetEnvironment -Name partner
-            $splatAssessment.Name = "partner"
-            $label = (Get-FleetAssessment @splatAssessment).Label
+            $choice = Get-FleetAssessment @splatAssessment
         } catch {
-            Write-Warning "Partner configuration or assessment failed. Using sponsorship."
+            Write-Warning "Partner configuration or assessment failed. Skipping partner."
+            continue
+        }
+        if ($choice.Label -eq $entries.partner.runnerLabel) {
+            $label = $choice.Label
+            break
         }
     }
     "label=$label" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
