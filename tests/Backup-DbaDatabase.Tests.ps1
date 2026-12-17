@@ -853,6 +853,15 @@ Describe $CommandName -Tag IntegrationTests {
             @($results).Count | Should -Be 1
             $results.Database | Should -BeExactly "msdb"
         }
+
+        It "Does not back up tempdb when it was looked up in another case" {
+            # SMO keeps the spelling of the lookup, so this is tempdb with the name TEMPDB.
+            $tempDbOtherCase = (Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy1).Databases["TEMPDB"]
+            $tempDbOtherCase.Name | Should -BeExactly "TEMPDB"
+            $results = $tempDbOtherCase | Backup-DbaDatabase -FilePath NUL -WarningAction SilentlyContinue
+            $results | Should -BeNullOrEmpty
+            @($WarnVar | Where-Object { "$PSItem" -like "*Backing up tempdb not supported*" }) | Should -HaveCount 1
+        }
     }
 
     Context "When -Database matches no database and -ExcludeDatabase is given as well" {

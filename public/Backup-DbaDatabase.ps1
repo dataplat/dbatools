@@ -717,8 +717,10 @@ function Backup-DbaDatabase {
                     $Path = (Get-DbaDefaultPath -SqlInstance $server).Backup
                 }
 
-                # tempdb is always spelled in lower case. On a case sensitive server a user database can be named TempDB.
-                if ($dbName -ceq "tempdb") {
+                # The name is compared as the server compares it. On a case sensitive server a user database can be named TempDB.
+                # On any other server TempDB is tempdb, and a database that the caller looked up by name keeps the spelling of the
+                # caller: $server.Databases["TEMPDB"] is tempdb with the name TEMPDB.
+                if ($server.GetStringComparer().Compare($dbName, "tempdb") -eq 0) {
                     Stop-Function -Message "Backing up tempdb not supported" -Continue
                 }
 

@@ -124,9 +124,24 @@ function Remove-DbaDatabase {
         }
 
         # Excludes system databases as these cannot be deleted
-        # Their names are always in lower case. On a case sensitive server a user database can be named MSDB.
+        # The names are compared as the server of each database compares them. On a case sensitive server a user database
+        # can be named MSDB. On any other server MSDB is msdb, and a database that the caller looked up by name keeps the
+        # spelling of the caller: $server.Databases["MSDB"] is msdb with the name MSDB.
         $system_dbs = @( "master", "model", "tempdb", "resource", "msdb" )
-        $InputObject = $InputObject | Where-Object { $_.Name -cnotin $system_dbs }
+        $InputObject = foreach ($inputDb in $InputObject) {
+            # A database whose server cannot say how it compares names is not removed, as it could be a system database.
+            try {
+                $systemDbComparer = $inputDb.Parent.GetStringComparer()
+            } catch {
+                Stop-Function -Message "Could not read how $($inputDb.Parent) compares names, so database $inputDb is not removed" -ErrorRecord $_ -Target $inputDb -Continue
+            }
+            $systemDbName = $system_dbs | Where-Object { $systemDbComparer.Compare($inputDb.Name, $PSItem) -eq 0 }
+            if ($systemDbName) {
+                Write-Message -Level Verbose -Message "Database $inputDb on $($inputDb.Parent) is the system database $systemDbName, which cannot be removed"
+            } else {
+                $inputDb
+            }
+        }
 
         foreach ($db in $InputObject) {
             $server = $db.Parent

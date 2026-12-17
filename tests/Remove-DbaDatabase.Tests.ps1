@@ -642,6 +642,17 @@ Describe $CommandName -Tag IntegrationTests {
             $result.Status | Should -Be "Dropped"
             (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "SELECT name FROM sys.databases").name | Should -Not -Contain $ciNumericDbName
         }
+
+        It "Leaves msdb out when it was looked up in another case" {
+            # SMO keeps the spelling of the lookup, so this is msdb with the name MSDB.
+            $msdbOtherCase = (Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle).Databases["MSDB"]
+            $msdbOtherCase.Name | Should -BeExactly "MSDB"
+            # -WhatIf, so that msdb stays as it is also when the command takes it for a user database. Then it would only ask
+            # whether to drop it, and that question goes to the host, where the test cannot read it.
+            $verboseRecords = $msdbOtherCase | Remove-DbaDatabase -WhatIf -Verbose 4>&1
+            @($verboseRecords | Where-Object { "$PSItem" -like "*is the system database msdb, which cannot be removed*" }) | Should -HaveCount 1
+            $WarnVar | Should -BeNullOrEmpty
+        }
     }
 
     Context "When databases differ only in case on a case sensitive instance" -Skip:(-not $hasCaseSensitive) {
