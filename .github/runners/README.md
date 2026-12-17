@@ -36,7 +36,8 @@ six-hour schedule and no hard cap.
 
 CI checks the fleet once per build after test planning and cache lookup.
 Skipped builds, empty matrices and cache hits never request a spending
-check. The nightly PS3 smoke test uses the same lookup. An explicit MSDN or
+check. The weekly PS3 smoke test (Sunday at 03:00 UTC or manual dispatch)
+uses the same lookup. An explicit MSDN or
 sponsorship dispatch uses that fleet immediately.
 
 The shared `ci-azure-fleet.yml` job reuses a successful decision for up to
@@ -82,7 +83,8 @@ Azure [spending limits](https://learn.microsoft.com/azure/cost-management-billin
 follow eligible subscription credits. A [resource group budget](https://learn.microsoft.com/azure/cost-management-billing/costs/tutorial-acm-create-budgets)
 only sends alerts. The partner Azure Function independently refuses VMSS growth
 at $140 projected spend, if the projection plus five hours per live and requested VM would
-reach $150, or when it cannot read a complete USD bill. The nightly PS3 smoke
+reach $150, or when the cost request fails or returns invalid data.
+The weekly PS3 smoke
 VM uses the MSDN or sponsorship fleet. Partner decisions expire after 35
 minutes, so delayed checks can temporarily send jobs to sponsorship. A refused
 scale-out can strand queued work. Withdraw the route and re-run all jobs if needed.
@@ -92,6 +94,23 @@ The $10 margin cannot guarantee a cap. The partner projection adds recent VM
 time at $0.45 per VM-hour to all reported group charges. This can temporarily
 count posted compute twice while protecting the estimate from other group
 charges arriving before compute. Validate the rate against North Europe pricing.
+
+During the initial trial, a successful cost query with zero rows can use
+VM time alone. Both the chooser and controller verify the active USD budget,
+all four alert thresholds, zero budget spend and the first smoke VM's creation
+and deletion in Resource Graph. The history window covers the entire trial.
+The projection includes $10 for supporting services and five hours for at
+least five VMs ($11.25 for five at $0.45 per VM-hour). The total must stay below $140.
+The chooser stops publishing estimates at 19:00 UTC on December 19, 2026.
+The controller stops accepting them at 20:00 UTC so cached choices can drain.
+Changing the priority date cannot extend this exception. A current bill
+restores the normal calculation. A failed or malformed query blocks the fleet.
+
+Microsoft [lists Azure Sponsorship as unsupported for Cost Management](https://learn.microsoft.com/azure/cost-management-billing/costs/understand-cost-mgt-data).
+Even with an active budget and Cost Management Reader access, check that
+charges actually appear before relying on alerts. The chooser reports the
+read status and whether it used a temporary VM estimate without printing
+group names or costs.
 
 Before considering activation, verify all of the following with the subscription owner.
 
@@ -186,7 +205,7 @@ commits in the `fleets:` traces before treating a deprecation issue as resolved.
 |---|---|
 | Runner labels | Base `dbatools-modern` plus exactly one pool label: `dbatools-pool-potatoqualitee`, `dbatools-pool-andreasjordan`, `dbatools-pool-niphlod`, or `dbatools-pool-community` |
 | Golden image | `dbatoolsGallery/dbatools-modern-image` — Server 2022, SQL 2017/2019/2022 Developer (instances `SQL2017/SQL2019/SQL2022`, ports 14334/14335/14336, Manual start, mixed auth sa=AppVeyor convention) |
-| Legacy image | `dbatoolsGallery/dbatools-golden-image` v1.0.0 — Server 2012, PS 3.0, SQL 2008R2/2012/2014/2016/2017 (used by nightly `ps3-smoke.yml`, runnerless); v2.0.0 adds WMF 5.1 (PS 5.1) for a future legacy runner pool |
+| Legacy image | `dbatoolsGallery/dbatools-golden-image` v1.0.0 — Server 2012, PS 3.0, SQL 2008R2/2012/2014/2016/2017 (used by weekly `ps3-smoke.yml`, runnerless); v2.0.0 adds WMF 5.1 (PS 5.1) for a future legacy runner pool |
 | Runner version | `$runnerVersion` and `$runnerSha256` in `bootstrap-runner.ps1`, installed at boot because `--disableupdate` stops the runner from updating itself; `image-scripts/step1-tools.ps1` stages the same pair in the image (a test fails when they differ). GitHub refuses a version once its deprecation date passes, so the controller's daily `RunnerVersionCheck` reads that schedule and opens a "CI runner deprecation" issue with the next version and hash as soon as GitHub sets a date. Bump both files, deploy the controller, then rebuild the image |
 | Runner execution | **Windows service as LocalSystem** (`config.cmd --runasservice --windowslogonaccount "NT AUTHORITY\SYSTEM"`). BITS works because LocalSystem is always logged on; no autologon, no plaintext password in the registry, no logon task, no second boot — the service starts during bootstrap and the VM takes its job on its first boot |
 | Instance parity knobs | firewall off, `LocalAccountTokenFilterPolicy=1`, `@@SERVERNAME` repaired per job (all NSG-shielded) |

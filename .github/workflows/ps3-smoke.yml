@@ -1,4 +1,4 @@
-# Nightly PowerShell 3.0 coverage, runnerless: boots a throwaway VM from the legacy
+# Weekly PowerShell 3.0 coverage, runnerless: boots a throwaway VM from the legacy
 # Server 2012 golden image (native PS 3.0, five SQL instances), drives
 # tests/ps3-smoke.ps1 through the Azure guest agent, and deletes the VM. No GitHub
 # runner is ever installed on the 2012 box for this -- the ubuntu job IS the runner.
@@ -9,7 +9,7 @@ name: ps3-smoke
 
 on:
   schedule:
-    - cron: "0 3 * * *"
+    - cron: "0 3 * * 0" # Sunday at 03:00 UTC
   workflow_dispatch:
     inputs:
       runner_label:

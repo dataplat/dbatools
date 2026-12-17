@@ -14,6 +14,7 @@ function Get-FleetPeriod {
         $window = $first
     }
     @{
+        Now     = $Now
         Start   = $first
         Today   = $today
         Window  = $window
@@ -127,6 +128,7 @@ function Get-FleetChoice {
         UnreportedFleet  = [decimal]0
         UnreportedOther  = [decimal]0
         Projected        = [decimal]0
+        EstimateOnly     = $false
         Limit            = $policy.limitUsd
         Previous         = $Readings.Previous
     }
@@ -136,12 +138,14 @@ function Get-FleetChoice {
     }
     $fleet = @{}
     $other = @{}
+    $currentBill = $false
     foreach ($row in $Readings.Cost) {
         if ($row.Currency -cne "USD" -or $null -eq $row.Cost -or $row.Day -notmatch "^[0-9]{8}$") {
             return $result
         }
         $day = [string]$row.Day
         if ($day -ge $Period.Start.ToString("yyyyMMdd")) {
+            $currentBill = $true
             $result.Reported += [decimal]$row.Cost
         }
         if ($row.Group -eq $Environments.$Name.resourceGroup) {
@@ -149,6 +153,23 @@ function Get-FleetChoice {
         } else {
             $other[$day] = [decimal]$other[$day] + $row.Cost
         }
+    }
+    if ($Name -eq "partner" -and -not $currentBill) {
+        # One initial trial only. The entire lifetime of this new fleet must
+        # fit in the VM history window. Neither a new month nor a preference
+        # extension can reopen it. Leave an hour for cached decisions to drain.
+        $deadline = [datetimeoffset]"2026-12-19T20:00:00Z"
+        if ($Readings.ForRouting) {
+            $deadline = $deadline.AddHours(-1)
+        }
+        if ($Period.Now -lt [datetimeoffset]"2026-12-17T22:07:38Z" -or $Period.Now -ge $deadline -or
+            $Period.Window -gt [datetime]::new(2026, 12, 17, 0, 0, 0, [datetimekind]::Utc) -or
+            $Readings.Cost.Count -ne 0 -or $Readings.BudgetSpend -isnot [decimal] -or $Readings.BudgetSpend -ne 0 -or
+            -not $Readings.TrialHistory -or $Readings.Hours["20261217"] -lt 0.06) {
+            return $result
+        }
+        $result.EstimateOnly = $true
+        $result.UnreportedOther = 10d
     }
     $typical = [decimal]0
     foreach ($offset in 1..7) {
@@ -167,6 +188,14 @@ function Get-FleetChoice {
         $result.UnreportedOther += [math]::Max([decimal]0, $typical - [decimal]$other[$day])
     }
     $result.Projected = $result.Reported + $result.UnreportedFleet + $result.UnreportedOther
+    if ($result.EstimateOnly) {
+        # Hold enough for a full five-VM pool through the next cleanup after
+        # its hard cap, even when the chooser has not seen the job count yet.
+        $entry = $Environments.partner
+        $pool = [math]::Max(5, [int][math]::Ceiling($entry.quotaCeilingCores / 4))
+        $machines = [math]::Max($pool, [int]$Readings.RequestedCapacity)
+        $result.Projected += $machines * ($entry.janitor.hardCapHours + $entry.janitor.intervalHours) * [decimal]$policy.usdPerVmHour
+    }
     if ($Name -eq "msdn" -and $Pin -cin @("sponsorship", "msdn")) {
         $result.Rule = "Pinned"
         $result.Label = $Environments.$Pin.runnerLabel
@@ -351,7 +380,7 @@ function Read-FleetGraph {
 }
 
 function Read-FleetHours {
-    param([string]$Subscription, $Period, [string]$ResourceGroup, [ref]$LiveCount)
+    param([string]$Subscription, $Period, [string]$ResourceGroup, [ref]$LiveCount, [ref]$TrialHistory)
     if ($ResourceGroup -notmatch "^[a-z0-9._-]+$") {
         throw "Unexpected fleet resource group"
     }
@@ -381,6 +410,17 @@ resources
     if ($LiveCount) {
         $LiveCount.Value = $splatHours.Inventory.Count
     }
+    if ($TrialHistory) {
+        # Confirm Resource Graph can still see both ends of the first smoke
+        # VM's lifetime. Empty or filtered history must never mean free usage.
+        $created = @($splatHours.Events | Where-Object {
+            $PSItem.change -eq "Create" -and [datetimeoffset]$PSItem.ts -eq [datetimeoffset]"2026-12-17T22:03:46.256Z"
+        })
+        $deleted = @($splatHours.Events | Where-Object {
+            $PSItem.change -eq "Delete" -and [datetimeoffset]$PSItem.ts -eq [datetimeoffset]"2026-12-17T22:07:38.319Z"
+        })
+        $TrialHistory.Value = $created.Count -eq 1 -and $deleted.Count -eq 1 -and $created[0].id -eq $deleted[0].id
+    }
     Get-FleetVmHours @splatHours
 }
 
@@ -408,7 +448,13 @@ function Read-PartnerBudget {
     param([string]$Subscription, $Entry)
     $scope = "https://management.azure.com/subscriptions/$Subscription/resourceGroups/$($Entry.resourceGroup)"
     $uri = "$scope/providers/Microsoft.Consumption/budgets/dbatools-ci-spending-alerts?api-version=2024-08-01"
-    Assert-PartnerBudget -Budget (Read-FleetArm -Uri $uri).properties -Amount $Entry.budgetUsd
+    $budget = (Read-FleetArm -Uri $uri).properties
+    Assert-PartnerBudget -Budget $budget -Amount $Entry.budgetUsd
+    $spend = $budget.currentSpend.amount
+    if ($spend -isnot [long] -and $spend -isnot [int] -and $spend -isnot [double] -and $spend -isnot [decimal]) {
+        throw "Missing or invalid partner budget spend"
+    }
+    [decimal]$spend
 }
 
 function Test-PartnerSpend {
@@ -419,7 +465,7 @@ function Test-PartnerSpend {
         return $false
     }
     $entry.resourceGroup = $ResourceGroup
-    Read-PartnerBudget -Subscription $Subscription -Entry $entry
+    $budgetSpend = Read-PartnerBudget -Subscription $Subscription -Entry $entry
     $period = Get-FleetPeriod -Now ([datetimeoffset]::UtcNow) -StartDay $entry.spendLimit.billingPeriodStartDay
     $splatRead = @{
         Subscription  = $Subscription
@@ -427,27 +473,34 @@ function Test-PartnerSpend {
         Period        = $period
     }
     $charges = @(Read-FleetCost @splatRead)
-    if (-not ($charges | Where-Object { $PSItem.Day -ge $period.Start.ToString("yyyyMMdd") })) {
-        return $false
-    }
     $live = 0
+    $trialHistory = $false
     $splatRead.LiveCount = [ref]$live
+    $splatRead.TrialHistory = [ref]$trialHistory
+    $vmHours = Read-FleetHours @splatRead
+    $machines = [math]::Max($MinimumExisting, $live) + $Additional
     $splatChoice = @{
         Name         = "partner"
         Environments = $entries
         Period       = $period
         Readings     = @{
-            SignedIn = $true
-            State    = "Enabled"
-            Previous = $entry.runnerLabel
-            Cost     = $charges
-            Hours    = Read-FleetHours @splatRead
+            SignedIn          = $true
+            State             = "Enabled"
+            Previous          = $entry.runnerLabel
+            Cost              = $charges
+            Hours             = $vmHours
+            BudgetSpend       = $budgetSpend
+            TrialHistory      = $trialHistory
+            RequestedCapacity = $machines
         }
     }
     $choice = Get-FleetChoice @splatChoice
+    if ($choice.EstimateOnly) {
+        # The projection already includes the full reservation against $140.
+        return $choice.Label -eq $entry.runnerLabel
+    }
     # Reserve one extra janitor interval in case the cap falls between passes.
     $hours = $entry.janitor.hardCapHours + $entry.janitor.intervalHours
-    $machines = [math]::Max($MinimumExisting, $live) + $Additional
     $reserve = $machines * $hours * [decimal]$entry.spendLimit.usdPerVmHour
     return $choice.Label -eq $entry.runnerLabel -and ($choice.Projected + $reserve) -lt $entry.budgetUsd
 }
@@ -521,7 +574,8 @@ function Get-FleetAssessment {
         }
         Connect-FleetReader -Tenant $tenant -Client $client
         if ($costGroup) {
-            Read-PartnerBudget -Subscription $subscription -Entry $entry
+            $readings.BudgetSpend = Read-PartnerBudget -Subscription $subscription -Entry $entry
+            $readings.ForRouting = $true
         }
         $status.SignedIn = "ok"
         $readings.SignedIn = $true
@@ -535,6 +589,10 @@ function Get-FleetAssessment {
             Subscription  = $subscription
             Period        = $period
             ResourceGroup = $entry.resourceGroup
+        }
+        $trialHistory = $false
+        if ($costGroup) {
+            $splatGraphRead.TrialHistory = [ref]$trialHistory
         }
         $splatCost = @{
             Subscription  = $subscription
@@ -550,9 +608,6 @@ function Get-FleetAssessment {
             try {
                 if ($reader -eq "Cost") {
                     $readings.Cost = @(& $readers.Cost)
-                    if ($costGroup -and -not ($readings.Cost | Where-Object { $PSItem.Day -ge $period.Start.ToString("yyyyMMdd") })) {
-                        throw "No current partner billing data"
-                    }
                 } else {
                     $readings[$reader] = & $readers[$reader]
                 }
@@ -562,6 +617,7 @@ function Get-FleetAssessment {
                 $status[$reader] = "failed"
             }
         }
+        $readings.TrialHistory = $trialHistory
         if ($readings.State -ne "Enabled") {
             $status.State = "disabled or unknown"
         }
@@ -580,6 +636,14 @@ function Get-FleetAssessment {
         Pin          = $env:CI_AZURE_ENVIRONMENT_PIN
     }
     $choice = Get-FleetChoice @splatDecision
+    if ($costGroup) {
+        if ($choice.EstimateOnly) {
+            $status.Cost = "Temporary VM estimate"
+        } elseif ($status.Cost -eq "ok" -and $readings.Cost.Count -eq 0) {
+            $status.Cost = "Empty bill"
+        }
+        Write-Host "Partner checks - budget and sign-in $($status.SignedIn), subscription $($status.State), billing $($status.Cost), VM history $($status.Hours), previous route $($status.Previous)"
+    }
     $summary = @(
         "## Azure fleet decision for $Name"
         "Billing period from $($period.Start.ToString("yyyy-MM-dd")) UTC through $($period.Start.AddMonths(1).AddDays(-1).ToString("yyyy-MM-dd"))"

@@ -13,6 +13,9 @@ def workflow(name):
 
 chooser = workflow("ci-azure-environment")
 assert set(chooser[True]) == {"workflow_dispatch"}
+smoke = workflow("ps3-smoke")[True]
+assert set(smoke) == {"schedule", "workflow_dispatch"}
+assert smoke["schedule"] == [{"cron": "0 3 * * 0"}]
 shared = workflow("ci-azure-fleet")
 assert set(shared[True]) == {"workflow_call"}
 assert shared[True]["workflow_call"]["inputs"]["allow_partner"]["default"] is False
