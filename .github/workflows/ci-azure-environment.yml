@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       label: ${{ steps.choose.outputs.label }}
+      estimate-expires-at: ${{ steps.choose.outputs.estimate-expires-at }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,4 +47,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - run: echo "Route published in this job's name."
+      - name: Publish the selected route
+        env:
+          ESTIMATE_EXPIRES_AT: ${{ needs.decide.outputs.estimate-expires-at }}
+        shell: bash
+        run: |
+          if [[ -n "$ESTIMATE_EXPIRES_AT" ]]; then
+            expires=$(date -u -d "$ESTIMATE_EXPIRES_AT" +%s)
+            now=$(date -u +%s)
+            if (( now >= expires )); then
+              echo "::error::The estimate-only route expired before publication."
+              exit 1
+            fi
+          fi
+          echo "Route published in this job's name."

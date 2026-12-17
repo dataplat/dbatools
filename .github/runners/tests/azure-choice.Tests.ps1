@@ -375,7 +375,7 @@ Describe "Partner routing" -Tag UnitTests {
 
 Describe "Temporary partner VM estimates" -Tag UnitTests {
     BeforeEach {
-        $script:trialPeriod = Get-FleetPeriod -Now "2026-12-18T12:00Z" -StartDay 1
+        $script:trialNow = [datetimeoffset]"2026-12-18T12:00Z"
         $script:splatTrial = @{
             Subscription  = "sub"
             ResourceGroup = "fixture"
@@ -385,7 +385,7 @@ Describe "Temporary partner VM estimates" -Tag UnitTests {
             @{ id = "smoke"; change = "Create"; ts = "2026-12-17T22:03:46.256Z" }
             @{ id = "smoke"; change = "Delete"; ts = "2026-12-17T22:07:38.319Z" }
         )
-        Mock Get-FleetPeriod { $script:trialPeriod }
+        Mock Get-FleetUtcNow { $script:trialNow }
         Mock Read-PartnerBudget { 0d }
         Mock Read-FleetArm {
             if ($Body.type -eq "ActualCost") {
@@ -416,10 +416,30 @@ Describe "Temporary partner VM estimates" -Tag UnitTests {
     }
 
     It "stops scale-out at the UTC deadline even with the complete original history" {
-        $script:trialPeriod.Now = [datetimeoffset]"2026-12-19T19:59:59Z"
-        Test-PartnerSpend @script:splatTrial | Should -BeTrue
-        $script:trialPeriod.Now = [datetimeoffset]"2026-12-19T20:00:00Z"
+        $script:trialNow = [datetimeoffset]"2026-12-19T19:59:59Z"
+        $expires = $null
+        Test-PartnerSpend @script:splatTrial -EstimateExpiresAt ([ref]$expires) | Should -BeTrue
+        $expires | Should -Be ([datetimeoffset]"2026-12-19T20:00:00Z")
+        $script:trialNow = [datetimeoffset]"2026-12-19T20:00:00Z"
         Test-PartnerSpend @script:splatTrial | Should -BeFalse
+    }
+
+    It "refuses an estimate when the VM history read crosses the scale-out deadline" {
+        $script:trialNow = [datetimeoffset]"2026-12-19T19:59:59Z"
+        Mock Read-FleetHours {
+            $script:trialNow = [datetimeoffset]"2026-12-19T20:00:00Z"
+            $TrialHistory.Value = $true
+            @{ "20261217" = 0.064 }
+        }
+        Test-PartnerSpend @script:splatTrial | Should -BeFalse
+    }
+
+    It "allows billed scale-out after the estimate deadline without an expiry" {
+        $script:trialNow = [datetimeoffset]"2026-12-19T20:00:00Z"
+        Mock Read-FleetCost { @{ Cost = 5; Day = "20261219"; Group = "fixture"; Currency = "USD" } }
+        $expires = $null
+        Test-PartnerSpend @script:splatTrial -EstimateExpiresAt ([ref]$expires) | Should -BeTrue
+        $expires | Should -BeNullOrEmpty
     }
 
     It "holds the full pool and overhead below 140 and covers larger live inventory" {
@@ -518,16 +538,14 @@ Describe "Azure fleet decision" -Tag UnitTests {
     }
 
     It "routes an empty bill with verified history only during the trial, with <_>" -ForEach @(
-        "valid estimate", "failed cost request", "no VM history", "unknown spend", "positive spend", "drain hour", "later month"
+        "valid estimate", "failed cost request", "no VM history", "unknown spend", "positive spend", "drain hour", "read crosses deadline", "later month"
     ) {
         $scenario = $PSItem
-        $env:CI_AZURE_PARTNER_FIRST_UNTIL = [datetime]::UtcNow.AddHours(1).ToString("yyyy-MM-ddTHH:mm:ssZ")
+        $env:CI_AZURE_PARTNER_FIRST_UNTIL = "2027-01-02T00:00:00Z"
         $script:msdnCost = 25
         $script:partnerCost = $null
-        $script:trialPeriod = Get-FleetPeriod -Now "2026-12-18T12:00Z" -StartDay 1
-        $script:msdnPeriod = Get-FleetPeriod -Now "2026-12-18T12:00Z" -StartDay 21
-        Mock Get-FleetPeriod { $script:trialPeriod } -ParameterFilter { $StartDay -eq 1 }
-        Mock Get-FleetPeriod { $script:msdnPeriod } -ParameterFilter { $StartDay -eq 21 }
+        $script:trialNow = [datetimeoffset]"2026-12-19T18:59:59Z"
+        Mock Get-FleetUtcNow { $script:trialNow }
         Mock Read-PartnerBudget { 0d }
         Mock Read-FleetHours {
             $TrialHistory.Value = $true
@@ -538,12 +556,22 @@ Describe "Azure fleet decision" -Tag UnitTests {
             "no VM history" { Mock Read-FleetHours { @{} } -ParameterFilter { $ResourceGroup -eq "fixture" } }
             "unknown spend" { Mock Read-PartnerBudget { } }
             "positive spend" { Mock Read-PartnerBudget { 1d } }
-            "drain hour" { $script:trialPeriod.Now = [datetimeoffset]"2026-12-19T19:00Z" }
-            "later month" { $script:trialPeriod.Now = [datetimeoffset]"2027-01-01T00:00Z" }
+            "drain hour" { $script:trialNow = [datetimeoffset]"2026-12-19T19:00Z" }
+            "read crosses deadline" {
+                Mock Read-FleetHours {
+                    $script:trialNow = [datetimeoffset]"2026-12-19T19:00Z"
+                    $TrialHistory.Value = $true
+                    @{ "20261217" = 0.064 }
+                } -ParameterFilter { $ResourceGroup -eq "fixture" }
+            }
+            "later month" { $script:trialNow = [datetimeoffset]"2027-01-01T00:00Z" }
         }
         Invoke-FleetDecision
         if ($scenario -eq "valid estimate") {
-            Get-Content $env:GITHUB_OUTPUT | Should -Be "label=dbatools-modern-partner"
+            Get-Content $env:GITHUB_OUTPUT | Should -Be @(
+                "label=dbatools-modern-partner"
+                "estimate-expires-at=2026-12-19T19:00:00Z"
+            )
             Get-Content $env:GITHUB_STEP_SUMMARY -Raw | Should -Match "Temporary VM estimate"
             Get-Content $env:GITHUB_STEP_SUMMARY -Raw | Should -Not -Match "fixture|0.064"
         } else {

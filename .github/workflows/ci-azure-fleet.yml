@@ -54,19 +54,51 @@ jobs:
 
           actions="repos/$GITHUB_REPOSITORY/actions"
           chooser="$actions/workflows/ci-azure-environment.yml"
-          # The lookup queue lets simultaneous builds share one refresh. Also
-          # join a manual check already in progress, without dispatching a second.
-          waiting=false
-          replaced=""
-          while (( SECONDS < 240 )); do
-            latest=$(timeout 15 gh api -X GET "$chooser/runs" -f branch=development -f per_page=1 \
+          read_check() {
+            timeout 15 gh api -X GET "$chooser/runs" -f branch=development -f per_page=1 "$@" \
               --jq 'if .total_count == 0 and .workflow_runs == [] then "empty" else
                 .workflow_runs[0]
                 | select(.head_branch == "development" and (.run_attempt | type) == "number")
                 | select(.event == "schedule" or .event == "workflow_dispatch")
                 | select(.repository.full_name == env.GITHUB_REPOSITORY)
                 | select(.head_repository.full_name == env.GITHUB_REPOSITORY)
-                | "\(.id)|\(.status)|\(.conclusion)|\(.run_attempt)" end') || fallback "check listing failed"
+                | "\(.id)|\(.status)|\(.conclusion)|\(.run_attempt)" end'
+          }
+          use_cached_check() {
+            local id="$1" job label stamp decided now age ttl
+            job=$(timeout 15 gh api "$actions/runs/$id/attempts/1/jobs" \
+              --jq '.jobs
+                | select(length == 2 and all(.[]; .conclusion == "success"))
+                | {d: [.[] | select(.name == "decide")], r: [.[] | select(.name | startswith("route "))]}
+                | select((.d | length) == 1 and (.r | length) == 1)
+                | "\(.r[0].name)|\(.d[0].completed_at)"') || return 1
+            label="${job%%|*}"
+            label="${label#route }"
+            stamp="${job#*|}"
+            [[ "$stamp" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
+            decided=$(date -u -d "$stamp" +%s) || return 1
+            now=$(date -u +%s) || return 1
+            age=$(( now - decided ))
+            (( age >= 0 )) || return 1
+            case "$label" in
+              dbatools-modern|dbatools-modern-msdn) ttl=4500 ;;
+              dbatools-modern-partner) ttl=2100 ;;
+              *) return 1 ;;
+            esac
+            if (( age <= ttl )); then
+              if [[ "$label" == dbatools-modern-partner && "${PARTNER_ENABLED:-}" != true ]]; then
+                fallback "partner disabled"
+              fi
+              use_fleet "$label" "check run $id"
+            fi
+          }
+
+          # The lookup queue lets simultaneous builds share one refresh. Also
+          # join a manual check already in progress, without dispatching a second.
+          waiting=false
+          replaced=""
+          while (( SECONDS < 240 )); do
+            latest=$(read_check) || fallback "check listing failed"
             run="${latest%%|*}"
             if [[ "$latest" == empty ]]; then
               run=""
@@ -77,31 +109,16 @@ jobs:
               sleep 10
               continue
             elif [[ "$latest" == "$run|completed|success|1" ]]; then
-              job=$(timeout 15 gh api "$actions/runs/$run/attempts/1/jobs" \
-                --jq '.jobs
-                  | select(length == 2 and all(.[]; .conclusion == "success"))
-                  | {d: [.[] | select(.name == "decide")], r: [.[] | select(.name | startswith("route "))]}
-                  | select((.d | length) == 1 and (.r | length) == 1)
-                  | "\(.r[0].name)|\(.d[0].completed_at)"') || fallback "check jobs unavailable"
-              label="${job%%|*}"
-              label="${label#route }"
-              stamp="${job#*|}"
-              [[ "$stamp" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || fallback "invalid decision"
-              decided=$(date -u -d "$stamp" +%s) || fallback "invalid decision time"
-              age=$(( $(date -u +%s) - decided ))
-              (( age >= 0 )) || fallback "future decision"
-              case "$label" in
-                dbatools-modern|dbatools-modern-msdn) ttl=4500 ;;
-                dbatools-modern-partner) ttl=2100 ;;
-                *) fallback "unknown label" ;;
-              esac
-              if (( age <= ttl )); then
-                if [[ "$label" == dbatools-modern-partner && "${PARTNER_ENABLED:-}" != true ]]; then
-                  fallback "partner disabled"
-                fi
-                use_fleet "$label" "check run $run"
-              fi
+              use_cached_check "$run" || fallback "invalid decision"
             elif [[ "$latest" != "$run|completed|"* ]]; then
+              # An active refresh does not invalidate the last completed decision.
+              if [[ "$waiting" != true ]]; then
+                completed=$(read_check -f status=completed) || completed=""
+                completed_id="${completed%%|*}"
+                if [[ "$completed_id" =~ ^[0-9]+$ && "$completed" == "$completed_id|completed|success|1" ]]; then
+                  use_cached_check "$completed_id" || true
+                fi
+              fi
               waiting=true
             elif [[ "$waiting" == true ]]; then
               fallback "refresh failed"

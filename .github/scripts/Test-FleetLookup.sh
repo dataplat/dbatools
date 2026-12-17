@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Execute both shipping lookup steps against local Actions responses.
+# Execute the shipping lookup and publication steps against local fixtures.
 set -euo pipefail
 work="$(mktemp -d)"
 trap 'rm -r "$work"' EXIT
@@ -13,6 +13,11 @@ def workflow(name):
 
 chooser = workflow("ci-azure-environment")
 assert set(chooser[True]) == {"workflow_dispatch"}
+decide = chooser["jobs"]["decide"]
+assert decide["outputs"]["estimate-expires-at"] == "${{ steps.choose.outputs.estimate-expires-at }}"
+[publish] = chooser["jobs"]["publish"]["steps"]
+assert publish["env"]["ESTIMATE_EXPIRES_AT"] == "${{ needs.decide.outputs.estimate-expires-at }}"
+Path(sys.argv[1], "publish.sh").write_text(publish["run"])
 smoke = workflow("ps3-smoke")[True]
 assert set(smoke) == {"schedule", "workflow_dispatch"}
 assert smoke["schedule"] == [{"cron": "0 3 * * 0"}]
@@ -50,12 +55,13 @@ mkdir "$work/fake"
 cat > "$work/fake/gh" <<'EOF'
 #!/usr/bin/env bash
 # Fake only the GitHub transport. Exercise the shipping jq filters.
-filter=""; path=""; method=""; ref=""
+filter=""; path=""; method=""; ref=""; status=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --jq) filter="$2"; shift 2 ;;
         -X) method="$2"; shift 2 ;;
         ref=*) ref="$1"; shift ;;
+        status=*) status="$1"; shift ;;
         repos/*) path="$1"; shift ;;
         *) shift ;;
     esac
@@ -66,7 +72,15 @@ case "$path" in
         echo "$method $ref" >> "$CALLS"
         [ "$method $ref" = "POST ref=development" ] && [ "$MODE" != deny ] ;;
     */workflows/ci-azure-environment.yml/runs)
-        if [ -f "$CALLS" ] || [ "$MODE" = join ]; then
+        if [ "$status" = status=completed ]; then
+            if [ "$MODE" = refreshing ]; then
+                jq -r "$filter" "$RUNS"
+            else
+                printf '%s\n' '{"total_count":0,"workflow_runs":[]}' | jq -r "$filter"
+            fi
+        elif [ "$MODE" = refreshing ]; then
+            jq -r "$filter" "$RUNS.active"
+        elif [ -f "$CALLS" ] || [ "$MODE" = join ]; then
             if [ ! -f "$CALLS.waited" ]; then
                 touch "$CALLS.waited"
                 jq -r "$filter" "$RUNS"
@@ -93,9 +107,9 @@ runs() { # attempt, conclusion, event, head repository
 {"workflow_runs":[{"id":777,"status":"completed","run_attempt":${1:-1},"conclusion":"${2:-success}","head_branch":"development","event":"${3:-schedule}","repository":{"full_name":"dataplat/dbatools"},"head_repository":{"full_name":"${4:-dataplat/dbatools}"}}]}
 EOF
 }
-jobs() { # name of the publish job, age of decide in seconds, extra job
+jobs() { # name of the publish job, age of decide in seconds, extra job, publish conclusion
     cat > "$work/jobs.json" <<EOF
-{"jobs":[{"name":"decide","conclusion":"success","completed_at":"$(iso $((now - $2)))"},{"name":"$1","conclusion":"success","completed_at":"$(iso "$now")"}${3:-}]}
+{"jobs":[{"name":"decide","conclusion":"success","completed_at":"$(iso $((now - $2)))"},{"name":"$1","conclusion":"${4:-success}","completed_at":"$(iso "$now")"}${3:-}]}
 EOF
 }
 failed=0
@@ -138,6 +152,8 @@ runs; jobs "route dbatools-modern-partner" 600
 check "partner disabled" 0 "$sponsorship" "fallback"
 ENABLED=true check "fresh partner decision" 0 "runner-label=dbatools-modern-partner" "check run 777" ci-azure
 ENABLED=true check "fresh partner decision falls back to sponsorship" 0 "$sponsorship" "fallback" ps3-smoke
+runs; jobs "route dbatools-modern-partner" 600 "" failure
+ENABLED=true check "partner route with failed publication is never used" 0 "$sponsorship" "invalid decision" ci-azure
 runs; jobs "route dbatools-modern-partner" 2200
 ENABLED=true check "expired partner decision" 0 "$sponsorship" "fallback"
 ENABLED=true REQ=dbatools-modern-partner check "no direct partner dispatch" 1 "" "Unknown runner_label"
@@ -192,7 +208,39 @@ REFRESH=true DISPATCH=yes check "replace a failed decision" 0 "$msdn" "check run
 runs
 sed -i 's/"status":"completed"/"status":"in_progress"/' "$work/runs.json"
 REFRESH=true MODE=join check "join an existing check" 0 "$msdn" "check run 778"
+runs 1 success workflow_dispatch
+jq '.workflow_runs[0] |= (.id=778 | .status="in_progress" | .conclusion=null)' "$work/runs.json" > "$work/runs.json.active"
+jobs "route dbatools-modern-msdn" 600
+MODE=refreshing check "fork reuses a fresh completed decision during a refresh" 0 "$msdn" "check run 777" ci-azure
+jobs "route dbatools-modern-msdn" 4600
+MODE=refreshing check "fork ignores an expired completed decision during a refresh" 0 "$sponsorship" "no fresh decision" ci-azure
 echo '{"total_count":0,"workflow_runs":[]}' > "$work/runs.json"
 REFRESH=true DISPATCH=yes check "first use" 0 "$msdn" "check run 778"
 check "fork cannot request a refresh" 0 "$sponsorship" "fallback"
+
+# Advance the publisher's wall clock after the chooser emitted its decision.
+cat > "$work/fake/date" <<'EOF'
+#!/usr/bin/env bash
+if [ "$*" = "-u +%s" ]; then
+    exec "$REAL_DATE" -u -d "$FIXTURE_NOW" +%s
+fi
+exec "$REAL_DATE" "$@"
+EOF
+chmod +x "$work/fake/date"
+check_publish() {
+    local expiry="$1" now="$2" expected="$3" rc
+    env -i PATH="$work/fake:$PATH" REAL_DATE="$(command -v date)" FIXTURE_NOW="$now" ESTIMATE_EXPIRES_AT="$expiry" \
+        bash -e "$work/publish.sh" > "$work/stdout" 2>&1
+    rc=$?
+    if [ "$rc" = "$expected" ]; then
+        echo "ok    publisher: expiry '$expiry' at $now"
+    else
+        echo "FAIL  publisher: expiry '$expiry' at $now: rc=$rc output='$(cat "$work/stdout")'"
+        failed=1
+    fi
+}
+check_publish "2026-12-19T19:00:00Z" "2026-12-19T18:59:59Z" 0
+check_publish "2026-12-19T19:00:00Z" "2026-12-19T19:00:00Z" 1
+check_publish "2026-12-19T19:00:00Z" "2026-12-19T19:00:01Z" 1
+check_publish "" "2026-12-19T19:00:01Z" 0
 exit "$failed"

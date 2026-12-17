@@ -411,7 +411,8 @@ function Invoke-ArmWeb {
         $Body,
         [Parameter(Mandatory)]
         [string]$Operation,
-        [switch]$ScaleOut
+        [switch]$ScaleOut,
+        [Nullable[datetimeoffset]]$ExpiresAt
     )
 
     $uri = $Path
@@ -432,6 +433,11 @@ function Invoke-ArmWeb {
         Operation = $Operation
         ScaleOut  = $ScaleOut
         Action    = {
+            # Growth authorized by an estimate can expire during token acquisition or retry backoff.
+            if ($ExpiresAt -and (Get-FleetUtcNow) -ge $ExpiresAt) {
+                Write-Warning "Partner VM estimate expired. Skipping growth."
+                return
+            }
             try {
                 Invoke-WebRequest @splatRequest -UseBasicParsing
             } catch {
@@ -2362,7 +2368,7 @@ function Get-ConfirmedEmptyFleetCapacity {
 }
 
 function Test-PartnerGrowth {
-    param([int]$Additional, [int]$MinimumExisting)
+    param([int]$Additional, [int]$MinimumExisting, [ref]$EstimateExpiresAt)
     # Recheck independently with the Function identity. A failed read must
     # never prevent the rest of the pass from cleaning up existing machines.
     try {
@@ -2372,6 +2378,9 @@ function Test-PartnerGrowth {
             ResourceGroup   = $script:Fleet.ResourceGroup
             Additional      = $Additional
             MinimumExisting = $MinimumExisting
+        }
+        if ($EstimateExpiresAt) {
+            $splatCheck.EstimateExpiresAt = $EstimateExpiresAt
         }
         Test-PartnerSpend @splatCheck
     } catch {
@@ -2389,11 +2398,17 @@ function Set-FleetCapacity {
     if (Test-FleetDryRun -Decision "scale vmss=$($script:Fleet.Vmss) from=$capacity to=$newCapacity") {
         return
     }
+    $estimateExpiresAt = $null
     if ($NewCapacity -gt $capacity -and $script:Fleet.RunnerLabel -eq $script:PartnerPolicy.runnerLabel) {
         # Reserve at least the full nominal target, even during inventory
         # drift, and count any extra machines still visible in either read.
         $existing = [math]::Max([int]$capacity, @($Snapshot.State.Vms).Count)
-        if (-not (Test-PartnerGrowth -Additional ($NewCapacity - $capacity) -MinimumExisting $existing)) {
+        $splatGrowth = @{
+            Additional        = $NewCapacity - $capacity
+            MinimumExisting   = $existing
+            EstimateExpiresAt = [ref]$estimateExpiresAt
+        }
+        if (-not (Test-PartnerGrowth @splatGrowth)) {
             Write-Warning "Partner spend unavailable or projected over the limit. Skipping growth."
             return
         }
@@ -2428,6 +2443,7 @@ function Set-FleetCapacity {
         Body      = @{ sku = @{ capacity = $newCapacity } }
         Operation = "scale VMSS to $newCapacity"
         ScaleOut  = $newCapacity -gt $capacity
+        ExpiresAt = $estimateExpiresAt
     }
     $null = Invoke-ArmWeb @splatScale
 }

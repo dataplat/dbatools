@@ -2,6 +2,10 @@
 # Dot-source for tests. The workflow entry point is at the end of the file.
 $script:fleetReadAttempts = 4
 
+function Get-FleetUtcNow {
+    [datetimeoffset]::UtcNow
+}
+
 function Get-FleetPeriod {
     param([datetimeoffset]$Now, [int]$StartDay)
     $today = $Now.UtcDateTime.Date
@@ -14,7 +18,6 @@ function Get-FleetPeriod {
         $window = $first
     }
     @{
-        Now     = $Now
         Start   = $first
         Today   = $today
         Window  = $window
@@ -122,15 +125,15 @@ function Get-FleetChoice {
     $fallback = $Environments.sponsorship.runnerLabel
     $preferred = $Environments.$Name.runnerLabel
     $result = [ordered]@{
-        Label            = $fallback
-        Rule             = "Reader failure"
-        Reported         = [decimal]0
-        UnreportedFleet  = [decimal]0
-        UnreportedOther  = [decimal]0
-        Projected        = [decimal]0
-        EstimateOnly     = $false
-        Limit            = $policy.limitUsd
-        Previous         = $Readings.Previous
+        Label             = $fallback
+        Rule              = "Reader failure"
+        Reported          = [decimal]0
+        UnreportedFleet   = [decimal]0
+        UnreportedOther   = [decimal]0
+        Projected         = [decimal]0
+        EstimateExpiresAt = $null
+        Limit             = $policy.limitUsd
+        Previous          = $Readings.Previous
     }
     if (-not $Readings.SignedIn -or $Readings.State -ne "Enabled" -or $null -eq $Readings.Cost -or
         $null -eq $Readings.Hours -or -not $Readings.ContainsKey("Previous")) {
@@ -162,13 +165,14 @@ function Get-FleetChoice {
         if ($Readings.ForRouting) {
             $deadline = $deadline.AddHours(-1)
         }
-        if ($Period.Now -lt [datetimeoffset]"2026-12-17T22:07:38Z" -or $Period.Now -ge $deadline -or
+        $now = Get-FleetUtcNow
+        if ($now -lt [datetimeoffset]"2026-12-17T22:07:38Z" -or $now -ge $deadline -or
             $Period.Window -gt [datetime]::new(2026, 12, 17, 0, 0, 0, [datetimekind]::Utc) -or
             $Readings.Cost.Count -ne 0 -or $Readings.BudgetSpend -isnot [decimal] -or $Readings.BudgetSpend -ne 0 -or
             -not $Readings.TrialHistory -or $Readings.Hours["20261217"] -lt 0.06) {
             return $result
         }
-        $result.EstimateOnly = $true
+        $result.EstimateExpiresAt = $deadline
         $result.UnreportedOther = 10d
     }
     $typical = [decimal]0
@@ -188,7 +192,7 @@ function Get-FleetChoice {
         $result.UnreportedOther += [math]::Max([decimal]0, $typical - [decimal]$other[$day])
     }
     $result.Projected = $result.Reported + $result.UnreportedFleet + $result.UnreportedOther
-    if ($result.EstimateOnly) {
+    if ($result.EstimateExpiresAt) {
         # Hold enough for a full five-VM pool through the next cleanup after
         # its hard cap, even when the chooser has not seen the job count yet.
         $entry = $Environments.partner
@@ -458,7 +462,7 @@ function Read-PartnerBudget {
 }
 
 function Test-PartnerSpend {
-    param([string]$Subscription, [string]$ResourceGroup, [int]$Additional, [int]$MinimumExisting = 0)
+    param([string]$Subscription, [string]$ResourceGroup, [int]$Additional, [int]$MinimumExisting = 0, [ref]$EstimateExpiresAt)
     $entries = (Get-Content "$PSScriptRoot/azure-environments.json" -Raw | ConvertFrom-Json).environments
     $entry = $entries.partner
     if ($ResourceGroup -notmatch "^[a-z0-9_-]{1,90}$" -or $Additional -lt 1) {
@@ -466,7 +470,7 @@ function Test-PartnerSpend {
     }
     $entry.resourceGroup = $ResourceGroup
     $budgetSpend = Read-PartnerBudget -Subscription $Subscription -Entry $entry
-    $period = Get-FleetPeriod -Now ([datetimeoffset]::UtcNow) -StartDay $entry.spendLimit.billingPeriodStartDay
+    $period = Get-FleetPeriod -Now (Get-FleetUtcNow) -StartDay $entry.spendLimit.billingPeriodStartDay
     $splatRead = @{
         Subscription  = $Subscription
         ResourceGroup = $ResourceGroup
@@ -495,7 +499,10 @@ function Test-PartnerSpend {
         }
     }
     $choice = Get-FleetChoice @splatChoice
-    if ($choice.EstimateOnly) {
+    if ($EstimateExpiresAt) {
+        $EstimateExpiresAt.Value = $choice.EstimateExpiresAt
+    }
+    if ($choice.EstimateExpiresAt) {
         # The projection already includes the full reservation against $140.
         return $choice.Label -eq $entry.runnerLabel
     }
@@ -637,7 +644,7 @@ function Get-FleetAssessment {
     }
     $choice = Get-FleetChoice @splatDecision
     if ($costGroup) {
-        if ($choice.EstimateOnly) {
+        if ($choice.EstimateExpiresAt) {
             $status.Cost = "Temporary VM estimate"
         } elseif ($status.Cost -eq "ok" -and $readings.Cost.Count -eq 0) {
             $status.Cost = "Empty bill"
@@ -677,7 +684,7 @@ function Invoke-FleetDecision {
     $splatAssessment = @{
         Entries = $entries
         Name    = "msdn"
-        Now     = [datetimeoffset]::UtcNow
+        Now     = Get-FleetUtcNow
     }
     $order = @("msdn")
     if ($env:CI_AZURE_PARTNER_ENABLED -ceq "true" -and -not $env:CI_AZURE_ENVIRONMENT_PIN) {
@@ -694,6 +701,7 @@ function Invoke-FleetDecision {
     }
 
     $label = $entries.sponsorship.runnerLabel
+    $estimateExpiresAt = $null
     foreach ($name in $order) {
         $splatAssessment.Name = $name
         if ($name -eq "msdn") {
@@ -714,10 +722,15 @@ function Invoke-FleetDecision {
         }
         if ($choice.Label -eq $entries.partner.runnerLabel) {
             $label = $choice.Label
+            $estimateExpiresAt = $choice.EstimateExpiresAt
             break
         }
     }
     "label=$label" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+    if ($estimateExpiresAt) {
+        $expires = $estimateExpiresAt.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", [cultureinfo]::InvariantCulture)
+        "estimate-expires-at=$expires" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+    }
 }
 
 if ($MyInvocation.InvocationName -ne ".") {
