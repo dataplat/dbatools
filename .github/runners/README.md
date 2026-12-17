@@ -50,13 +50,16 @@ Azure [spending limits](https://learn.microsoft.com/azure/cost-management-billin
 follow eligible subscription credits. A [resource group budget](https://learn.microsoft.com/azure/cost-management-billing/costs/tutorial-acm-create-budgets)
 only sends alerts. The partner Azure Function independently refuses VMSS growth
 at $140 projected spend, if the projection plus five hours per live and requested VM would
-reach $150, or when it cannot read a complete USD bill. The standalone smoke
-VM uses this check too. Partner decisions expire after 35 minutes, so delayed checks can temporarily send jobs to sponsorship. A refused
+reach $150, or when it cannot read a complete USD bill. The nightly PS3 smoke
+VM uses the MSDN or sponsorship fleet. Partner decisions expire after 35
+minutes, so delayed checks can temporarily send jobs to sponsorship. A refused
 scale-out can strand queued work. Withdraw the route and re-run all jobs if needed.
 Cleanup continues. Cost data can lag by a day or more. Existing VMs, storage,
 other services, retries and already authorized jobs can still incur charges.
-The $10 margin cannot guarantee a cap. GitHub estimates recent VM time at
-$0.45 per VM-hour. Validate that rate against North Europe pricing.
+The $10 margin cannot guarantee a cap. The partner projection adds recent VM
+time at $0.45 per VM-hour to all reported group charges. This can temporarily
+count posted compute twice while protecting the estimate from other group
+charges arriving before compute. Validate the rate against North Europe pricing.
 
 Before considering activation, verify all of the following with the subscription owner.
 
@@ -65,15 +68,20 @@ Before considering activation, verify all of the following with the subscription
    `CI_AZURE_RG_PARTNER` in the operator shell. The subscription must match
    the committed SHA-256 digest of its lowercase ID. Verify USD Cost Management
    queries and monthly budgets work for this offer and group.
-2. Use `-Environment partner` with the provisioning scripts. Import both the
-   modern and legacy images into `dbatoolsGallery` in that group. Build them
-   elsewhere to avoid an unmetered scratch group. Run `infra.ps1` with the
+2. Use `-Environment partner` with the provisioning scripts. Import the modern
+   image into `dbatoolsGallery` in that group. Build it elsewhere to avoid an
+   unmetered scratch group. Run `infra.ps1` with the
    modern image ID and outage alerts. Provisioning and runtime checks require
    an existing unfiltered monthly USD budget named `dbatools-ci-spending-alerts`.
    Maintain actual-cost notifications `actual100`, `actual125`, `actual140` and
    `actual150` separately in Azure, with two recipients at $150. Use the
-   greater-than-or-equal operator. Renew the budget before it expires. The subscription administrator may need to provision the custom
-   role and role assignments.
+   greater-than-or-equal operator. Renew the budget before it expires. The
+   subscription administrator may need to provision the custom roles and
+   assignments. The federated Actions identity gets
+   `Microsoft.Resources/subscriptions/read` at subscription scope through
+   `dbatools-ci-partner-subscription-state-reader`. Cost Management Reader
+   stays scoped to the dedicated group. Rerun `infra.ps1 -Environment partner`
+   with the existing provisioning options to add the state role to an existing setup.
 3. Deploy the hourly janitor and controller with the same lease checks as MSDN.
    The subscription administrators control these hosts and can inspect jobs
    and influence results. Require explicit trust approval before deployment.
@@ -82,8 +90,10 @@ Before considering activation, verify all of the following with the subscription
    controllers recognize the third label before routing any jobs.
 4. Configure repository secrets `AZURE_CLIENT_ID_PARTNER`,
    `AZURE_TENANT_ID_PARTNER`, `AZURE_SUBSCRIPTION_ID_PARTNER` and
-   `CI_AZURE_RG_PARTNER`. Verify OIDC access to subscription state, group
-   charges and VM changes. New jobs go to sponsorship until the first charges of the month appear.
+   `CI_AZURE_RG_PARTNER`. Use the federated Actions identity to verify that ARM
+   subscription GET returns `Enabled`, and that group cost, budget and VM-change
+   queries succeed. New jobs go to sponsorship until the first charges of the
+   month appear.
 5. Only after resolving the spending requirement, set `CI_AZURE_PARTNER_ENABLED`
    to `true` and dispatch the chooser. Direct partner dispatch and pins are
    unsupported. To withdraw, remove the switch and publish a fresh decision.

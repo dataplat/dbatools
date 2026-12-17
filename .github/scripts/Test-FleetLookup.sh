@@ -3,7 +3,7 @@
 set -euo pipefail
 work="$(mktemp -d)"
 trap 'rm -r "$work"' EXIT
-python3 - "$work/lookup.sh" <<'PYTHON'
+python3 - "$work" <<'PYTHON'
 import sys
 import yaml
 from pathlib import Path
@@ -16,10 +16,8 @@ def read_lookup(workflow, job):
         raise ValueError("lookup must fail open to sponsorship")
     return step["run"]
 
-lookup = read_lookup("ci-azure", "authorize")
-if lookup != read_lookup("ps3-smoke", "ps3-smoke"):
-    raise ValueError("fleet lookup steps have diverged")
-Path(sys.argv[1]).write_text(lookup)
+for workflow, job in (("ci-azure", "authorize"), ("ps3-smoke", "ps3-smoke")):
+    Path(sys.argv[1], workflow + ".sh").write_text(read_lookup(workflow, job))
 PYTHON
 
 # Several cases deliberately return nonzero.
@@ -58,22 +56,28 @@ jobs() { # name of the publish job, age of decide in seconds, extra job
 EOF
 }
 failed=0
-check() { # case name, expected exit code, expected label, expected text in the last line
-    local out rc got last
-    out="$work/output"
-    : > "$out"
-    env -i PATH="$work/fake:$PATH" GITHUB_REPOSITORY=dataplat/dbatools GITHUB_OUTPUT="$out" \
-        PARTNER_ENABLED="${ENABLED:-}" RUNS="$work/runs.json" JOBS="$work/jobs.json" REQUESTED_LABEL="${REQ:-}" GH_FAIL="${GH_FAIL:-}" \
-        bash "$work/lookup.sh" > "$work/stdout" 2>&1
-    rc=$?
-    got="$(cat "$out")"
-    last="$(tail -1 "$work/stdout")"
-    if [ "$rc" = "$2" ] && [ "$got" = "$3" ] && [[ "$last" == *"$4"* ]]; then
-        echo "ok    $1"
-    else
-        echo "FAIL  $1: rc=$rc output='$got' last='$last'"
-        failed=1
+check() { # case name, expected exit code, expected label, expected text in the last line, optional workflow
+    local out rc got last workflow
+    local workflows=(ci-azure ps3-smoke)
+    if [ "$#" -eq 5 ]; then
+        workflows=("$5")
     fi
+    out="$work/output"
+    for workflow in "${workflows[@]}"; do
+        : > "$out"
+        env -i PATH="$work/fake:$PATH" GITHUB_REPOSITORY=dataplat/dbatools GITHUB_OUTPUT="$out" \
+            PARTNER_ENABLED="${ENABLED:-}" RUNS="$work/runs.json" JOBS="$work/jobs.json" REQUESTED_LABEL="${REQ:-}" GH_FAIL="${GH_FAIL:-}" \
+            bash "$work/$workflow.sh" > "$work/stdout" 2>&1
+        rc=$?
+        got="$(cat "$out")"
+        last="$(tail -1 "$work/stdout")"
+        if [ "$rc" = "$2" ] && [ "$got" = "$3" ] && [[ "$last" == *"$4"* ]]; then
+            echo "ok    $workflow: $1"
+        else
+            echo "FAIL  $workflow: $1: rc=$rc output='$got' last='$last'"
+            failed=1
+        fi
+    done
 }
 sponsorship="runner-label=dbatools-modern"
 msdn="runner-label=dbatools-modern-msdn"
@@ -82,7 +86,8 @@ runs; jobs "route dbatools-modern-msdn" 600
 check "fresh msdn decision" 0 "$msdn" "check run 777"
 runs; jobs "route dbatools-modern-partner" 600
 check "partner disabled" 0 "$sponsorship" "fallback"
-ENABLED=true check "fresh partner decision" 0 "runner-label=dbatools-modern-partner" "check run 777"
+ENABLED=true check "fresh partner decision" 0 "runner-label=dbatools-modern-partner" "check run 777" ci-azure
+ENABLED=true check "fresh partner decision falls back to sponsorship" 0 "$sponsorship" "fallback" ps3-smoke
 runs; jobs "route dbatools-modern-partner" 2200
 ENABLED=true check "expired partner decision" 0 "$sponsorship" "fallback"
 ENABLED=true REQ=dbatools-modern-partner check "no direct partner dispatch" 1 "" "Unknown runner_label"

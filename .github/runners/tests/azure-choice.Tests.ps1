@@ -187,16 +187,21 @@ Describe "Resource Graph lifetime reconciliation" -Tag UnitTests {
 }
 
 Describe "Decision inputs" -Tag UnitTests {
-    It "keeps both workflow allowlists and the linter aligned with the controller labels" {
-        $expected = @($script:primary, $script:secondary, $script:environments.partner.runnerLabel)
+    It "allows the partner label for modern CI and limits PS3 smoke to the existing fleets" {
+        $existing = @($script:primary, $script:secondary)
+        $modern = $existing + $script:environments.partner.runnerLabel
+        $expected = @{
+            "ci-azure"  = $modern
+            "ps3-smoke" = $existing
+        }
         $workflowRoot = "$PSScriptRoot/../../workflows"
-        foreach ($workflow in "ci-azure", "ps3-smoke") {
+        foreach ($workflow in $expected.Keys) {
             $source = Get-Content "$workflowRoot/$workflow.yml" -Raw
             $source -match "(?m)^\s+([a-z0-9|-]+)\) return 0 ;;" | Should -BeTrue
-            ($Matches[1] -split "\|") | Should -Be $expected
+            ($Matches[1] -split "\|") | Should -Be $expected[$workflow]
         }
         $labels = Get-Content "$PSScriptRoot/../../actionlint.yaml" | Where-Object { $PSItem -match "^    - dbatools-modern" }
-        ($labels -replace "^    - ", "") | Should -Be $expected
+        ($labels -replace "^    - ", "") | Should -Be $modern
     }
 
     It "keeps credentials out of success and failure output" {
@@ -316,6 +321,37 @@ Describe "Partner routing" -Tag UnitTests {
         (Get-FleetChoice @script:splatPartner -Pin partner).Label | Should -Be $script:primary
     }
 
+    It "adds unbilled partner VM hours even when the group has reported supporting-service costs" {
+        $script:splatPartner.Readings.Cost[0].Cost = 137
+        $script:splatPartner.Readings.Cost += @{ Day = "20261216"; Cost = 1; Group = "example"; Currency = "USD" }
+        $script:splatPartner.Readings.Hours["20261216"] = 6
+
+        $choice = Get-FleetChoice @script:splatPartner
+        $choice.Reported | Should -Be 138
+        [math]::Round($choice.UnreportedFleet, 2) | Should -Be 2.70d
+        [math]::Round($choice.Projected, 2) | Should -Be 140.70d
+        $choice.Label | Should -Be $script:primary
+    }
+
+    It "refuses partner scale-out when pending compute consumes the reservation margin" {
+        Mock Read-PartnerBudget { }
+        Mock Read-FleetCost {
+            @{ Day = $Period.Today.ToString("yyyyMMdd"); Cost = 1; Group = $ResourceGroup; Currency = "USD" }
+            @{ Day = $Period.Start.ToString("yyyyMMdd"); Cost = 135.90d; Group = $ResourceGroup; Currency = "USD" }
+        }
+        Mock Read-FleetHours { @{} }
+        $splatReserve = @{
+            Subscription    = "sub"
+            ResourceGroup   = "example"
+            MinimumExisting = 4
+            Additional      = 1
+        }
+        Test-PartnerSpend @splatReserve | Should -BeTrue
+
+        Mock Read-FleetHours { @{ ($Period.Today.ToString("yyyyMMdd")) = 6 } }
+        Test-PartnerSpend @splatReserve | Should -BeFalse
+    }
+
     It "retains MSDN hysteresis after a partner decision" {
         $script:splatPartner.Name = "msdn"
         $script:splatPartner.Readings.Previous = "dbatools-modern-partner"
@@ -409,16 +445,26 @@ Describe "Scheduled fleet decision" -Tag UnitTests {
         Should -Invoke Connect-FleetReader -Times 1 -Exactly
     }
 
-    It "uses sponsorship for <_>" -ForEach @("disabled", "limit", "empty bill", "missing budget", "wrong subscription") {
+    It "uses sponsorship for <_>" -ForEach @("disabled", "limit", "empty bill", "missing budget", "wrong subscription", "unreadable subscription state") {
         switch ($PSItem) {
             "disabled" { $env:CI_AZURE_PARTNER_ENABLED = "" }
             "limit" { $script:partnerCost = 140 }
             "missing budget" { Mock Read-PartnerBudget { throw "missing" } }
             "empty bill" { $script:partnerCost = $null }
             "wrong subscription" { $env:AZURE_SUBSCRIPTION_ID_PARTNER = $env:AZURE_SUBSCRIPTION_ID_MSDN }
+            "unreadable subscription state" {
+                Mock Read-FleetArm { throw "ARM read failed" } -ParameterFilter {
+                    $Uri.AbsolutePath -eq "/subscriptions/$env:AZURE_SUBSCRIPTION_ID_PARTNER"
+                }
+            }
         }
         Invoke-FleetDecision
         Get-Content $env:GITHUB_OUTPUT | Should -Be "label=dbatools-modern"
+        if ($PSItem -eq "unreadable subscription state") {
+            Should -Invoke Read-FleetArm -Times 1 -Exactly -ParameterFilter {
+                $Uri.AbsolutePath -eq "/subscriptions/$env:AZURE_SUBSCRIPTION_ID_PARTNER"
+            }
+        }
     }
 }
 

@@ -158,6 +158,11 @@ function Get-FleetChoice {
     for ($date = $Period.Window; $date -le $Period.Today; $date = $date.AddDays(1)) {
         $day = $date.ToString("yyyyMMdd")
         $estimate = [decimal]$Readings.Hours[$day] * [decimal]$policy.usdPerVmHour
+        if ($Name -eq "partner") {
+            # Group charges include supporting services whose meters can post before VM compute.
+            $result.UnreportedFleet += $estimate
+            continue
+        }
         $result.UnreportedFleet += [math]::Max([decimal]0, $estimate - [decimal]$fleet[$day])
         $result.UnreportedOther += [math]::Max([decimal]0, $typical - [decimal]$other[$day])
     }

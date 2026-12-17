@@ -286,15 +286,38 @@ if (-not $roleExists) {
 Write-Host "== role assignments" -ForegroundColor Cyan
 $operator = Get-FleetOperatorRole -SubscriptionId $subscriptionId -Scope $rgScope
 $galleryScope = "/subscriptions/$subscriptionId/resourceGroups/$GalleryResourceGroup"
-$costScope = "/subscriptions/$subscriptionId"
-if ($Environment -eq "partner") {
-    $costScope = $rgScope
-}
+$subscriptionScope = "/subscriptions/$subscriptionId"
+$costScope = $subscriptionScope
 $assignments = @(
     @{ Role = $operator; Scope = $rgScope }
     @{ Role = "acdd72a7-3385-48ef-bd42-f606fba81ae7"; Scope = $galleryScope }
-    @{ Role = "72fafb9e-0641-4937-9268-a91bfd8191a3"; Scope = $costScope }
 )
+if ($Environment -eq "partner") {
+    $costScope = $rgScope
+    $stateRoleName = "dbatools-ci-partner-subscription-state-reader"
+    $stateAction = "Microsoft.Resources/subscriptions/read"
+    $stateRole = az role definition list --subscription $subscriptionId --scope $subscriptionScope --name $stateRoleName --query "[0]" --output json --only-show-errors | ConvertFrom-Json
+    Assert-FleetAz "read partner subscription-state role"
+    if (-not $stateRole) {
+        $definition = @{
+            Name             = $stateRoleName
+            Description      = "Read the partner subscription state for dbatools runner routing."
+            Actions          = @($stateAction)
+            AssignableScopes = @($subscriptionScope)
+        }
+        $stateRole = $definition | ConvertTo-Json -Compress | az role definition create --subscription $subscriptionId --role-definition "@-" --output json --only-show-errors | ConvertFrom-Json
+        Assert-FleetAz "create partner subscription-state role"
+        Start-Sleep -Seconds 15
+    }
+    if (-not $stateRole.name -or $stateRole.roleType -ne "CustomRole" -or
+        ($stateRole.assignableScopes -join ",") -ne $subscriptionScope -or
+        ($stateRole.permissions.actions -join ",") -ne $stateAction -or
+        $stateRole.permissions.notActions -or $stateRole.permissions.dataActions -or $stateRole.permissions.notDataActions) {
+        throw "Unexpected permissions on the partner subscription-state role"
+    }
+    $assignments += @{ Role = $stateRole.name; Scope = $subscriptionScope }
+}
+$assignments += @{ Role = "72fafb9e-0641-4937-9268-a91bfd8191a3"; Scope = $costScope }
 foreach ($assignment in $assignments) {
     $splatGrant = @{
         SubscriptionId = $subscriptionId
