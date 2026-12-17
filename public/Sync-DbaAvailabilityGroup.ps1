@@ -307,6 +307,7 @@ function Sync-DbaAvailabilityGroup {
 
             $stepCounter = 0
             $activity = "Syncing availability group $AvailabilityGroup"
+            # The bar is owned, so the bar of Sync-DbaLoginPermission is shown under it and cannot end it (#10548)
 
             if (-not $secondaries) {
                 Stop-Function -Message "No secondaries found."
@@ -321,12 +322,12 @@ function Sync-DbaAvailabilityGroup {
             $dacOnHost = $false
             try {
                 if ($Exclude -notcontains "SpConfigure") {
-                    Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing SQL Server Configuration"
+                    Write-ProgressHelper -Owned -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing SQL Server Configuration"
                     Copy-DbaSpConfigure -Source $server -Destination $secondaries
                 }
 
                 if ($Exclude -notcontains "Logins") {
-                    Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing logins"
+                    Write-ProgressHelper -Owned -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing logins"
                     $splatCopyLogin = @{
                         Source         = $server
                         Destination    = $secondaries
@@ -340,7 +341,7 @@ function Sync-DbaAvailabilityGroup {
 
                 if ($Exclude -notcontains "DatabaseOwner") {
                     if ($PSCmdlet.ShouldProcess("Updating database owners to match newly migrated logins from $primaryserver to $secondaryservers")) {
-                        Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Updating database owners to match newly migrated logins"
+                        Write-ProgressHelper -Owned -Activity $activity -StepNumber ($stepCounter++) -Message "Updating database owners to match newly migrated logins"
                         foreach ($sec in $secondaries) {
                             $null = Update-SqlDbOwner -Source $server -Destination $sec
                         }
@@ -348,7 +349,7 @@ function Sync-DbaAvailabilityGroup {
                 }
 
                 if ($Exclude -notcontains "CustomErrors") {
-                    Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing custom errors (user defined messages)"
+                    Write-ProgressHelper -Owned -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing custom errors (user defined messages)"
                     Copy-DbaCustomError -Source $server -Destination $secondaries -Force:$Force
                 }
 
@@ -417,17 +418,17 @@ function Sync-DbaAvailabilityGroup {
                 }
 
                 if ($Exclude -notcontains "Credentials") {
-                    Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing SQL credentials"
+                    Write-ProgressHelper -Owned -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing SQL credentials"
                     Copy-DbaCredential @splatPasswordCopy
                 }
 
                 if ($Exclude -notcontains "DatabaseMail") {
-                    Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing database mail"
+                    Write-ProgressHelper -Owned -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing database mail"
                     Copy-DbaDbMail @splatPasswordCopy
                 }
 
                 if ($Exclude -notcontains "LinkedServers") {
-                    Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing linked servers"
+                    Write-ProgressHelper -Owned -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing linked servers"
                     Copy-DbaLinkedServer @splatPasswordCopy
                 }
 
@@ -438,12 +439,12 @@ function Sync-DbaAvailabilityGroup {
                 }
 
                 if ($Exclude -notcontains "SystemTriggers") {
-                    Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing System Triggers"
+                    Write-ProgressHelper -Owned -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing System Triggers"
                     Copy-DbaInstanceTrigger -Source $server -Destination $secondaries -Force:$Force
                 }
 
                 if ($Exclude -notcontains "AgentCategory") {
-                    Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing Agent Categories"
+                    Write-ProgressHelper -Owned -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing Agent Categories"
                     Copy-DbaAgentJobCategory -Source $server -Destination $secondaries -Force:$force
                     foreach ($sec in $secondaries) {
                         if ($sec.JobServer) {
@@ -455,7 +456,7 @@ function Sync-DbaAvailabilityGroup {
                 }
 
                 if ($Exclude -notcontains "AgentOperator") {
-                    Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing Agent Operators"
+                    Write-ProgressHelper -Owned -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing Agent Operators"
                     Copy-DbaAgentOperator -Source $server -Destination $secondaries -Force:$force
                     foreach ($sec in $secondaries) {
                         if ($sec.JobServer) {
@@ -465,12 +466,12 @@ function Sync-DbaAvailabilityGroup {
                 }
 
                 if ($Exclude -notcontains "AgentAlert") {
-                    Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing Agent Alerts"
+                    Write-ProgressHelper -Owned -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing Agent Alerts"
                     Copy-DbaAgentAlert -Source $server -Destination $secondaries -Force:$force -IncludeDefaults
                 }
 
                 if ($Exclude -notcontains "AgentProxy") {
-                    Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing Agent Proxy Accounts"
+                    Write-ProgressHelper -Owned -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing Agent Proxy Accounts"
                     Copy-DbaAgentProxy -Source $server -Destination $secondaries -Force:$force
                     foreach ($sec in $secondaries) {
                         if ($sec.JobServer) {
@@ -480,7 +481,7 @@ function Sync-DbaAvailabilityGroup {
                 }
 
                 if ($Exclude -notcontains "AgentSchedule") {
-                    Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing Agent Schedules"
+                    Write-ProgressHelper -Owned -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing Agent Schedules"
                     Copy-DbaAgentSchedule -Source $server -Destination $secondaries -Force:$force
                     foreach ($sec in $secondaries) {
                         if ($sec.JobServer) {
@@ -492,7 +493,7 @@ function Sync-DbaAvailabilityGroup {
                 }
 
                 if ($Exclude -notcontains "AgentJob") {
-                    Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing Agent Jobs"
+                    Write-ProgressHelper -Owned -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing Agent Jobs"
                     $splatGetJob = @{
                         SqlInstance = $server
                         Type        = "Local"
@@ -516,11 +517,11 @@ function Sync-DbaAvailabilityGroup {
                 }
 
                 if ($Exclude -notcontains "LoginPermissions") {
-                    Write-ProgressHelper -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing login permissions"
+                    Write-ProgressHelper -Owned -Activity $activity -StepNumber ($stepCounter++) -Message "Syncing login permissions"
                     Sync-DbaLoginPermission -Source $server -Destination $secondaries -Login $Login -ExcludeLogin $ExcludeLogin
                 }
             } finally {
-                Write-ProgressHelper -Activity $activity -Completed
+                Write-ProgressHelper -Owned -Activity $activity -Completed
                 # A throw or a stopped pipeline in one of the commands that copy passwords skips the disconnect above.
                 # SQL Server allows only one dedicated admin connection per instance, so it must not stay open.
                 if ($dacOpened) {

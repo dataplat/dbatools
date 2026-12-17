@@ -99,7 +99,8 @@ function Stop-DbaDbEncryption {
             try {
                 foreach ($db in $InputObject) {
                     $server = $db.Parent
-                    Write-ProgressHelper -StepNumber ($stepCounter++) -Message "Disabling encryption for $($db.Name) on $($server.Name)" -TotalSteps $InputObject.Count
+                    # Owned, so the bar of Disable-DbaDbEncryption is shown under this one and cannot end it (#10548)
+                    Write-ProgressHelper -Owned -StepNumber ($stepCounter++) -Message "Disabling encryption for $($db.Name) on $($server.Name)" -TotalSteps $InputObject.Count
                     try {
                         if ($db.EncryptionEnabled) {
                             $db | Disable-DbaDbEncryption -Confirm:$false
@@ -112,7 +113,7 @@ function Stop-DbaDbEncryption {
                     }
                 }
             } finally {
-                Write-ProgressHelper -Completed
+                Write-ProgressHelper -Owned -Completed
             }
         } else {
             # Parallel processing using runspaces

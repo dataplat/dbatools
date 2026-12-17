@@ -120,7 +120,8 @@ function Disable-DbaDbEncryption {
                         do {
                             Start-Sleep 1
                             $db.Refresh()
-                            Write-ProgressHelper -StepNumber ($stepCounter++) -Message "Disabling encryption for $($db.Name) on $($server.Name)" -TotalSteps 100
+                            # Owned, so the bar is shown under the bar of a calling command such as Stop-DbaDbEncryption instead of replacing it (#10548)
+                            Write-ProgressHelper -Owned -StepNumber ($stepCounter++) -Message "Disabling encryption for $($db.Name) on $($server.Name)" -TotalSteps 100
                             if ($stepCounter -eq 100) {
                                 $stepCounter = 0
                             }
@@ -128,7 +129,7 @@ function Disable-DbaDbEncryption {
                         }
                         while ($db.DatabaseEncryptionKey.EncryptionState -notin "Unencrypted", "None")
                     } finally {
-                        Write-ProgressHelper -Completed
+                        Write-ProgressHelper -Owned -Completed
                     }
 
                     if (-not $NoEncryptionKeyDrop) {
