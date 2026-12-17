@@ -132,17 +132,46 @@ limited to the PR while using the merged checkout to discover new callers.
 The PR title does not narrow coverage.
 
 The Windows runner fleet workflow covers controller, runner policy, janitor,
-fleet tests and the provisioning tools listed in `Get-AzureRelatedTest`.
-For those files and for additions and edits
-under `.claude/`, the Azure matrix keeps one worker running `dbatools.Tests.ps1`.
-That check scans PowerShell files for byte order marks and tabs.
+fleet tests and the provisioning tools listed in `Get-AzureUnreadScope`.
+The same function lists what no Azure job reads at all: the other workflows,
+the scripts and images of the other suites under `.github/scripts/` and
+`.github/docker/`, `.claude/`, editor and repository settings, and Markdown
+outside the folders of the module.
+For a PowerShell file among all of these, the Azure matrix keeps one worker
+running `dbatools.Tests.ps1`.
+That check scans PowerShell files for byte order marks, tabs and trailing spaces.
+Any other file among them selects nothing, whether it is added, edited or,
+outside the fleet, deleted.
 A mixed PR also runs the tests selected by its other files.
+A PR that changes nothing else plans no job: `authorize` ends green with a
+notice and `test` is skipped, so no VM starts.
+`ci-azure.yml`, `install-dbatools-library.ps1` and the library pin reach the
+worker and keep the full suite, like every path under `.github/` that the
+function does not list.
 The image build driver is a provisioning tool. The scripts it installs, the
 bootstrap and the matrix planner still run all scenarios. Deletions and renames
 also keep the full suite, even for fleet files. Unmapped shared changes, unknown
 sources and unavailable diffs retain full coverage. Check the hosted planning
 log for the path or command that caused a fallback.
 Dynamic invocation can escape static caller discovery.
+
+A PR run also starts no test job when the same plan already passed on the
+same files in that PR. `Get-AzureTestInputKey` hashes the plan together with
+the mode, content and path of every file in the merge checkout that a test can
+read. It leaves out what `Get-AzureUnreadScope` calls unread. After every test
+job of a PR run succeeded, the hosted `record` job stores an Actions cache
+entry named after that key. `authorize` looks the key up before it releases
+the matrix, without downloading anything. GitHub scopes an entry written by a
+PR run to the merge ref of that PR, so another PR or branch cannot supply one.
+
+A push that only touches another workflow, a script of another suite or a
+document keeps the key and reuses the result of the push before it. The key
+describes the merge commit, not the PR head. It therefore changes when
+development changes a file a test reads, when a push takes a file back to its
+state on development, and when the selection or the split of the tests
+changes. A failed, cancelled or superseded run records nothing. A re-run, a
+failed lookup and an evicted entry run the tests. GitHub evicts an entry that
+nobody read for seven days.
 
 Only nonempty scenarios request VMs on a planned run. The planner uses
 `Get-TestsForScenario` from `tests/appveyor.common.ps1` and the instance markers

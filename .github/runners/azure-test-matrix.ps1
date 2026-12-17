@@ -1,11 +1,14 @@
 # Plan on the hosted runner. Loading dbatools requires the Windows test environment,
 # so find callers from the checked-out sources without importing the module.
-function Get-AzureRelatedTest {
-    param($ModuleBase, $ChangedFiles, $Tests)
 
-    $sources = @()
-    $nestedHelpers = @()
-    $selected = @{}
+# The Azure job runs the module, its tests and the harness under tests/. It reads
+# nothing else of the checkout except through dbatools.Tests.ps1, whose style check
+# scans every PowerShell file for byte order marks, tabs and trailing spaces.
+# "general" is a PowerShell file that only this check reads, "none" a file that no
+# test reads. No answer means that the tests read the path or that nobody mapped it.
+function Get-AzureUnreadScope {
+    param($ModuleBase, [string]$Path)
+
     # Provisioning tools run outside the Windows test job. The image build
     # driver is one of these tools, but the scripts baked into the image are not.
     $fleetTools = @(
@@ -17,25 +20,67 @@ function Get-AzureRelatedTest {
         ".github/runners/deploy-controller.ps1"
         ".github/runners/fleet-environment.ps1"
         ".github/runners/fleet-request.ps1"
+        ".github/runners/Get-AzureEnvironmentChoice.ps1"
         ".github/runners/infra.ps1"
         ".github/runners/janitor-infra.ps1"
         ".github/runners/Register-FleetWebhook.ps1"
     )
-    foreach ($path in $ChangedFiles) {
-        if ($path -match "\.md$") {
-            continue
-        }
-        if (-not (Test-Path -LiteralPath (Join-Path $ModuleBase $path) -PathType Leaf)) {
-            Write-Host "Full suite required for missing or deleted path: $path"
-            return
-        }
+    # Other workflows, the scripts and images of the other suites, and editor, agent
+    # and repository settings. The list names what is known to be unread, so a new
+    # file under .github/ stays unmapped. Two files there do reach the worker:
+    # ci-azure.yml defines the job and appveyor.prep runs install-dbatools-library.ps1
+    # with the pin in dbatools-library-version.json. en-us/ is no part of the list either:
+    # Find-DbaCommand.Tests.ps1 rebuilds its index from the help file there.
+    $unread = @(
+        "^\.(?:aider|claude|devcontainer|vscode)/"
+        "^\.github/(?:ISSUE_TEMPLATE|docker|prompts)/"
+        "^\.github/workflows/(?!ci-azure\.yml$)"
+        "^\.github/scripts/(?!install-dbatools-library\.ps1$)"
+        "^\.github/(?:CODEOWNERS|FUNDING\.yml|actionlint\.yaml|dependabot\.yml|smo-resource-floors\.json)$"
+        "^\.(?:gitignore|markdownlint\.json)$"
+    ) -join "|"
+    # Markdown is documentation, except in a folder of the module. dbatools.psm1 imports
+    # every file of private/configurations and opt, whatever its extension.
+    if ($Path -match "\.md$" -and $Path -cnotmatch "^(?:bin|opt|private|public|xml)/") {
+        return "none"
+    }
+    $exists = Test-Path -LiteralPath (Join-Path $ModuleBase $Path) -PathType Leaf
+    if ($Path -cnotmatch $unread) {
         # The Windows runner-tests workflow covers fleet logic separately.
         # Keep the module smoke check and continue checking every other path.
         # Changes to the matrix planner, image or bootstrap still need all lanes.
         # Only the general module check scans PowerShell files under .claude/.
-        if ($path -clike ".claude/*" -or $path -cin $fleetTools -or
-            $path -ceq "tests/dbatools.CommandStructure.ps1" -or
-            $path -cmatch "^\.github/runners/(?:controller/|tests/[^/]+\.Tests\.ps1$|(?:runner-policy|janitor-runbook)\.ps1$)") {
+        $fleet = $Path -cin $fleetTools -or
+            $Path -cmatch "^\.github/runners/(?:controller/|tests/[^/]+\.Tests\.ps1$|(?:runner-policy|janitor-runbook)\.ps1$)"
+        # A deleted fleet file keeps the full suite.
+        if (-not $fleet -or -not $exists) {
+            return
+        }
+    }
+    # Nothing is left to scan of a deleted file.
+    if ($exists -and $Path -match "\.ps[dm]?1$") {
+        return "general"
+    }
+    "none"
+}
+
+function Get-AzureRelatedTest {
+    param($ModuleBase, $ChangedFiles, $Tests)
+
+    $sources = @()
+    $nestedHelpers = @()
+    $selected = @{}
+    foreach ($path in $ChangedFiles) {
+        $scope = Get-AzureUnreadScope -ModuleBase $ModuleBase -Path $path
+        if ($scope -eq "none") {
+            continue
+        }
+        if (-not $scope -and -not (Test-Path -LiteralPath (Join-Path $ModuleBase $path) -PathType Leaf)) {
+            Write-Host "Full suite required for missing or deleted path: $path"
+            return
+        }
+        # The general test dot-sources the command structure analyzer.
+        if ($scope -eq "general" -or $path -ceq "tests/dbatools.CommandStructure.ps1") {
             $selected["dbatools.Tests.ps1"] = $true
             continue
         }
@@ -156,6 +201,49 @@ function Get-AzureRelatedTest {
         }
     }
     $Tests | Where-Object { $selected[$PSItem.Name] }
+}
+
+# Name what a plan tests: the plan itself and every file of the checkout that a test
+# can read, with its mode and content. Equal keys mean the same tests on the same
+# files, so a result can stand for both. A file that no test reads is left out, and a
+# change to it keeps the key. Compare checkouts, never the heads of a PR: the tests run
+# on the merge commit, which also changes when development moves or when a push takes
+# a file back to its state on development.
+function Get-AzureTestInputKey {
+    param(
+        [Parameter(Mandatory)]
+        [string]$ModuleBase,
+        [Parameter(Mandatory)]
+        [string]$HeadSha,
+        [Parameter(Mandatory)]
+        [string]$Plan
+    )
+
+    # No key means that no result is reused, so every failure here runs the tests.
+    $entries = @()
+    if ($HeadSha -match "^[a-f0-9]{40}$" -and (git -C $ModuleBase rev-parse HEAD) -eq $HeadSha) {
+        $entries = @(git -C $ModuleBase ls-tree -r $HeadSha)
+    }
+    if ($LASTEXITCODE -ne 0 -or -not $entries.Count) {
+        Write-Warning "Git could not list the files of the planned checkout. No earlier result is reused."
+        $global:LASTEXITCODE = 0
+        return
+    }
+    $read = foreach ($entry in $entries) {
+        # Mode, type and object id, then a tab and the path.
+        $path = ($entry -split "\t", 2)[1]
+        if ((Get-AzureUnreadScope -ModuleBase $ModuleBase -Path $path) -ne "none") {
+            $entry
+        }
+    }
+    $text = (@($read) + $Plan) -join "`n"
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text))
+    } finally {
+        $sha256.Dispose()
+    }
+    -join ($hash | ForEach-Object { $PSItem.ToString("x2") })
 }
 
 function Get-AzureTestSeconds {
@@ -332,6 +420,13 @@ function New-AzureTestMatrix {
                 Write-Warning "Git could not compare the PR revisions. Selecting every enabled test."
                 $global:LASTEXITCODE = 0
             } else {
+                # A change that no test reads needs no worker at all. An empty
+                # comparison is no such change and keeps the full suite below.
+                $read = @($paths | Where-Object { (Get-AzureUnreadScope -ModuleBase $ModuleBase -Path $PSItem) -ne "none" })
+                if ($paths.Count -and -not $read.Count) {
+                    Write-Host "::notice::Tests skipped: this pull request changes no file that an Azure test reads."
+                    return [pscustomobject]@{ include = @() }
+                }
                 $splatSelection = @{
                     ModuleBase   = $ModuleBase
                     ChangedFiles = $paths

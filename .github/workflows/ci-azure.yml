@@ -92,6 +92,9 @@ jobs:
     outputs:
       runner-label: ${{ steps.fleet.outputs.runner-label }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      jobs: ${{ steps.plan.outputs.jobs }}
+      key: ${{ steps.plan.outputs.key }}
+      passed: ${{ steps.passed.outputs.cache-hit }}
       run-ci: ${{ steps.policy.outputs.run-ci }}
     steps:
       - name: Check whether this run needs Azure workers
@@ -262,11 +265,47 @@ jobs:
           $matrix = New-AzureTestMatrix @splatPlan
           $json = $matrix | ConvertTo-Json -Depth 5 -Compress
           "matrix=$json" >> $env:GITHUB_OUTPUT
+          # A change that no test reads plans no job, and an empty matrix is an error.
+          $jobs = @($matrix.include).Count
+          "jobs=$jobs" >> $env:GITHUB_OUTPUT
+          if ($env:GITHUB_EVENT_NAME -eq "pull_request" -and $jobs) {
+              # Names the planned tests and every file of this checkout that they can read.
+              $splatKey = @{
+                  ModuleBase = $PWD.Path
+                  HeadSha    = $env:DBATOOLS_BUILD_SHA
+                  Plan       = $json
+              }
+              "key=$(Get-AzureTestInputKey @splatKey)" >> $env:GITHUB_OUTPUT
+          }
+
+      # An entry with this key exists only when the record job below wrote it, after every
+      # test of an earlier run passed with the same plan on the same files. Only runs of a
+      # pull request write one, and GitHub scopes what they write to the merge ref of that
+      # pull request: a later run of the same pull request can read it, another pull request
+      # or branch cannot. A push that only touches another workflow, a script of another
+      # suite or a document therefore finds the entry of the push before it. A change to the
+      # module, a test or the harness changes the key, also when it arrives through
+      # development or takes a file back to its state there.
+      # A re-run is deliberate and runs the tests. So does a failed lookup.
+      - name: Look for a passed run of the same tests on the same files
+        if: steps.plan.outputs.key != '' && github.run_attempt == 1
+        id: passed
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ci-azure-passed
+          key: ci-azure-passed-${{ steps.plan.outputs.key }}
+          lookup-only: true
+
+      - name: Report the reused result
+        if: steps.passed.outputs.cache-hit == 'true'
+        shell: bash
+        run: echo "::notice::Tests skipped. The same tests already passed on the same files in this pull request."
 
   test:
     name: test (${{ matrix.label }})
     needs: authorize
-    if: needs.authorize.outputs.run-ci == 'true'
+    if: needs.authorize.outputs.run-ci == 'true' && needs.authorize.outputs.jobs != '0' && needs.authorize.outputs.passed != 'true'
     runs-on:
       - self-hosted
       - ${{ needs.authorize.outputs.runner-label || 'dbatools-modern' }}
@@ -413,3 +452,26 @@ jobs:
       # runner-reconcile.yml a worker slot had freed up, the way AppVeyor replenishes
       # one as soon as a matrix job ends. The controller learns the same thing from the
       # workflow_job.completed webhook, without a step in the critical path.
+
+  record:
+    # The only writer of the entries that authorize looks for. It needs every job of the
+    # matrix to succeed, so a failed, cancelled or skipped test job records nothing.
+    name: record passed tests
+    needs: [authorize, test]
+    if: github.event_name == 'pull_request' && needs.test.result == 'success' && needs.authorize.outputs.key != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Name what passed
+        shell: bash
+        env:
+          CI_KEY: ${{ needs.authorize.outputs.key }}
+        run: printf '%s\n' "$CI_KEY" > ci-azure-passed
+
+      - name: Remember that these tests passed on these files
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ci-azure-passed
+          key: ci-azure-passed-${{ needs.authorize.outputs.key }}
