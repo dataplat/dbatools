@@ -190,16 +190,11 @@ Describe "Decision inputs" -Tag UnitTests {
     It "allows the partner label for modern CI and limits PS3 smoke to the existing fleets" {
         $existing = @($script:primary, $script:secondary)
         $modern = $existing + $script:environments.partner.runnerLabel
-        $expected = @{
-            "ci-azure"  = $modern
-            "ps3-smoke" = $existing
-        }
-        $workflowRoot = "$PSScriptRoot/../../workflows"
-        foreach ($workflow in $expected.Keys) {
-            $source = Get-Content "$workflowRoot/$workflow.yml" -Raw
-            $source -match "(?m)^\s+([a-z0-9|-]+)\) return 0 ;;" | Should -BeTrue
-            ($Matches[1] -split "\|") | Should -Be $expected[$workflow]
-        }
+        $source = Get-Content "$PSScriptRoot/../../workflows/ci-azure-fleet.yml" -Raw
+        $source -match "(?m)^\s+([a-z0-9|-]+)\) ttl=4500 ;;" | Should -BeTrue
+        ($Matches[1] -split "\|") | Should -Be $existing
+        $source -match "(?m)^\s+([a-z0-9-]+)\) ttl=2100 ;;" | Should -BeTrue
+        $Matches[1] | Should -Be $script:environments.partner.runnerLabel
         $labels = Get-Content "$PSScriptRoot/../../actionlint.yaml" | Where-Object { $PSItem -match "^    - dbatools-modern" }
         ($labels -replace "^    - ", "") | Should -Be $modern
     }
@@ -378,7 +373,7 @@ Describe "Partner routing" -Tag UnitTests {
     }
 }
 
-Describe "Scheduled fleet decision" -Tag UnitTests {
+Describe "Azure fleet decision" -Tag UnitTests {
     BeforeEach {
         Copy-Item "$PSScriptRoot/../Get-AzureEnvironmentChoice.ps1" $TestDrive
         Copy-Item "$PSScriptRoot/../fleet-environment.ps1" $TestDrive

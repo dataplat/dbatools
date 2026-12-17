@@ -1,7 +1,5 @@
 name: Choose the Azure runner fleet
 on:
-  schedule:
-    - cron: "7,37 * * * *"
   workflow_dispatch:
 
 permissions:

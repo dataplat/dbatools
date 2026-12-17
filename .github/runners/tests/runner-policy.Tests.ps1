@@ -1229,7 +1229,7 @@ Describe "Runner workflow policy wiring" {
     }
 
     It "gates the self-hosted CI job behind potato authorization" {
-        $script:CiWorkflow | Should -Match "(?s)authorize:.*Unmarked potato push.*test:.*needs: authorize"
+        $script:CiWorkflow | Should -Match "(?s)authorize:.*Unmarked potato push.*fleet:.*needs: authorize.*test:.*needs: \[authorize, fleet\]"
         $script:CiWorkflow | Should -Match "\[do ci\]"
     }
 
@@ -1294,7 +1294,7 @@ Describe "Runner workflow policy wiring" {
         $record | Should -Not -Match "always\(\)|continue-on-error|failure\(\)|cancelled\(\)"
         # A test job that tolerates a failed step would still report success to the record job.
         $test = [regex]::Match($script:CiWorkflow, "(?s)\r?\n  test:\r?\n.*?\r?\n  record:\r?\n").Value
-        $test | Should -Match "(?m)^    needs: authorize\r?$"
+        $test | Should -Match "(?m)^    needs: \[authorize, fleet\]\r?$"
         $test | Should -Not -Match "continue-on-error"
         [regex]::Matches($script:CiWorkflow, "actions/cache/save@").Count | Should -Be 1
         [regex]::Matches($script:CiWorkflow, "actions/cache@").Count | Should -Be 0

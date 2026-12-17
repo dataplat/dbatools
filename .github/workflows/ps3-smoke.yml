@@ -32,78 +32,23 @@ env:
   ZIP_BASE: https://codeload.github.com/${{ github.repository }}/zip/refs/heads/${{ github.ref_name }}
 
 jobs:
+  fleet:
+    permissions:
+      actions: write
+    uses: ./.github/workflows/ci-azure-fleet.yml
+    with:
+      runner_label: ${{ inputs.runner_label || '' }}
+
   ps3-smoke:
+    needs: fleet
     runs-on: ubuntu-latest
     timeout-minutes: 55
     steps:
-      - name: Choose the Azure runner fleet
-        id: fleet
-        continue-on-error: true
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REQUESTED_LABEL: ${{ inputs.runner_label }}
-        run: |
-          set -uo pipefail
-          is_known() {
-            case "$1" in
-              dbatools-modern|dbatools-modern-msdn) return 0 ;;
-              *) return 1 ;;
-            esac
-          }
-          label="dbatools-modern"
-          source="fallback: no decision"
-          if [ -n "${REQUESTED_LABEL:-}" ]; then
-            if ! is_known "$REQUESTED_LABEL"; then
-              echo "::error::Unknown runner_label."
-              exit 1
-            fi
-            label="$REQUESTED_LABEL"
-            source="dispatch input"
-          else
-            run=$(timeout 30 gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci-azure-environment.yml/runs" \
-              -f branch=development -f status=completed -f per_page=1 \
-              --jq '.workflow_runs[0] | select(. != null)
-                | select(.conclusion == "success" and .head_branch == "development")
-                | select(.event == "schedule" or .event == "workflow_dispatch")
-                | select(.repository.full_name == env.GITHUB_REPOSITORY)
-                | select(.head_repository.full_name == env.GITHUB_REPOSITORY)
-                | select(.run_attempt == 1)
-                | .id' 2>/dev/null) || run=""
-            if [[ "$run" =~ ^[0-9]+$ ]]; then
-              job=$(timeout 30 gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/attempts/1/jobs" \
-                --jq '.jobs
-                  | select(length == 2 and all(.[]; .conclusion == "success"))
-                  | {d: [.[] | select(.name == "decide")], r: [.[] | select(.name | startswith("route "))]}
-                  | select((.d | length) == 1 and (.r | length) == 1)
-                  | "\(.r[0].name)|\(.d[0].completed_at)"' 2>/dev/null) || job=""
-              routed="${job%%|*}"
-              routed="${routed#route }"
-              stamp="${job#*|}"
-              decided=""
-              if [[ "$stamp" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
-                decided=$(date -u -d "$stamp" +%s 2>/dev/null) || decided=""
-              fi
-              now=$(date -u +%s)
-              if is_known "$routed" && [[ "$decided" =~ ^[0-9]+$ ]] &&
-                [ $((now - decided)) -ge 0 ] && [ $((now - decided)) -le 4500 ]; then
-                label="$routed"
-                source="check run $run"
-              else
-                source="fallback: decision missing, unknown or older than 75 minutes"
-              fi
-            else
-              source="fallback: the latest check did not succeed or was re-run"
-            fi
-          fi
-          echo "::notice::Azure runner fleet: $label ($source)"
-          echo "runner-label=$label" >> "$GITHUB_OUTPUT"
-
       - name: Resolve the Azure account for boot and cleanup
         id: azure
         shell: bash
         env:
-          LABEL: ${{ steps.fleet.outputs.runner-label }}
+          LABEL: ${{ needs.fleet.outputs.runner-label }}
           PRIMARY_CLIENT: ${{ vars.AZURE_CLIENT_ID }}
           PRIMARY_TENANT: ${{ vars.AZURE_TENANT_ID }}
           PRIMARY_SUB: ${{ vars.AZURE_SUBSCRIPTION_ID }}
