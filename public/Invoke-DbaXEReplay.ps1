@@ -8,8 +8,6 @@ function Invoke-DbaXEReplay {
 
         The function works by collecting SQL queries from the Extended Event stream, writing them to a temporary SQL file with proper batch separators, then executing the file using sqlcmd to ensure batches run correctly. This approach allows you to replay production workloads in test environments to validate performance changes, test capacity, or troubleshoot query behavior under realistic conditions.
 
-        The queries go to a temporary staging file while the events arrive, and are copied into the file that sqlcmd reads when the last event has arrived. The staging file is removed as soon as it is closed, and the file for sqlcmd after the replay, also when the replay fails. When the command that sends the events stops with a terminating error, the staging file is removed when PowerShell releases it, on Windows at the latest when PowerShell ends. A query that cannot be written to the staging file stops the command before anything is replayed.
-
         By default, it processes sql_batch_completed and rpc_completed events, but you can filter to specific event types. The replay maintains the original SQL structure while allowing you to redirect the workload to different databases or instances as needed.
 
     .PARAMETER SqlInstance
@@ -103,7 +101,6 @@ function Invoke-DbaXEReplay {
     begin {
         # Set before anything can stop, so that the cleanup in the end block never sees a variable of the caller.
         $filename = $null
-        $stagingWriter = $null
         #Variable marked as unused by PSScriptAnalyzer
         #$querycolumns = 'statement', 'batch_text'
 
@@ -154,22 +151,18 @@ function Invoke-DbaXEReplay {
             $parts -join " "
         }
 
-        # The statements go to a staging file that is removed as soon as it is closed. PowerShell does not run the end block
-        # of a command whose upstream command fails, so a replay file written here and in the process block stayed in the
-        # temp folder then, with the captured statements in it (#10926). A clean block, which would run, cannot be parsed
-        # by Windows PowerShell. The staging file is closed when .NET collects its stream, on Windows at the latest when
-        # the process ends, and the operating system removes it then. In memory, the statements of a long capture could
-        # exceed what .NET can hold. No other process can open the staging file, so the end block copies it into the
-        # replay file that sqlcmd reads.
-        try {
-            $stagingPath = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "dbatools-replay-$(Get-Random).staging")
-            $stagingShare = [System.IO.FileShare]::Read -bor [System.IO.FileShare]::Delete
-            $stagingStream = New-Object System.IO.FileStream($stagingPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::ReadWrite, $stagingShare, 65536, [System.IO.FileOptions]::DeleteOnClose)
-            $stagingWriter = New-Object System.IO.StreamWriter($stagingStream, (New-Object System.Text.UTF8Encoding($false)))
-        } catch {
-            Stop-Function -Message "Could not create the staging file for the statements in $([System.IO.Path]::GetTempPath())." -ErrorRecord $_
-            return
-        }
+        # The random part keeps two replays that start in the same minute from sharing one file. Path.Combine and not a
+        # backslash: on Linux and macOS the file methods of .NET below keep a backslash as a character of the file name.
+        $timestamp = (Get-Date -Format yyyyMMddHHmm)
+        $filename = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "dbatools-replay-$timestamp-$(Get-Random).sql")
+
+        # The file starts with the byte order mark of UTF-8. Without a mark every sqlcmd reads the file in an encoding
+        # of its own: the ODBC sqlcmd in the ANSI code page, the Go sqlcmd as UTF-8. Add-Content writes the ANSI code page
+        # in Windows PowerShell and UTF-8 without a mark in PowerShell 7, so one of the two would break the characters
+        # outside ASCII. With the mark the ODBC sqlcmd 17 and 18 and the Go sqlcmd all read the file as UTF-8. The Go
+        # sqlcmd does not know the -f option, so the code page cannot be passed instead.
+        $fileEncoding = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllBytes($filename, (New-Object System.Text.UTF8Encoding($true)).GetPreamble())
     }
     process {
         if (Test-FunctionInterrupt) { return }
@@ -179,20 +172,14 @@ function Invoke-DbaXEReplay {
             return
         }
 
-        # A statement that cannot be staged stops the replay. Without it, the end block would replay a workload that misses it.
-        try {
-            if ($InputObject.statement) {
-                if ($InputObject.statement -notmatch "ALTER EVENT SESSION") {
-                    $stagingWriter.Write("$($InputObject.statement)`r`nGO`r`n")
-                }
-            } else {
-                if ($InputObject.batch_text -notmatch "ALTER EVENT SESSION") {
-                    $stagingWriter.Write("$($InputObject.batch_text)`r`nGO`r`n")
-                }
+        if ($InputObject.statement) {
+            if ($InputObject.statement -notmatch "ALTER EVENT SESSION") {
+                [System.IO.File]::AppendAllText($filename, "$($InputObject.statement)`r`nGO`r`n", $fileEncoding)
             }
-        } catch {
-            Stop-Function -Message "Could not write a statement to the staging file, so nothing is replayed." -ErrorRecord $_ -Target $InputObject
-            return
+        } else {
+            if ($InputObject.batch_text -notmatch "ALTER EVENT SESSION") {
+                [System.IO.File]::AppendAllText($filename, "$($InputObject.batch_text)`r`nGO`r`n", $fileEncoding)
+            }
         }
     }
     end {
@@ -200,33 +187,6 @@ function Invoke-DbaXEReplay {
         # early or throws under -EnableException.
         try {
             if (Test-FunctionInterrupt) { return }
-
-            # The random part keeps two replays that start in the same minute from sharing one file. Path.Combine and not a
-            # backslash: on Linux and macOS the file methods of .NET below keep a backslash as a character of the file name.
-            $timestamp = (Get-Date -Format yyyyMMddHHmm)
-            $filename = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "dbatools-replay-$timestamp-$(Get-Random).sql")
-
-            # The file starts with the byte order mark of UTF-8. Without a mark every sqlcmd reads the file in an encoding
-            # of its own: the ODBC sqlcmd in the ANSI code page, the Go sqlcmd as UTF-8. Add-Content writes the ANSI code page
-            # in Windows PowerShell and UTF-8 without a mark in PowerShell 7, so one of the two would break the characters
-            # outside ASCII. With the mark the ODBC sqlcmd 17 and 18 and the Go sqlcmd all read the file as UTF-8. The Go
-            # sqlcmd does not know the -f option, so the code page cannot be passed instead.
-            # The mark comes first, then the bytes of the staging file, which holds the statements as UTF-8 without a mark.
-            try {
-                $stagingWriter.Flush()
-                $replayStream = New-Object System.IO.FileStream($filename, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write)
-                try {
-                    $byteOrderMark = (New-Object System.Text.UTF8Encoding($true)).GetPreamble()
-                    $replayStream.Write($byteOrderMark, 0, $byteOrderMark.Length)
-                    $stagingWriter.BaseStream.Position = 0
-                    $stagingWriter.BaseStream.CopyTo($replayStream)
-                } finally {
-                    $replayStream.Dispose()
-                }
-            } catch {
-                Stop-Function -Message "Could not write the replay file $filename, so nothing is replayed." -ErrorRecord $_ -Target $filename
-                return
-            }
 
             foreach ($instance in $SqlInstance) {
                 try {
@@ -368,10 +328,6 @@ function Invoke-DbaXEReplay {
                 }
             }
         } finally {
-            # Closing the staging file removes it.
-            if ($stagingWriter) {
-                $stagingWriter.Dispose()
-            }
             # Removed with the file methods of .NET that wrote it, so that both see the same path on every platform.
             if ($filename) {
                 try {
