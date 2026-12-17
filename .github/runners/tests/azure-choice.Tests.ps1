@@ -342,6 +342,7 @@ Describe "Scheduled fleet decision" -Tag UnitTests {
         $script:msdnCost = 125
         $script:partnerCost = 139
         Mock Connect-FleetReader { }
+        Mock Read-PartnerBudget { }
         Mock Read-PreviousFleet { "dbatools-modern-msdn" }
         Mock Read-FleetArm { @{ state = "Enabled" } }
         Mock Read-FleetHours { @{} }
@@ -376,14 +377,47 @@ Describe "Scheduled fleet decision" -Tag UnitTests {
         Should -Invoke Connect-FleetReader -Times 1 -Exactly
     }
 
-    It "uses sponsorship for <_>" -ForEach @("disabled", "limit", "empty bill", "wrong subscription") {
+    It "uses sponsorship for <_>" -ForEach @("disabled", "limit", "empty bill", "missing budget", "wrong subscription") {
         switch ($PSItem) {
             "disabled" { $env:CI_AZURE_PARTNER_ENABLED = "" }
             "limit" { $script:partnerCost = 140 }
+            "missing budget" { Mock Read-PartnerBudget { throw "missing" } }
             "empty bill" { $script:partnerCost = $null }
             "wrong subscription" { $env:AZURE_SUBSCRIPTION_ID_PARTNER = $env:AZURE_SUBSCRIPTION_ID_MSDN }
         }
         Invoke-FleetDecision
         Get-Content $env:GITHUB_OUTPUT | Should -Be "label=dbatools-modern"
+    }
+}
+
+Describe "Partner budget verification" -Tag UnitTests {
+    It "requires active group-wide alerts and two distinct recipients at the ceiling" {
+        $budget = @{
+            category      = "Cost"
+            timeGrain     = "Monthly"
+            amount        = 150
+            currentSpend  = @{ unit = "USD" }
+            timePeriod    = @{ startDate = [datetime]::UtcNow.AddDays(-1); endDate = [datetime]::UtcNow.AddYears(1) }
+            notifications = @{}
+        }
+        foreach ($amount in 100, 125, 140, 150) {
+            $budget.notifications."actual$amount" = @{
+                enabled       = $true
+                thresholdType = "Actual"
+                operator      = "GreaterThanOrEqualTo"
+                threshold     = [math]::Round($amount / 1.5, 6)
+                contactEmails = @("one", "two")
+            }
+        }
+        $data = $budget | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+        $data | Add-Member -NotePropertyName filter -NotePropertyValue ([pscustomobject]@{})
+        Assert-PartnerBudget -Budget $data -Amount 150
+        $data.notifications.actual150.contactEmails = @("one", "one")
+        { Assert-PartnerBudget -Budget $data -Amount 150 } | Should -Throw "*notification*"
+        $data.notifications.actual150.contactEmails = @("one", "two")
+        $data.notifications.actual125.enabled = $false
+        { Assert-PartnerBudget -Budget $data -Amount 150 } | Should -Throw "*notification*"
+        $data.filter = [pscustomobject]@{ tags = @("subset") }
+        { Assert-PartnerBudget -Budget $data -Amount 150 } | Should -Throw "*budget*"
     }
 }

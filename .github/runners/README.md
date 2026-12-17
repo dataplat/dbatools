@@ -68,8 +68,11 @@ Before considering activation, verify all of the following with the subscription
 2. Use `-Environment partner` with the provisioning scripts. Import both the
    modern and legacy images into `dbatoolsGallery` in that group. Build them
    elsewhere to avoid an unmetered scratch group. Run `infra.ps1` with the
-   modern image ID and outage alerts. Verify the $150 group budget and Owner
-   alerts. The subscription administrator may need to provision the custom
+   modern image ID and outage alerts. Provisioning and runtime checks require
+   an existing unfiltered monthly USD budget named `dbatools-ci-spending-alerts`.
+   Maintain actual-cost notifications `actual100`, `actual125`, `actual140` and
+   `actual150` separately in Azure, with two recipients at $150. Use the
+   greater-than-or-equal operator. Renew the budget before it expires. The subscription administrator may need to provision the custom
    role and role assignments.
 3. Deploy the hourly janitor and controller with the same lease checks as MSDN.
    The subscription administrators control these hosts and can inspect jobs

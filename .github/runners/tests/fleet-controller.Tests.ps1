@@ -1710,6 +1710,7 @@ Describe "Partner controller spending check" -Tag UnitTests {
                 Mock Get-ArmToken { "fixture" }
                 Mock Test-FleetDryRun { $false }
                 Mock Invoke-ArmWeb { }
+                Mock Read-PartnerBudget { }
                 Mock Read-FleetHours { @{} }
                 Mock Read-FleetCost {
                     if ($ResourceGroup -eq "fixture" -and $Subscription -eq "sub") {
@@ -1720,6 +1721,10 @@ Describe "Partner controller spending check" -Tag UnitTests {
                 Test-PartnerGrowth -Additional 1 | Should -BeTrue
                 Test-PartnerGrowth -Additional 5 | Should -BeFalse
                 Test-PartnerGrowth -Additional 1 -MinimumExisting 4 | Should -BeFalse
+                $snapshot.Nominal = 4
+                Set-FleetCapacity -Snapshot $snapshot -NewCapacity 5
+                Should -Invoke Invoke-ArmWeb -Times 0
+                $snapshot.Nominal = 1
                 Mock Read-FleetHours { $LiveCount.Value = 4; @{} }
                 Test-PartnerGrowth -Additional 1 | Should -BeFalse
                 Mock Read-FleetHours { throw "throttled" }

@@ -2390,9 +2390,9 @@ function Set-FleetCapacity {
         return
     }
     if ($NewCapacity -gt $capacity -and $script:Fleet.RunnerLabel -eq $script:PartnerPolicy.runnerLabel) {
-        # Nominal capacity drifts after individual deletes. Reserve for the
-        # physical membership plus the increment this PATCH would purchase.
-        $existing = @($Snapshot.State.Vms).Count
+        # Reserve at least the full nominal target, even during inventory
+        # drift, and count any extra machines still visible in either read.
+        $existing = [math]::Max([int]$capacity, @($Snapshot.State.Vms).Count)
         if (-not (Test-PartnerGrowth -Additional ($NewCapacity - $capacity) -MinimumExisting $existing)) {
             Write-Warning "Partner spend unavailable or projected over the limit. Skipping growth."
             return

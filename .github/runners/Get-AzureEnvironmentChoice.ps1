@@ -367,6 +367,33 @@ resources
     Get-FleetVmHours @splatHours
 }
 
+function Assert-PartnerBudget {
+    param($Budget, [decimal]$Amount)
+    $now = [datetimeoffset]::UtcNow
+    if ($Budget.amount -ne $Amount -or $Budget.timeGrain -ne "Monthly" -or $Budget.category -ne "Cost" -or
+        $Budget.currentSpend.unit -cne "USD" -or $Budget.filter.PSObject.Properties.Name -or
+        -not $Budget.timePeriod.startDate -or [datetimeoffset]$Budget.timePeriod.startDate -gt $now -or
+        [datetimeoffset]$Budget.timePeriod.endDate -le $now) {
+        throw "Missing or invalid partner group budget"
+    }
+    foreach ($dollars in 100, 125, 140, 150) {
+        $alert = $Budget.notifications."actual$dollars"
+        $required = if ($dollars -eq 150) { 2 } else { 1 }
+        if ($alert.enabled -ne $true -or $alert.thresholdType -ne "Actual" -or $alert.operator -ne "GreaterThanOrEqualTo" -or
+            [math]::Round($Amount * [decimal]$alert.threshold / 100, 2) -ne $dollars -or
+            @($alert.contactEmails | Where-Object { $PSItem } | Sort-Object -Unique).Count -lt $required) {
+            throw "Missing partner spending notification"
+        }
+    }
+}
+
+function Read-PartnerBudget {
+    param([string]$Subscription, $Entry)
+    $scope = "https://management.azure.com/subscriptions/$Subscription/resourceGroups/$($Entry.resourceGroup)"
+    $uri = "$scope/providers/Microsoft.Consumption/budgets/dbatools-ci-spending-alerts?api-version=2024-08-01"
+    Assert-PartnerBudget -Budget (Read-FleetArm -Uri $uri).properties -Amount $Entry.budgetUsd
+}
+
 function Test-PartnerSpend {
     param([string]$Subscription, [string]$ResourceGroup, [int]$Additional, [int]$MinimumExisting = 0)
     $entries = (Get-Content "$PSScriptRoot/azure-environments.json" -Raw | ConvertFrom-Json).environments
@@ -375,6 +402,7 @@ function Test-PartnerSpend {
         return $false
     }
     $entry.resourceGroup = $ResourceGroup
+    Read-PartnerBudget -Subscription $Subscription -Entry $entry
     $period = Get-FleetPeriod -Now ([datetimeoffset]::UtcNow) -StartDay $entry.spendLimit.billingPeriodStartDay
     $splatRead = @{
         Subscription  = $Subscription
@@ -475,6 +503,9 @@ function Get-FleetAssessment {
             throw "Incomplete identity"
         }
         Connect-FleetReader -Tenant $tenant -Client $client
+        if ($costGroup) {
+            Read-PartnerBudget -Subscription $subscription -Entry $entry
+        }
         $status.SignedIn = "ok"
         $readings.SignedIn = $true
     } catch {
