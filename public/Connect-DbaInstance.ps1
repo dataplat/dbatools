@@ -76,6 +76,7 @@ function Connect-DbaInstance {
     .PARAMETER FailoverPartner
         Specifies the failover partner server name for database mirroring configurations.
         Use this when connecting to databases configured for database mirroring to enable automatic failover if the primary server becomes unavailable.
+        SqlClient needs a database together with a failover partner, so without -Database (or a database in -AppendConnectionString) the connection uses master.
 
     .PARAMETER LockTimeout
         Sets the lock timeout in seconds for transactions on this connection.
@@ -1138,8 +1139,9 @@ function Connect-DbaInstance {
                     $sqlConnectionInfo.AdditionalParameters += "$AppendConnectionString;"
                 }
                 if ($FailoverPartner) {
-                    Write-Message -Level Debug -Message "AdditionalParameters will be appended by 'FailoverPartner=$FailoverPartner;'"
-                    $sqlConnectionInfo.AdditionalParameters += "FailoverPartner=$FailoverPartner;"
+                    # Microsoft.Data.SqlClient knows only the keyword with the space and refuses FailoverPartner
+                    Write-Message -Level Debug -Message "AdditionalParameters will be appended by 'Failover Partner=$FailoverPartner;'"
+                    $sqlConnectionInfo.AdditionalParameters += "Failover Partner=$FailoverPartner;"
                 }
                 if ($MultiSubnetFailover) {
                     Write-Message -Level Debug -Message "AdditionalParameters will be appended by 'MultiSubnetFailover=True;'"
@@ -1149,7 +1151,8 @@ function Connect-DbaInstance {
                     Write-Message -Level Debug -Message "AdditionalParameters will be appended by 'Column Encryption Setting=enabled;'"
                     $sqlConnectionInfo.AdditionalParameters += 'Column Encryption Setting=enabled;'
                 }
-                if (Test-Bound -ParameterName "ConnectRetryCount", "ConnectRetryInterval", "ConnectTimeout") {
+                $needsFailoverCatalog = $FailoverPartner -and -not $Database
+                if ($needsFailoverCatalog -or (Test-Bound -ParameterName "ConnectRetryCount", "ConnectRetryInterval", "ConnectTimeout")) {
                     if ($sqlConnectionInfo.AdditionalParameters) {
                         $connectionOptionStringBuilder = New-Object -TypeName Microsoft.Data.SqlClient.SqlConnectionStringBuilder -ArgumentList $sqlConnectionInfo.AdditionalParameters
                     } else {
@@ -1167,6 +1170,11 @@ function Connect-DbaInstance {
                         # ConnectionTimeout is set through SqlConnectionInfo below. Removing a value from
                         # AdditionalParameters makes the explicit parameter win over AppendConnectionString.
                         $null = $connectionOptionStringBuilder.Remove("Connect Timeout")
+                    }
+                    if ($needsFailoverCatalog -and -not $connectionOptionStringBuilder["Initial Catalog"]) {
+                        # SqlClient needs a nonempty catalog before it can build a connection with a failover partner.
+                        Write-Message -Level Debug -Message "Database will be set to 'master', because a failover partner needs a database"
+                        $connectionOptionStringBuilder["Initial Catalog"] = "master"
                     }
                     $sqlConnectionInfo.AdditionalParameters = $connectionOptionStringBuilder.ConnectionString
                 }
