@@ -1158,6 +1158,19 @@ Describe "fail-closed settings" {
         { Initialize-FleetContext } | Should -Throw "*RUNNER_LABEL*msdn*"
     }
 
+    It "binds the partner to the digest of the actual subscription" {
+        $env:SUBSCRIPTION_ID = [guid]::NewGuid().ToString()
+        $env:RUNNER_LABEL = "dbatools-modern-partner"
+        $env:DEMAND_POOLS = (Get-FleetConfig).BOOST_USERS + " community"
+        { Initialize-FleetContext } | Should -Throw "*RUNNER_LABEL*partner*"
+        $bytes = [Text.Encoding]::UTF8.GetBytes($env:SUBSCRIPTION_ID)
+        $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace("-", "")
+        $path = Join-Path $TestDrive "partner.psd1"
+        $config = Get-Content "$script:ControllerRoot/fleet-config.psd1" -Raw
+        $config -replace "sha256:[a-f0-9]{64}", "sha256:$hash" | Set-Content $path
+        (Initialize-FleetContext -ConfigPath $path).SingletonDuties | Should -BeFalse
+    }
+
     It "supports the original configuration without a list" {
         $path = Join-Path $TestDrive "single.psd1"
         Set-Content -Path $path -Value "@{ RUNNER_LABEL = ""single"" }"
@@ -1670,6 +1683,57 @@ Describe "Fleet-specific duties and limits" {
             Invoke-FleetSpendReport
             Should -Invoke Invoke-GhJson -Times 1 -Exactly -ParameterFilter {
                 $Path -like "*/issues/42/comments" -and $Body.body -like "*(msdn) as of*"
+            }
+        }
+    }
+}
+
+Describe "Partner controller spending check" -Tag UnitTests {
+    It "blocks growth on missing data, preserves scale-in and prices new machines" {
+        InModuleScope FleetCore {
+            $saved = $script:Fleet
+            try {
+                $script:Fleet = @{
+                    RunnerLabel    = "dbatools-modern-partner"
+                    ResourceGroup  = "fixture"
+                    SubscriptionId = "sub"
+                    Vmss           = "dbatools-runners"
+                    MaxRunners     = 5
+                }
+                $snapshot = @{
+                    Nominal           = 1
+                    State             = @{ Vms = @(@{ name = "one" }) }
+                    Location          = "eastus"
+                    Sku               = "Standard_D4ds_v5"
+                    ProvisioningState = "Succeeded"
+                }
+                Mock Get-ArmToken { "fixture" }
+                Mock Test-FleetDryRun { $false }
+                Mock Invoke-ArmWeb { }
+                Mock Read-PartnerBudget { }
+                Mock Read-FleetHours { @{} }
+                Mock Read-FleetCost {
+                    if ($ResourceGroup -eq "fixture" -and $Subscription -eq "sub") {
+                        @{ Cost = 139; Day = $Period.Today.ToString("yyyyMMdd"); Group  = "fixture"; Currency = "USD" }
+                    }
+                }
+                Get-FleetGrowthStep -Snapshot $snapshot -Allocation @{ Missing = 1 } | Should -BeNullOrEmpty
+                Test-PartnerGrowth -Additional 1 | Should -BeTrue
+                Test-PartnerGrowth -Additional 5 | Should -BeFalse
+                Test-PartnerGrowth -Additional 1 -MinimumExisting 4 | Should -BeFalse
+                $snapshot.Nominal = 4
+                Set-FleetCapacity -Snapshot $snapshot -NewCapacity 5
+                Should -Invoke Invoke-ArmWeb -Times 0
+                $snapshot.Nominal = 1
+                Mock Read-FleetHours { $LiveCount.Value = 4; @{} }
+                Test-PartnerGrowth -Additional 1 | Should -BeFalse
+                Mock Read-FleetHours { throw "throttled" }
+                Set-FleetCapacity -Snapshot $snapshot -NewCapacity 2
+                Should -Invoke Invoke-ArmWeb -Times 0
+                Set-FleetCapacity -Snapshot $snapshot -NewCapacity 0
+                Should -Invoke Invoke-ArmWeb -Times 1 -Exactly -ParameterFilter { $Body.sku.capacity -eq 0 }
+            } finally {
+                $script:Fleet = $saved
             }
         }
     }

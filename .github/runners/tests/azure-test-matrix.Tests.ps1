@@ -181,7 +181,7 @@ Describe $CommandName {
         $matrix.include[0].files -split "\|" | Sort-Object | Should -Be @($expected | Sort-Object)
     }
 
-    It "keeps all six files from run 1344 and both COPY instances on one worker" {
+    It "keeps the selection for run 1344 and both COPY instances on one worker" {
         $paths = @(
             "public/Copy-DbaLogin.ps1"
             "public/Get-DbaManagementObject.ps1"
@@ -203,6 +203,7 @@ Describe $CommandName {
             "Invoke-DbaXEReplay.Tests.ps1"
             "Start-DbaMigration.Tests.ps1"
             "Sync-DbaAvailabilityGroup.Tests.ps1"
+            "Sync-DbaLoginPermission.Tests.ps1"
         )
     }
 

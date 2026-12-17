@@ -46,12 +46,13 @@
 
 param(
     [ValidateRange(0, 2147483647)]
-    [int]$HardCapHours = 0
+    [int]$HardCapHours = 0,
+    [string]$ResourceGroup = "dbatools-ci"
 )
 
 $ErrorActionPreference = "Continue"
 Connect-AzAccount -Identity -WarningAction SilentlyContinue | Out-Null
-$rg = "dbatools-ci"
+$rg = $ResourceGroup
 $repo = "dataplat/dbatools"
 $maintainers = @("potatoqualitee", "andreasjordan", "niphlod")
 $maintainerWindowMinutes = 20

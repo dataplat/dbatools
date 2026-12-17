@@ -126,6 +126,17 @@ Describe "janitor runner protection" {
         }
     }
 
+    It "uses the scheduled partner group for VM and network inventory" {
+        $script:groups = @()
+        function Get-AzVM { param($ResourceGroupName) $script:groups += $ResourceGroupName }
+        function Get-AzNetworkInterface { param($ResourceGroupName) $script:groups += $ResourceGroupName }
+        function Get-AzPublicIpAddress { param($ResourceGroupName) $script:groups += $ResourceGroupName }
+        function Get-AzVmss { param($ResourceGroupName) $script:groups += $ResourceGroupName }
+        . $script:JanitorPath -ResourceGroup "fixture" -HardCapHours 4 | Out-Null
+        $script:groups.Count | Should -BeGreaterOrEqual 4
+        $script:groups | Sort-Object -Unique | Should -Be "fixture"
+    }
+
     BeforeDiscovery {
         $eligibility = @(
             @{ EventName = "push"; Branch = "development"; Bot = $false; Cap = 0; ExpectedDeletes = 0 }

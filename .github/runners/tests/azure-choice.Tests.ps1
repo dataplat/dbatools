@@ -140,6 +140,38 @@ Describe "Resource Graph lifetime reconciliation" -Tag UnitTests {
         $hours["20261215"] | Should -Be 6
     }
 
+    It "counts the earlier of a tag write and VM write reported together as creation" {
+        $script:create.ts = $script:window.AddDays(1).AddMilliseconds(-500)
+        $script:create.resourceOp = "Microsoft.Resources/tags/write"
+        $vmWrite = @{
+            id         = "vm"
+            ts         = $script:create.ts.AddMilliseconds(676)
+            change     = "Create"
+            resourceOp = "Microsoft.Compute/virtualMachines/write"
+        }
+        $script:splatHours.Events = @($script:create, $vmWrite, $script:delete)
+        $hours = Get-FleetVmHours @script:splatHours
+        $hours["20261214"] | Should -Be ([timespan]::FromMilliseconds(500).TotalHours)
+        $hours["20261215"] | Should -Be 1
+        $script:splatHours.Events = @($script:create, $vmWrite, $vmWrite, $script:delete)
+        { Get-FleetVmHours @script:splatHours } | Should -Throw "*Repeated*"
+        $vmWrite.ts = $script:create.ts.AddSeconds(3)
+        $script:splatHours.Events = @($script:create, $vmWrite, $script:delete)
+        { Get-FleetVmHours @script:splatHours } | Should -Throw "*Repeated*"
+    }
+
+    It "accepts the VM write first too, but never two VM writes or a missing operation" {
+        $script:create.resourceOp = "Microsoft.Compute/virtualMachines/write"
+        $second = $script:create.Clone()
+        $second.ts = $script:create.ts.AddSeconds(1)
+        $script:splatHours.Events = @($script:create, $second, $script:delete)
+        { Get-FleetVmHours @script:splatHours } | Should -Throw "*Repeated*"
+        $second.resourceOp = $null
+        { Get-FleetVmHours @script:splatHours } | Should -Throw "*Repeated*"
+        $second.resourceOp = "Microsoft.Resources/tags/write"
+        (Get-FleetVmHours @script:splatHours)["20261214"] | Should -Be 2
+    }
+
     It "rejects repeated events, missing inventory and mismatches" {
         $script:splatHours.Events = @($script:create, $script:create)
         { Get-FleetVmHours @script:splatHours } | Should -Throw "*Repeated*"
@@ -155,16 +187,21 @@ Describe "Resource Graph lifetime reconciliation" -Tag UnitTests {
 }
 
 Describe "Decision inputs" -Tag UnitTests {
-    It "keeps both workflow allowlists and the linter aligned with the controller labels" {
-        $expected = @($script:primary, $script:secondary)
+    It "allows the partner label for modern CI and limits PS3 smoke to the existing fleets" {
+        $existing = @($script:primary, $script:secondary)
+        $modern = $existing + $script:environments.partner.runnerLabel
+        $expected = @{
+            "ci-azure"  = $modern
+            "ps3-smoke" = $existing
+        }
         $workflowRoot = "$PSScriptRoot/../../workflows"
-        foreach ($workflow in "ci-azure", "ps3-smoke") {
+        foreach ($workflow in $expected.Keys) {
             $source = Get-Content "$workflowRoot/$workflow.yml" -Raw
             $source -match "(?m)^\s+([a-z0-9|-]+)\) return 0 ;;" | Should -BeTrue
-            ($Matches[1] -split "\|") | Should -Be $expected
+            ($Matches[1] -split "\|") | Should -Be $expected[$workflow]
         }
         $labels = Get-Content "$PSScriptRoot/../../actionlint.yaml" | Where-Object { $PSItem -match "^    - dbatools-modern" }
-        ($labels -replace "^    - ", "") | Should -Be $expected
+        ($labels -replace "^    - ", "") | Should -Be $modern
     }
 
     It "keeps credentials out of success and failure output" {
@@ -254,5 +291,264 @@ Describe "Azure reader completeness" -Tag UnitTests {
         } finally {
             $env:GITHUB_REPOSITORY = $saved
         }
+    }
+}
+
+Describe "Partner routing" -Tag UnitTests {
+    BeforeEach {
+        $entries = (Get-Content "$PSScriptRoot/../azure-environments.json" -Raw | ConvertFrom-Json).environments
+        $entries.partner.resourceGroup = "example"
+        $script:splatPartner = @{
+            Environments = $entries
+            Name         = "partner"
+            Period       = Get-FleetPeriod -Now "2026-12-16T12:00Z" -StartDay 1
+            Readings     = @{
+                SignedIn = $true
+                State    = "Enabled"
+                Cost     = @(@{ Day = "20261214"; Cost = 139.99; Group = "example"; Currency = "USD" })
+                Hours    = @{}
+                Previous = $script:secondary
+            }
+        }
+    }
+
+    It "switches at 140 including unreported hours and cannot be pinned past the limit" {
+        (Get-FleetChoice @script:splatPartner).Label | Should -Be "dbatools-modern-partner"
+        $script:splatPartner.Readings.Hours["20261216"] = 1
+        (Get-FleetChoice @script:splatPartner).Label | Should -Be $script:primary
+        $script:splatPartner.Readings.Hours = @{}
+        $script:splatPartner.Readings.Cost[0].Cost = 140
+        (Get-FleetChoice @script:splatPartner -Pin partner).Label | Should -Be $script:primary
+    }
+
+    It "adds unbilled partner VM hours even when the group has reported supporting-service costs" {
+        $script:splatPartner.Readings.Cost[0].Cost = 137
+        $script:splatPartner.Readings.Cost += @{ Day = "20261216"; Cost = 1; Group = "example"; Currency = "USD" }
+        $script:splatPartner.Readings.Hours["20261216"] = 6
+
+        $choice = Get-FleetChoice @script:splatPartner
+        $choice.Reported | Should -Be 138
+        [math]::Round($choice.UnreportedFleet, 2) | Should -Be 2.70d
+        [math]::Round($choice.Projected, 2) | Should -Be 140.70d
+        $choice.Label | Should -Be $script:primary
+    }
+
+    It "refuses partner scale-out when pending compute consumes the reservation margin" {
+        Mock Read-PartnerBudget { }
+        Mock Read-FleetCost {
+            @{ Day = $Period.Today.ToString("yyyyMMdd"); Cost = 1; Group = $ResourceGroup; Currency = "USD" }
+            @{ Day = $Period.Start.ToString("yyyyMMdd"); Cost = 135.90d; Group = $ResourceGroup; Currency = "USD" }
+        }
+        Mock Read-FleetHours { @{} }
+        $splatReserve = @{
+            Subscription    = "sub"
+            ResourceGroup   = "example"
+            MinimumExisting = 4
+            Additional      = 1
+        }
+        Test-PartnerSpend @splatReserve | Should -BeTrue
+
+        Mock Read-FleetHours { @{ ($Period.Today.ToString("yyyyMMdd")) = 6 } }
+        Test-PartnerSpend @splatReserve | Should -BeFalse
+    }
+
+    It "retains MSDN hysteresis after a partner decision" {
+        $script:splatPartner.Name = "msdn"
+        $script:splatPartner.Readings.Previous = "dbatools-modern-partner"
+        $script:splatPartner.Readings.Cost[0].Cost = 120
+        (Get-FleetChoice @script:splatPartner).Rule | Should -Be "Waiting to return"
+    }
+
+    It "reads only the configured group and rejects foreign charges" {
+        Mock Read-FleetArm {
+            @{ properties = @{
+                columns = @("Cost", "UsageDate", "ResourceGroupName", "Currency") | ForEach-Object { @{ name = $PSItem } }
+                rows    = @(, @(1, 20261214, "example", "USD"))
+            } }
+        }
+        $splatRead = @{
+            Subscription  = "sub"
+            Period        = $script:splatPartner.Period
+            ResourceGroup = "example"
+        }
+        (Read-FleetCost @splatRead).Cost | Should -Be 1
+        Should -Invoke Read-FleetArm -ParameterFilter { $Uri.AbsolutePath -like "/subscriptions/sub/resourceGroups/example/providers/*" }
+        $splatRead.ResourceGroup = "another"
+        { Read-FleetCost @splatRead } | Should -Throw "*Unexpected partner charge*"
+    }
+}
+
+Describe "Scheduled fleet decision" -Tag UnitTests {
+    BeforeEach {
+        Copy-Item "$PSScriptRoot/../Get-AzureEnvironmentChoice.ps1" $TestDrive
+        Copy-Item "$PSScriptRoot/../fleet-environment.ps1" $TestDrive
+        . "$TestDrive/Get-AzureEnvironmentChoice.ps1"
+        $config = Get-Content "$PSScriptRoot/../azure-environments.json" -Raw | ConvertFrom-Json
+        $sub = [guid]::NewGuid().ToString()
+        $bytes = [Text.Encoding]::UTF8.GetBytes($sub)
+        $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace("-", "")
+        $config.environments.partner.subscriptionId = "sha256:$hash"
+        $config | ConvertTo-Json -Depth 10 | Set-Content "$TestDrive/azure-environments.json"
+        $settings = @{
+            GITHUB_OUTPUT                 = "$TestDrive/$sub-decision"
+            GITHUB_STEP_SUMMARY           = "$TestDrive/summary"
+            CI_AZURE_PARTNER_ENABLED      = "true"
+            CI_AZURE_PARTNER_FIRST_UNTIL  = ""
+            CI_AZURE_ENVIRONMENT_PIN      = ""
+            CI_AZURE_RG_PARTNER           = "fixture"
+            AZURE_SUBSCRIPTION_ID_MSDN    = $config.environments.msdn.subscriptionId
+            AZURE_SUBSCRIPTION_ID_PARTNER = $sub
+            AZURE_CLIENT_ID_PARTNER       = [guid]::NewGuid().ToString()
+            AZURE_CLIENT_ID_MSDN          = [guid]::NewGuid().ToString()
+            AZURE_TENANT_ID_PARTNER       = [guid]::NewGuid().ToString()
+            AZURE_TENANT_ID_MSDN          = [guid]::NewGuid().ToString()
+        }
+        $script:savedSettings = @{}
+        foreach ($key in $settings.Keys) {
+            $script:savedSettings[$key] = [Environment]::GetEnvironmentVariable($key)
+            [Environment]::SetEnvironmentVariable($key, $settings[$key])
+        }
+        $script:msdnCost = 125
+        $script:partnerCost = 139
+        Mock Connect-FleetReader { }
+        Mock Read-PartnerBudget { }
+        Mock Read-PreviousFleet { "dbatools-modern-msdn" }
+        Mock Read-FleetArm { @{ state = "Enabled" } }
+        Mock Read-FleetHours { @{} }
+        Mock Read-FleetCost {
+            $amount = $script:msdnCost
+            if ($ResourceGroup -eq "fixture" -and $Subscription -eq $env:AZURE_SUBSCRIPTION_ID_PARTNER) {
+                $amount = $script:partnerCost
+            }
+            if ($null -ne $amount) {
+                @{ Cost = $amount; Day = $Period.Today.ToString("yyyyMMdd"); Group = $ResourceGroup; Currency = "USD" }
+            }
+        }
+    }
+
+    AfterEach {
+        foreach ($key in $script:savedSettings.Keys) {
+            [Environment]::SetEnvironmentVariable($key, $script:savedSettings[$key])
+        }
+    }
+
+    It "publishes one partner label only after independent sign-ins" {
+        Invoke-FleetDecision
+        Get-Content $env:GITHUB_OUTPUT | Should -Be "label=dbatools-modern-partner"
+        Should -Invoke Connect-FleetReader -Times 1 -Exactly -ParameterFilter { $Tenant -eq $env:AZURE_TENANT_ID_PARTNER }
+        Should -Invoke Connect-FleetReader -Times 1 -Exactly -ParameterFilter { $Tenant -eq $env:AZURE_TENANT_ID_MSDN }
+    }
+
+    It "stays on MSDN below 125 without contacting the partner" {
+        $script:msdnCost = 124
+        Invoke-FleetDecision
+        Get-Content $env:GITHUB_OUTPUT | Should -Be "label=dbatools-modern-msdn"
+        Should -Invoke Connect-FleetReader -Times 1 -Exactly
+    }
+
+    It "tries the partner first during a temporary preference without reading MSDN" {
+        $env:CI_AZURE_PARTNER_FIRST_UNTIL = [datetime]::UtcNow.AddHours(1).ToString("yyyy-MM-ddTHH:mm:ssZ")
+        $script:msdnCost = 25
+        Invoke-FleetDecision
+        Get-Content $env:GITHUB_OUTPUT | Should -Be "label=dbatools-modern-partner"
+        Should -Invoke Connect-FleetReader -Times 1 -Exactly
+        Should -Invoke Connect-FleetReader -Times 1 -Exactly -ParameterFilter { $Tenant -eq $env:AZURE_TENANT_ID_PARTNER }
+    }
+
+    It "retains MSDN priority for <_> preferences" -ForEach @("expired", "invalid", "disabled", "pinned") {
+        $env:CI_AZURE_PARTNER_FIRST_UNTIL = [datetime]::UtcNow.AddHours(1).ToString("yyyy-MM-ddTHH:mm:ssZ")
+        $script:msdnCost = 25
+        $expected = "dbatools-modern-msdn"
+        switch ($PSItem) {
+            "expired" { $env:CI_AZURE_PARTNER_FIRST_UNTIL = "2020-01-01T00:00:00Z" }
+            "invalid" { $env:CI_AZURE_PARTNER_FIRST_UNTIL = "2099-12-01" }
+            "disabled" { $env:CI_AZURE_PARTNER_ENABLED = "" }
+            "pinned" {
+                $env:CI_AZURE_ENVIRONMENT_PIN = "sponsorship"
+                $expected = "dbatools-modern"
+            }
+        }
+        Invoke-FleetDecision
+        Get-Content $env:GITHUB_OUTPUT | Should -Be "label=$expected"
+        Should -Invoke Connect-FleetReader -Times 0 -Exactly -ParameterFilter { $Tenant -eq $env:AZURE_TENANT_ID_PARTNER }
+    }
+
+    It "checks MSDN if the preferred partner has <_>" -ForEach @("empty bill", "missing budget", "wrong subscription", "hit limit", "unreported compute") {
+        $env:CI_AZURE_PARTNER_FIRST_UNTIL = [datetime]::UtcNow.AddHours(1).ToString("yyyy-MM-ddTHH:mm:ssZ")
+        $script:msdnCost = 25
+        switch ($PSItem) {
+            "empty bill" { $script:partnerCost = $null }
+            "missing budget" { Mock Read-PartnerBudget { throw "missing" } }
+            "wrong subscription" { $env:AZURE_SUBSCRIPTION_ID_PARTNER = $env:AZURE_SUBSCRIPTION_ID_MSDN }
+            "hit limit" { $script:partnerCost = 140 }
+            "unreported compute" {
+                Mock Read-FleetHours { @{ ($Period.Today.ToString("yyyyMMdd")) = 3 } } -ParameterFilter { $ResourceGroup -eq "fixture" }
+            }
+        }
+        Invoke-FleetDecision
+        Get-Content $env:GITHUB_OUTPUT | Should -Be "label=dbatools-modern-msdn"
+        Should -Invoke Connect-FleetReader -Times 1 -Exactly -ParameterFilter { $Tenant -eq $env:AZURE_TENANT_ID_MSDN }
+    }
+
+    It "uses sponsorship when both fleets reach their limits during the preference" {
+        $env:CI_AZURE_PARTNER_FIRST_UNTIL = [datetime]::UtcNow.AddHours(1).ToString("yyyy-MM-ddTHH:mm:ssZ")
+        $script:partnerCost = 140
+        Invoke-FleetDecision
+        Get-Content $env:GITHUB_OUTPUT | Should -Be "label=dbatools-modern"
+        Should -Invoke Connect-FleetReader -Times 2 -Exactly
+    }
+
+    It "uses sponsorship for <_>" -ForEach @("disabled", "limit", "empty bill", "missing budget", "wrong subscription", "unreadable subscription state") {
+        switch ($PSItem) {
+            "disabled" { $env:CI_AZURE_PARTNER_ENABLED = "" }
+            "limit" { $script:partnerCost = 140 }
+            "missing budget" { Mock Read-PartnerBudget { throw "missing" } }
+            "empty bill" { $script:partnerCost = $null }
+            "wrong subscription" { $env:AZURE_SUBSCRIPTION_ID_PARTNER = $env:AZURE_SUBSCRIPTION_ID_MSDN }
+            "unreadable subscription state" {
+                Mock Read-FleetArm { throw "ARM read failed" } -ParameterFilter {
+                    $Uri.AbsolutePath -eq "/subscriptions/$env:AZURE_SUBSCRIPTION_ID_PARTNER"
+                }
+            }
+        }
+        Invoke-FleetDecision
+        Get-Content $env:GITHUB_OUTPUT | Should -Be "label=dbatools-modern"
+        if ($PSItem -eq "unreadable subscription state") {
+            Should -Invoke Read-FleetArm -Times 1 -Exactly -ParameterFilter {
+                $Uri.AbsolutePath -eq "/subscriptions/$env:AZURE_SUBSCRIPTION_ID_PARTNER"
+            }
+        }
+    }
+}
+
+Describe "Partner budget verification" -Tag UnitTests {
+    It "requires active group-wide alerts and two distinct recipients at the ceiling" {
+        $budget = @{
+            category      = "Cost"
+            timeGrain     = "Monthly"
+            amount        = 150
+            currentSpend  = @{ unit = "USD" }
+            timePeriod    = @{ startDate = [datetime]::UtcNow.AddDays(-1); endDate = [datetime]::UtcNow.AddYears(1) }
+            notifications = @{}
+        }
+        foreach ($amount in 100, 125, 140, 150) {
+            $budget.notifications."actual$amount" = @{
+                enabled       = $true
+                thresholdType = "Actual"
+                operator      = "GreaterThanOrEqualTo"
+                threshold     = [math]::Round($amount / 1.5, 6)
+                contactEmails = @("one", "two")
+            }
+        }
+        $data = $budget | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+        $data | Add-Member -NotePropertyName filter -NotePropertyValue ([pscustomobject]@{})
+        Assert-PartnerBudget -Budget $data -Amount 150
+        $data.notifications.actual150.contactEmails = @("one", "one")
+        { Assert-PartnerBudget -Budget $data -Amount 150 } | Should -Throw "*notification*"
+        $data.notifications.actual150.contactEmails = @("one", "two")
+        $data.notifications.actual125.enabled = $false
+        { Assert-PartnerBudget -Budget $data -Amount 150 } | Should -Throw "*notification*"
+        $data.filter = [pscustomobject]@{ tags = @("subset") }
+        { Assert-PartnerBudget -Budget $data -Amount 150 } | Should -Throw "*budget*"
     }
 }

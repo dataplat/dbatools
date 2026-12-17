@@ -120,6 +120,9 @@ if ($links) {
         runbook    = @{ name = $runbook }
         parameters = @{ HardCapHours = [string]$cap }
     }
+    if ($target.Name -eq "partner") {
+        $link.parameters.ResourceGroup = $target.resourceGroup
+    }
     $splatLink = @{
         Fleet  = $target
         Path   = "$account/jobSchedules/$linkId$api"
@@ -133,6 +136,7 @@ if ($links) {
 $detail = Invoke-FleetRequest -Fleet $target -Path "$account/jobSchedules/$linkId$api"
 $properties = $detail.properties
 if ($properties.runbook.name -ne $runbook -or $properties.schedule.name -ne $schedule -or
+    ($target.Name -eq "partner" -and $properties.parameters.ResourceGroup -ne $target.resourceGroup) -or
     [string]$properties.parameters.HardCapHours -ne [string]$cap) {
     throw "Unexpected existing janitor link"
 }

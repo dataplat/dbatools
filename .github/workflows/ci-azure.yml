@@ -181,19 +181,20 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          PARTNER_ENABLED: ${{ vars.CI_AZURE_PARTNER_ENABLED }}
           REQUESTED_LABEL: ${{ inputs.runner_label }}
         run: |
           set -uo pipefail
           is_known() {
             case "$1" in
-              dbatools-modern|dbatools-modern-msdn) return 0 ;;
+              dbatools-modern|dbatools-modern-msdn|dbatools-modern-partner) return 0 ;;
               *) return 1 ;;
             esac
           }
           label="dbatools-modern"
           source="fallback: no decision"
           if [ -n "${REQUESTED_LABEL:-}" ]; then
-            if ! is_known "$REQUESTED_LABEL"; then
+            if ! is_known "$REQUESTED_LABEL" || [[ "$REQUESTED_LABEL" == dbatools-modern-partner ]]; then
               echo "::error::Unknown runner_label."
               exit 1
             fi
@@ -224,7 +225,11 @@ jobs:
                 decided=$(date -u -d "$stamp" +%s 2>/dev/null) || decided=""
               fi
               now=$(date -u +%s)
-              if is_known "$routed" && [[ "$decided" =~ ^[0-9]+$ ]] &&
+              if [[ "$routed" == dbatools-modern-partner && "${PARTNER_ENABLED:-}" != true ]]; then
+                source="fallback: partner disabled"
+              elif [[ "$routed" == dbatools-modern-partner && "$decided" =~ ^[0-9]+$ ]] && [ $((now - decided)) -gt 2100 ]; then
+                source="fallback: partner reading older than 35 minutes"
+              elif is_known "$routed" && [[ "$decided" =~ ^[0-9]+$ ]] &&
                 [ $((now - decided)) -ge 0 ] && [ $((now - decided)) -le 4500 ]; then
                 label="$routed"
                 source="check run $run"
@@ -303,6 +308,10 @@ jobs:
         run: echo "::notice::Tests skipped. The same tests already passed on the same files in this pull request."
 
   test:
+    # Self-hosted workers only run tests. Do not send the workflow's
+    # Actions write token to machines administered in a partner tenant.
+    permissions:
+      contents: read
     name: test (${{ matrix.label }})
     needs: authorize
     if: needs.authorize.outputs.run-ci == 'true' && needs.authorize.outputs.jobs != '0' && needs.authorize.outputs.passed != 'true'

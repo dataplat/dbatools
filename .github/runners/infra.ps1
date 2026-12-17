@@ -73,6 +73,10 @@ if (-not $PSBoundParameters.ContainsKey("GalleryResourceGroup")) {
 if (-not $PSBoundParameters.ContainsKey("BudgetAmount")) {
     $BudgetAmount = $fleetEnvironment.budgetUsd
 }
+if ($Environment -eq "partner" -and ($ResourceGroup -ne $fleetEnvironment.resourceGroup -or
+        $GalleryResourceGroup -ne $ResourceGroup -or $BudgetAmount -ne $fleetEnvironment.budgetUsd)) {
+    throw "Partner resources must share the configured group and budget"
+}
 $subscriptionId = $fleetEnvironment.subscriptionId
 if ($OutageAlert -and $SkipVmss) {
     throw "OutageAlert requires the scale set"
@@ -83,6 +87,14 @@ if (-not $tenantId) {
     throw "Missing target tenant"
 }
 $rgScope = "/subscriptions/$subscriptionId/resourceGroups/$ResourceGroup"
+if ($Environment -eq "partner") {
+    # Operators manage the recipients separately. Never replace their alerts.
+    . "$PSScriptRoot/Get-AzureEnvironmentChoice.ps1"
+    $uri = "https://management.azure.com$rgScope/providers/Microsoft.Consumption/budgets/dbatools-ci-spending-alerts?api-version=2024-08-01"
+    $details = az rest --subscription $subscriptionId --method get --uri $uri --query properties --output json --only-show-errors
+    Assert-FleetAz "read partner budget"
+    Assert-PartnerBudget -Budget ($details | ConvertFrom-Json) -Amount $BudgetAmount
+}
 if ($fleetEnvironment.oidcIdentity -eq "entraApp") {
     # Directory commands reject --subscription. Graph via az rest uses the CLI
     # default tenant too, so require a match before entering the Entra branch.
@@ -274,11 +286,38 @@ if (-not $roleExists) {
 Write-Host "== role assignments" -ForegroundColor Cyan
 $operator = Get-FleetOperatorRole -SubscriptionId $subscriptionId -Scope $rgScope
 $galleryScope = "/subscriptions/$subscriptionId/resourceGroups/$GalleryResourceGroup"
+$subscriptionScope = "/subscriptions/$subscriptionId"
+$costScope = $subscriptionScope
 $assignments = @(
     @{ Role = $operator; Scope = $rgScope }
     @{ Role = "acdd72a7-3385-48ef-bd42-f606fba81ae7"; Scope = $galleryScope }
-    @{ Role = "72fafb9e-0641-4937-9268-a91bfd8191a3"; Scope = "/subscriptions/$subscriptionId" }
 )
+if ($Environment -eq "partner") {
+    $costScope = $rgScope
+    $stateRoleName = "dbatools-ci-partner-subscription-state-reader"
+    $stateAction = "Microsoft.Resources/subscriptions/read"
+    $stateRole = az role definition list --subscription $subscriptionId --scope $subscriptionScope --name $stateRoleName --query "[0]" --output json --only-show-errors | ConvertFrom-Json
+    Assert-FleetAz "read partner subscription-state role"
+    if (-not $stateRole) {
+        $definition = @{
+            Name             = $stateRoleName
+            Description      = "Read the partner subscription state for dbatools runner routing."
+            Actions          = @($stateAction)
+            AssignableScopes = @($subscriptionScope)
+        }
+        $stateRole = $definition | ConvertTo-Json -Compress | az role definition create --subscription $subscriptionId --role-definition "@-" --output json --only-show-errors | ConvertFrom-Json
+        Assert-FleetAz "create partner subscription-state role"
+        Start-Sleep -Seconds 15
+    }
+    if (-not $stateRole.name -or $stateRole.roleType -ne "CustomRole" -or
+        ($stateRole.assignableScopes -join ",") -ne $subscriptionScope -or
+        ($stateRole.permissions.actions -join ",") -ne $stateAction -or
+        $stateRole.permissions.notActions -or $stateRole.permissions.dataActions -or $stateRole.permissions.notDataActions) {
+        throw "Unexpected permissions on the partner subscription-state role"
+    }
+    $assignments += @{ Role = $stateRole.name; Scope = $subscriptionScope }
+}
+$assignments += @{ Role = "72fafb9e-0641-4937-9268-a91bfd8191a3"; Scope = $costScope }
 foreach ($assignment in $assignments) {
     $splatGrant = @{
         SubscriptionId = $subscriptionId
@@ -321,50 +360,52 @@ if ($owner -or $OutageAlert) {
     }
 }
 
-$budgetPath = "Microsoft.Consumption/budgets/dbatools-ci-budget?api-version=2023-05-01"
-$budgetUri = "https://management.azure.com$rgScope/providers/$budgetPath"
-$period = az rest --subscription $subscriptionId --method get --uri $budgetUri --query properties.timePeriod --output json --only-show-errors 2>&1
-if ($LASTEXITCODE -ne 0) {
-    # Consumption returns a numeric code for an absent resource-group budget.
-    $missingBudget = "$period" -match """code""\s*:\s*""404""" -and "$period" -match "No budget found matching budgetName: dbatools-ci-budget\b"
-    if (-not $missingBudget -and "$period" -notmatch "\b(BudgetNotFound|ResourceNotFound|NotFound)\b") {
-        throw "Cannot verify the budget period"
-    }
-    $start = [datetime]::UtcNow
-    $period = @{
-        startDate = $start.ToString("yyyy-MM-01")
-        endDate   = $start.AddYears(5).ToString("yyyy-MM-01")
-    }
-} else {
-    $period = $period | ConvertFrom-Json
-    if (-not $period.startDate) {
-        throw "Existing budget has no start date"
-    }
-}
-$notifications = @{}
-foreach ($threshold in 50, 80, 100) {
-    $notification = @{
-        enabled       = $true
-        operator      = "GreaterThan"
-        threshold     = $threshold
-        thresholdType = "Actual"
-        contactEmails = @()
-    }
-    if ($owner) {
-        $notification.contactGroups = @($groupId)
+if ($Environment -ne "partner") {
+    $budgetPath = "Microsoft.Consumption/budgets/dbatools-ci-budget?api-version=2023-05-01"
+    $budgetUri = "https://management.azure.com$rgScope/providers/$budgetPath"
+    $period = az rest --subscription $subscriptionId --method get --uri $budgetUri --query properties.timePeriod --output json --only-show-errors 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        # Consumption returns a numeric code for an absent resource-group budget.
+        $missingBudget = "$period" -match """code""\s*:\s*""404""" -and "$period" -match "No budget found matching budgetName: dbatools-ci-budget\b"
+        if (-not $missingBudget -and "$period" -notmatch "\b(BudgetNotFound|ResourceNotFound|NotFound)\b") {
+            throw "Cannot verify the budget period"
+        }
+        $start = [datetime]::UtcNow
+        $period = @{
+            startDate = $start.ToString("yyyy-MM-01")
+            endDate   = $start.AddYears(5).ToString("yyyy-MM-01")
+        }
     } else {
-        $notification.contactEmails = @($BudgetEmail)
+        $period = $period | ConvertFrom-Json
+        if (-not $period.startDate) {
+            throw "Existing budget has no start date"
+        }
     }
-    $notifications["actual$threshold"] = $notification
+    $notifications = @{}
+    foreach ($threshold in 50, 80, 100) {
+        $notification = @{
+            enabled       = $true
+            operator      = "GreaterThan"
+            threshold     = $threshold
+            thresholdType = "Actual"
+            contactEmails = @()
+        }
+        if ($owner) {
+            $notification.contactGroups = @($groupId)
+        } else {
+            $notification.contactEmails = @($BudgetEmail)
+        }
+        $notifications["actual$threshold"] = $notification
+    }
+    $budget = @{
+        category      = "Cost"
+        amount        = $BudgetAmount
+        timeGrain     = "Monthly"
+        timePeriod    = $period
+        notifications = $notifications
+    }
+    Set-FleetAlertResource -Path $budgetPath -Body @{ properties = $budget }
 }
-$budget = @{
-    category      = "Cost"
-    amount        = $BudgetAmount
-    timeGrain     = "Monthly"
-    timePeriod    = $period
-    notifications = $notifications
-}
-Set-FleetAlertResource -Path $budgetPath -Body @{ properties = $budget }
 
 if ($OutageAlert) {
     $conditions = foreach ($aggregation in "Count", "Average") {

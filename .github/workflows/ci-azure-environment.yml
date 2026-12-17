@@ -25,13 +25,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check MSDN spending and capacity
+      - name: Check fleet spending and capacity
         id: choose
         env:
           AZURE_CLIENT_ID_MSDN: ${{ vars.AZURE_CLIENT_ID_MSDN }}
           AZURE_TENANT_ID_MSDN: ${{ vars.AZURE_TENANT_ID_MSDN }}
           AZURE_SUBSCRIPTION_ID_MSDN: ${{ vars.AZURE_SUBSCRIPTION_ID_MSDN }}
           CI_AZURE_ENVIRONMENT_PIN: ${{ vars.CI_AZURE_ENVIRONMENT_PIN }}
+          AZURE_CLIENT_ID_PARTNER: ${{ secrets.AZURE_CLIENT_ID_PARTNER }}
+          AZURE_TENANT_ID_PARTNER: ${{ secrets.AZURE_TENANT_ID_PARTNER }}
+          AZURE_SUBSCRIPTION_ID_PARTNER: ${{ secrets.AZURE_SUBSCRIPTION_ID_PARTNER }}
+          CI_AZURE_RG_PARTNER: ${{ secrets.CI_AZURE_RG_PARTNER }}
+          CI_AZURE_PARTNER_ENABLED: ${{ vars.CI_AZURE_PARTNER_ENABLED }}
+          CI_AZURE_PARTNER_FIRST_UNTIL: ${{ vars.CI_AZURE_PARTNER_FIRST_UNTIL }}
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: ./.github/runners/Get-AzureEnvironmentChoice.ps1

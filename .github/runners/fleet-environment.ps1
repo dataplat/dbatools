@@ -11,6 +11,21 @@ function Get-FleetEnvironment {
         throw "Unknown fleet '$Name'. Choose from $($names -join ", ")"
     }
     $entry = $entries.$Name
+    if ($Name -eq "partner") {
+        $subscription = $env:AZURE_SUBSCRIPTION_ID_PARTNER
+        $group = $env:CI_AZURE_RG_PARTNER
+        if (-not $subscription -or $group -notmatch "^[a-z0-9_-]{1,90}$") {
+            throw "Missing partner subscription or invalid resource group"
+        }
+        $bytes = [Text.Encoding]::UTF8.GetBytes($subscription.ToLowerInvariant())
+        $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace("-", "")
+        if ($entry.subscriptionId -ne "sha256:$hash") {
+            throw "Wrong partner subscription"
+        }
+        $entry.subscriptionId = $subscription
+        $entry.resourceGroup = $group
+        $entry.galleryResourceGroup = $group
+    }
     $entry | Add-Member -NotePropertyName Name -NotePropertyValue $Name
     $entry
 }

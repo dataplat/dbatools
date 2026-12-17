@@ -12,14 +12,14 @@ Azure, then manages the `dbatools-runners` VMSS (Standard_D4ds_v5) in `dbatools-
 The GitHub workflows `runner-reconcile.yml` and `runner-boost.yml` are disabled.
 Keep the legacy manual scaler off while the Function owns the fleet.
 
-## Two Azure environments
+## Two Azure environments and an optional partner
 
 The sponsorship fleet uses `dbatools-modern`. MSDN uses `dbatools-modern-msdn`.
-Both use the same pool labels. A job asks for exactly one base label and one pool.
-Each controller ignores jobs with the other known base label. A job with both
+The optional partner uses `dbatools-modern-partner`. All use the same pool labels. A job asks for exactly one base label and one pool.
+Each controller ignores jobs with other known base labels. A job with multiple
 labels or an unknown self-hosted label holds capacity until the ambiguity clears.
 The first entry in `controller/fleet-config.psd1` owns marked push dispatch,
-runner version checks and cost tracker creation. Both controllers can comment
+runner version checks and cost tracker creation. All controllers can comment
 on an existing tracker. The GitHub App sends events to the primary. A separate
 repository webhook sends the same three events to MSDN.
 
@@ -34,12 +34,84 @@ six-hour schedule and no hard cap.
 
 ### Routing after the workflow rollout
 
-Every 30 minutes the environment workflow checks subscription state, whole-period
-USD cost, recent VM hours and other spending that may still be missing. The
-period starts on the 21st UTC. At a projection of $125 it selects sponsorship
-until the estimate falls below $110. Incomplete readings or a disabled subscription
-also select sponsorship. The initial estimate uses $0.45 per VM-hour and MSDN
-is capped at 20 runners. Adjust the thresholds in `spendLimit`.
+Every 30 minutes the environment workflow normally checks MSDN first. Its subscription
+period starts on the 21st UTC. At $125 projected spend it tries the partner
+group if enabled, otherwise it selects sponsorship. It returns to MSDN below
+$110. The partner uses UTC calendar months and switches to sponsorship at
+$140 projected spend. After sponsorship it waits for a projection below $125
+or a new month. Missing readings, disabled subscriptions and unexpected
+currencies send new jobs to sponsorship. The two thresholds total $265 when
+both periods line up. Each resets independently.
+
+For a temporary partner-first trial, set `CI_AZURE_PARTNER_ENABLED` to `true`,
+leave `CI_AZURE_ENVIRONMENT_PIN` empty and set the repository variable
+`CI_AZURE_PARTNER_FIRST_UNTIL` to a UTC timestamp in `yyyy-MM-ddTHH:mm:ssZ`
+format. The chooser then tries the partner, MSDN and sponsorship in that
+order. It skips the partner if the budget, billing, identity or VM checks
+fail or the spending limit is reached. The controller still checks costs
+before scaling. A missing, invalid or expired timestamp restores the normal
+order on the next decision. Existing jobs keep their selected fleet.
+
+After merging the workflow into `development`, dispatch the chooser and
+confirm a successful `route dbatools-modern-partner` before merging a test PR.
+Merging the chooser itself does not publish a new route. To end the trial
+early, delete the timestamp and dispatch the chooser again.
+
+### Partner rollout is blocked pending spending protection
+
+**Leave `CI_AZURE_PARTNER_ENABLED` unset while a guaranteed $150 ceiling is required.**
+Azure [spending limits](https://learn.microsoft.com/azure/cost-management-billing/manage/spending-limit)
+follow eligible subscription credits. A [resource group budget](https://learn.microsoft.com/azure/cost-management-billing/costs/tutorial-acm-create-budgets)
+only sends alerts. The partner Azure Function independently refuses VMSS growth
+at $140 projected spend, if the projection plus five hours per live and requested VM would
+reach $150, or when it cannot read a complete USD bill. The nightly PS3 smoke
+VM uses the MSDN or sponsorship fleet. Partner decisions expire after 35
+minutes, so delayed checks can temporarily send jobs to sponsorship. A refused
+scale-out can strand queued work. Withdraw the route and re-run all jobs if needed.
+Cleanup continues. Cost data can lag by a day or more. Existing VMs, storage,
+other services, retries and already authorized jobs can still incur charges.
+The $10 margin cannot guarantee a cap. The partner projection adds recent VM
+time at $0.45 per VM-hour to all reported group charges. This can temporarily
+count posted compute twice while protecting the estimate from other group
+charges arriving before compute. Validate the rate against North Europe pricing.
+
+Before considering activation, verify all of the following with the subscription owner.
+
+1. Use a dedicated North Europe group for the gallery, scale set, controller,
+   storage, vault and janitor. Set `AZURE_SUBSCRIPTION_ID_PARTNER` and
+   `CI_AZURE_RG_PARTNER` in the operator shell. The subscription must match
+   the committed SHA-256 digest of its lowercase ID. Verify USD Cost Management
+   queries and monthly budgets work for this offer and group.
+2. Use `-Environment partner` with the provisioning scripts. Import the modern
+   image into `dbatoolsGallery` in that group. Build it elsewhere to avoid an
+   unmetered scratch group. Run `infra.ps1` with the
+   modern image ID and outage alerts. Provisioning and runtime checks require
+   an existing unfiltered monthly USD budget named `dbatools-ci-spending-alerts`.
+   Maintain actual-cost notifications `actual100`, `actual125`, `actual140` and
+   `actual150` separately in Azure, with two recipients at $150. Use the
+   greater-than-or-equal operator. Renew the budget before it expires. The
+   subscription administrator may need to provision the custom roles and
+   assignments. The federated Actions identity gets
+   `Microsoft.Resources/subscriptions/read` at subscription scope through
+   `dbatools-ci-partner-subscription-state-reader`. Cost Management Reader
+   stays scoped to the dedicated group. Rerun `infra.ps1 -Environment partner`
+   with the existing provisioning options to add the state role to an existing setup.
+3. Deploy the hourly janitor and controller with the same lease checks as MSDN.
+   The subscription administrators control these hosts and can inspect jobs
+   and influence results. Require explicit trust approval before deployment.
+   Use a separately approved GitHub App identity for this tenant. Verify the
+   webhook, all pool labels, cleanup and scale-in. Confirm that existing
+   controllers recognize the third label before routing any jobs.
+4. Configure repository secrets `AZURE_CLIENT_ID_PARTNER`,
+   `AZURE_TENANT_ID_PARTNER`, `AZURE_SUBSCRIPTION_ID_PARTNER` and
+   `CI_AZURE_RG_PARTNER`. Use the federated Actions identity to verify that ARM
+   subscription GET returns `Enabled`, and that group cost, budget and VM-change
+   queries succeed. The partner stays ineligible until the first charges of
+   the month appear.
+5. Only after resolving the spending requirement, set `CI_AZURE_PARTNER_ENABLED`
+   to `true` and dispatch the chooser. Direct partner dispatch and pins are
+   unsupported. To withdraw, remove the switch and publish a fresh decision.
+   Check already queued jobs and let cleanup finish before retiring the fleet.
 
 The newest completed check on development must be a successful first attempt
 from this repository, with a successful `decide` no older than 75 minutes and a

@@ -6,15 +6,22 @@ BeforeAll {
 }
 
 Describe "Fleet environments" -Tag UnitTests {
-    It "binds the two environments to the controller in order" {
+    It "binds all environments to the controller in order" {
         $names = $script:entries.PSObject.Properties.Name
-        $names | Should -Be @("sponsorship", "msdn")
+        $names | Should -Be @("sponsorship", "msdn", "partner")
         $pairs = foreach ($name in $names) {
-            $fleet = Get-FleetEnvironment -Name $name
-            $fleet.Name | Should -Be $name
+            if ($name -eq "partner") {
+                $fleet = $script:entries.partner
+                $fleet.budgetUsd | Should -Be 150
+                $fleet.spendLimit.limitUsd | Should -Be 140
+                $fleet.subscriptionId | Should -Match "^sha256:[a-f0-9]{64}$"
+            } else {
+                $fleet = Get-FleetEnvironment -Name $name
+                $fleet.Name | Should -Be $name
+                $fleet.resourceGroup | Should -Be "dbatools-ci"
+            }
             $fleet.storageAccount | Should -MatchExactly "^[a-z0-9]{3,24}$"
             $fleet.keyVault | Should -MatchExactly "^[a-z](?!.*--)[a-z0-9-]{1,22}[a-z0-9]$"
-            $fleet.resourceGroup | Should -Be "dbatools-ci"
             $fleet.vmss | Should -Be "dbatools-runners"
             "$($fleet.subscriptionId)=$($fleet.runnerLabel)"
         }

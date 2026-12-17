@@ -54,6 +54,10 @@ function Resolve-FleetFile {
 }
 
 . (Resolve-FleetFile -Name "runner-policy.ps1")
+. (Resolve-FleetFile -Name "Get-AzureEnvironmentChoice.ps1")
+# Defer throttled scale-outs to the next pass so cleanup can proceed.
+$script:fleetReadAttempts = 1
+$script:PartnerPolicy = (Get-Content (Resolve-FleetFile -Name "azure-environments.json") -Raw | ConvertFrom-Json).environments.partner
 . "$PSScriptRoot/reconcile-lease.ps1"
 
 function New-TransientFleetException {
@@ -160,9 +164,15 @@ function Initialize-FleetContext {
             $Matches[2]
         }
     )
+    $binding = $env:SUBSCRIPTION_ID
+    if ($runnerLabel -eq $script:PartnerPolicy.runnerLabel) {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($binding.ToLowerInvariant())
+        $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace("-", "")
+        $binding = "sha256:$hash"
+    }
     if (-not $runnerLabels) {
         $runnerLabels = @($runnerLabel)
-    } elseif (-not $bindings.ContainsKey($env:SUBSCRIPTION_ID) -or $bindings[$env:SUBSCRIPTION_ID] -ne $runnerLabel) {
+    } elseif (-not $bindings.ContainsKey($binding) -or $bindings[$binding] -ne $runnerLabel) {
         throw "FLEETS does not bind subscription $env:SUBSCRIPTION_ID to RUNNER_LABEL '$runnerLabel'"
     }
     $primary = $runnerLabel -eq $runnerLabels[0]
@@ -1796,13 +1806,14 @@ function Get-FleetComputeUsage {
     # This read is optional. The controller's resource-group role does not
     # grant subscription usage access. Avoid delaying the serialized queue
     # with transport retries or probing a known denial on every nudge.
-    $endpoint = "https://management.azure.com/subscriptions/$($script:Fleet.SubscriptionId)/providers/Microsoft.Compute/locations/eastus/usages"
+    $region = if ($script:Fleet.RunnerLabel -eq $script:PartnerPolicy.runnerLabel) { $script:PartnerPolicy.location } else { "eastus" }
+    $endpoint = "https://management.azure.com/subscriptions/$($script:Fleet.SubscriptionId)/providers/Microsoft.Compute/locations/$region/usages"
     if ($script:QuotaReadDeniedUntil[$endpoint] -gt [DateTimeOffset]::UtcNow) {
         return
     }
     $splatUsage = @{
         Path      = "${endpoint}?api-version=2024-07-01"
-        Operation = "read East US compute usage"
+        Operation = "read $region compute usage"
         ReadPage  = {
             param($Uri)
             if (-not $Uri.StartsWith("${endpoint}?", [StringComparison]::OrdinalIgnoreCase)) {
@@ -1877,9 +1888,15 @@ function Limit-FleetGrowth {
 
     # The policy already decided whether growth is safe. Clip only the
     # positive increment. Never use quota to lower the target or reclaim.
+    $partner = $script:Fleet.RunnerLabel -eq $script:PartnerPolicy.runnerLabel
+    # A null step suppresses both capacity PATCH paths, just like zero free slots.
+    if ($partner -and ($Snapshot.Location -ne $script:PartnerPolicy.location -or $Snapshot.Sku -ne "Standard_D4ds_v5" -or
+            $script:Fleet.Vmss -ne $script:PartnerPolicy.vmss) -and $Capacity -gt $Snapshot.Nominal) {
+        return
+    }
     if ($null -eq $Capacity -or $Capacity -le $Snapshot.Nominal -or
-        $Snapshot.Location -ne "eastus" -or $Snapshot.Sku -ne "Standard_D4ds_v5" -or
-        $script:Fleet.ResourceGroup -ne "dbatools-ci" -or $script:Fleet.Vmss -ne "dbatools-runners") {
+        (-not $partner -and ($Snapshot.Location -ne "eastus" -or $Snapshot.Sku -ne "Standard_D4ds_v5" -or
+            $script:Fleet.ResourceGroup -ne "dbatools-ci")) -or $script:Fleet.Vmss -ne "dbatools-runners") {
         return $Capacity
     }
     $actual = @($Snapshot.State.Vms).Count
@@ -2344,6 +2361,26 @@ function Get-ConfirmedEmptyFleetCapacity {
     }
 }
 
+function Test-PartnerGrowth {
+    param([int]$Additional, [int]$MinimumExisting)
+    # Recheck independently with the Function identity. A failed read must
+    # never prevent the rest of the pass from cleaning up existing machines.
+    try {
+        $script:readerHeaders = @{ Authorization = "Bearer $(Get-ArmToken)" }
+        $splatCheck = @{
+            Subscription    = $script:Fleet.SubscriptionId
+            ResourceGroup   = $script:Fleet.ResourceGroup
+            Additional      = $Additional
+            MinimumExisting = $MinimumExisting
+        }
+        Test-PartnerSpend @splatCheck
+    } catch {
+        return $false
+    } finally {
+        $script:readerHeaders = $null
+    }
+}
+
 function Set-FleetCapacity {
     param($Snapshot, [int]$NewCapacity)
 
@@ -2351,6 +2388,15 @@ function Set-FleetCapacity {
     $vmssPath = $Snapshot.Path
     if (Test-FleetDryRun -Decision "scale vmss=$($script:Fleet.Vmss) from=$capacity to=$newCapacity") {
         return
+    }
+    if ($NewCapacity -gt $capacity -and $script:Fleet.RunnerLabel -eq $script:PartnerPolicy.runnerLabel) {
+        # Reserve at least the full nominal target, even during inventory
+        # drift, and count any extra machines still visible in either read.
+        $existing = [math]::Max([int]$capacity, @($Snapshot.State.Vms).Count)
+        if (-not (Test-PartnerGrowth -Additional ($NewCapacity - $capacity) -MinimumExisting $existing)) {
+            Write-Warning "Partner spend unavailable or projected over the limit. Skipping growth."
+            return
+        }
     }
     if ($NewCapacity -gt $capacity -and $capacity -gt 0 -and $Snapshot.State.Vms.Count -eq 0) {
         # Only a cold start with apparent nominal drift pays for this check.
@@ -2640,6 +2686,10 @@ function Invoke-FleetSpendReport {
     param()
 
     $null = Initialize-FleetContext
+    if ($script:Fleet.RunnerLabel -eq $script:PartnerPolicy.runnerLabel) {
+        # Keep the partner group name and billing details out of public issues.
+        return
+    }
     $from = [DateTime]::UtcNow.ToString("yyyy-MM-01")
     $to = [DateTime]::UtcNow.ToString("yyyy-MM-dd")
     $cost = "unavailable"

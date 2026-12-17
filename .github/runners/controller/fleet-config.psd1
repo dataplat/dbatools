@@ -8,7 +8,7 @@
 @{
     # Base runner label of every fleet, by subscription id. The first is the primary:
     # read from this file only. An app setting cannot override it.
-    FLEETS                  = "fda988ac-f308-440e-ad06-ad1c3f026218=dbatools-modern 65a430fb-5a9a-49ff-969e-05d1beaa88fb=dbatools-modern-msdn"
+    FLEETS                  = "fda988ac-f308-440e-ad06-ad1c3f026218=dbatools-modern 65a430fb-5a9a-49ff-969e-05d1beaa88fb=dbatools-modern-msdn sha256:cf552c971a59d87d1eaac26657b9496f5942f4c931c2d241fff38523ad146694=dbatools-modern-partner"
 
     FLEET_NAME              = ""
     QUOTA_FALLBACK_CORES    = 65

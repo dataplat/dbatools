@@ -49,6 +49,37 @@
         "usdPerVmHour": 0.45,
         "billingPeriodStartDay": 21
       }
+    },
+    "partner": {
+      "subscriptionId": "sha256:cf552c971a59d87d1eaac26657b9496f5942f4c931c2d241fff38523ad146694",
+      "runnerLabel": "dbatools-modern-partner",
+      "location": "northeurope",
+      "resourceGroup": null,
+      "vmss": "dbatools-runners",
+      "galleryResourceGroup": null,
+      "gallery": "dbatoolsGallery",
+      "functionApp": "dbatools-fleet-controller-partner",
+      "functionLocation": "northeurope",
+      "storageAccount": "dbatoolsfleetpartner",
+      "keyVault": "dbatools-fleet-partner",
+      "oidcIdentity": "managedIdentity",
+      "quotaReader": false,
+      "quotaFallbackCores": 20,
+      "quotaCeilingCores": 20,
+      "fleetName": "partner",
+      "notify": "ownerRole",
+      "demandPools": "potatoqualitee andreasjordan niphlod community",
+      "budgetUsd": 150,
+      "janitor": {
+        "intervalHours": 1,
+        "hardCapHours": 4
+      },
+      "spendLimit": {
+        "limitUsd": 140,
+        "returnBelowUsd": 125,
+        "usdPerVmHour": 0.45,
+        "billingPeriodStartDay": 1
+      }
     }
   }
 }

@@ -153,6 +153,8 @@ try {
         "Modules/FleetCore/FleetCore.psm1",
         "Modules/FleetCore/reconcile-lease.ps1",
         "Modules/FleetCore/fleet-config.psd1",
+        "Modules/FleetCore/Get-AzureEnvironmentChoice.ps1",
+        "Modules/FleetCore/azure-environments.json",
         "Modules/FleetCore/runner-policy.ps1",
         "Modules/FleetCore/bootstrap-runner.ps1"
     )
@@ -163,6 +165,8 @@ try {
         $source = switch ($relative) {
             "Modules/FleetCore/fleet-config.psd1" { Join-Path $controllerRoot "fleet-config.psd1" }
             "Modules/FleetCore/bootstrap-runner.ps1" { Join-Path $runnerRoot "bootstrap-runner.ps1" }
+            "Modules/FleetCore/Get-AzureEnvironmentChoice.ps1" { Join-Path $runnerRoot "Get-AzureEnvironmentChoice.ps1" }
+            "Modules/FleetCore/azure-environments.json" { Join-Path $runnerRoot "azure-environments.json" }
             "Modules/FleetCore/runner-policy.ps1" { Join-Path $runnerRoot "runner-policy.ps1" }
             default { Join-Path $controllerRoot $relative }
         }

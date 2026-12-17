@@ -1,5 +1,7 @@
 #Requires -Version 7.0
 # Dot-source for tests. The workflow entry point is at the end of the file.
+$script:fleetReadAttempts = 4
+
 function Get-FleetPeriod {
     param([datetimeoffset]$Now, [int]$StartDay)
     $today = $Now.UtcDateTime.Date
@@ -29,6 +31,7 @@ function Get-FleetVmHours {
     $hours = @{}
     $live = @{}
     $open = @{}
+    $creationOps = @{}
     $last = @{}
     $intervals = New-Object -TypeName System.Collections.Queue
     foreach ($vm in $Inventory) {
@@ -45,13 +48,24 @@ function Get-FleetVmHours {
         }
         if ($change.change -eq "Create") {
             if ($open.ContainsKey($id)) {
+                # Resource Graph can mark both a tag write and the VM write
+                # as Create during provisioning. Count from the earlier event.
+                $pair = @($creationOps[$id], $change.resourceOp)
+                if ($pair -contains "Microsoft.Resources/tags/write" -and
+                    $pair -contains "Microsoft.Compute/virtualMachines/write" -and
+                    ($time - $open[$id]).TotalSeconds -le 2) {
+                    $creationOps.Remove($id)
+                    continue
+                }
                 throw "Repeated VM creation"
             }
             $open[$id] = $time
+            $creationOps[$id] = $change.resourceOp
         } else {
             if ($open.ContainsKey($id)) {
                 $start = $open[$id]
                 $open.Remove($id)
+                $creationOps.Remove($id)
             } elseif (-not $last.ContainsKey($id)) {
                 $start = $Window
             } else {
@@ -100,11 +114,12 @@ function Get-FleetChoice {
         $Environments,
         $Period,
         [hashtable]$Readings,
-        [string]$Pin
+        [string]$Pin,
+        [string]$Name = "msdn"
     )
-    $policy = $Environments.msdn.spendLimit
+    $policy = $Environments.$Name.spendLimit
     $fallback = $Environments.sponsorship.runnerLabel
-    $preferred = $Environments.msdn.runnerLabel
+    $preferred = $Environments.$Name.runnerLabel
     $result = [ordered]@{
         Label            = $fallback
         Rule             = "Reader failure"
@@ -129,7 +144,7 @@ function Get-FleetChoice {
         if ($day -ge $Period.Start.ToString("yyyyMMdd")) {
             $result.Reported += [decimal]$row.Cost
         }
-        if ($row.Group -eq $Environments.msdn.resourceGroup) {
+        if ($row.Group -eq $Environments.$Name.resourceGroup) {
             $fleet[$day] = [decimal]$fleet[$day] + $row.Cost
         } else {
             $other[$day] = [decimal]$other[$day] + $row.Cost
@@ -143,16 +158,21 @@ function Get-FleetChoice {
     for ($date = $Period.Window; $date -le $Period.Today; $date = $date.AddDays(1)) {
         $day = $date.ToString("yyyyMMdd")
         $estimate = [decimal]$Readings.Hours[$day] * [decimal]$policy.usdPerVmHour
+        if ($Name -eq "partner") {
+            # Group charges include supporting services whose meters can post before VM compute.
+            $result.UnreportedFleet += $estimate
+            continue
+        }
         $result.UnreportedFleet += [math]::Max([decimal]0, $estimate - [decimal]$fleet[$day])
         $result.UnreportedOther += [math]::Max([decimal]0, $typical - [decimal]$other[$day])
     }
     $result.Projected = $result.Reported + $result.UnreportedFleet + $result.UnreportedOther
-    if ($Pin -cin @("sponsorship", "msdn")) {
+    if ($Name -eq "msdn" -and $Pin -cin @("sponsorship", "msdn")) {
         $result.Rule = "Pinned"
         $result.Label = $Environments.$Pin.runnerLabel
     } elseif ($result.Projected -ge $policy.limitUsd) {
         $result.Rule = "Spend limit"
-    } elseif ($result.Previous -eq $fallback -and $result.Projected -ge $policy.returnBelowUsd) {
+    } elseif (($result.Previous -eq $fallback -or ($Name -eq "msdn" -and $result.Previous -eq $Environments.partner.runnerLabel)) -and $result.Projected -ge $policy.returnBelowUsd) {
         $result.Rule = "Waiting to return"
     } else {
         $result.Rule = "Below limit"
@@ -231,12 +251,12 @@ function Read-FleetArm {
         $splatRead.ContentType = "application/json"
         $splatRead.Body = $Body | ConvertTo-Json -Depth 10 -Compress
     }
-    foreach ($attempt in 1..4) {
+    foreach ($attempt in 1..$script:fleetReadAttempts) {
         try {
             return Invoke-RestMethod @splatRead
         } catch {
             $response = $PSItem.Exception.Response
-            if ([int]$response.StatusCode -ne 429 -or $attempt -eq 4) {
+            if ([int]$response.StatusCode -ne 429 -or $attempt -eq $script:fleetReadAttempts) {
                 throw "ARM read failed"
             }
             $seconds = [int]$response.Headers.RetryAfter.Delta.TotalSeconds
@@ -249,8 +269,12 @@ function Read-FleetArm {
 }
 
 function Read-FleetCost {
-    param([string]$Subscription, $Period)
-    $next = "https://management.azure.com/subscriptions/$Subscription/providers/Microsoft.CostManagement/query?api-version=2023-11-01"
+    param([string]$Subscription, $Period, [string]$ResourceGroup)
+    $scope = "subscriptions/$Subscription"
+    if ($ResourceGroup) {
+        $scope += "/resourceGroups/$ResourceGroup"
+    }
+    $next = "https://management.azure.com/$scope/providers/Microsoft.CostManagement/query?api-version=2023-11-01"
     $body = @{
         type       = "ActualCost"
         timeframe  = "Custom"
@@ -277,6 +301,9 @@ function Read-FleetCost {
         foreach ($row in $page.rows) {
             if ($row.Count -ne 4 -or $row[3] -cne "USD" -or $null -eq $row[0] -or $row[0] -is [string]) {
                 throw "Invalid cost data"
+            }
+            if ($ResourceGroup -and ($row[2] -ne $ResourceGroup -or $row[0] -lt 0)) {
+                throw "Unexpected partner charge"
             }
             $date = [datetime]::ParseExact([string]$row[1], "yyyyMMdd", [cultureinfo]::InvariantCulture)
             if ($date -lt $Period.History -or $date -gt $Period.Today) {
@@ -324,7 +351,7 @@ function Read-FleetGraph {
 }
 
 function Read-FleetHours {
-    param([string]$Subscription, $Period, [string]$ResourceGroup)
+    param([string]$Subscription, $Period, [string]$ResourceGroup, [ref]$LiveCount)
     if ($ResourceGroup -notmatch "^[a-z0-9._-]+$") {
         throw "Unexpected fleet resource group"
     }
@@ -337,7 +364,7 @@ resourcechanges
 | where properties.targetResourceType =~ 'microsoft.compute/virtualmachines'
 | where change in ('Create', 'Delete') and id contains '/resourcegroups/$ResourceGroup/'
 | where ts >= datetime($start)
-| project ts, change, id
+| project ts, change, id, resourceOp = tostring(properties.changeAttributes.operation)
 | order by ts asc
 "@
     $inventory = @"
@@ -351,7 +378,78 @@ resources
         Window    = $Period.Window
         Now       = [datetimeoffset]::UtcNow
     }
+    if ($LiveCount) {
+        $LiveCount.Value = $splatHours.Inventory.Count
+    }
     Get-FleetVmHours @splatHours
+}
+
+function Assert-PartnerBudget {
+    param($Budget, [decimal]$Amount)
+    $now = [datetimeoffset]::UtcNow
+    if ($Budget.amount -ne $Amount -or $Budget.timeGrain -ne "Monthly" -or $Budget.category -ne "Cost" -or
+        $Budget.currentSpend.unit -cne "USD" -or $Budget.filter.PSObject.Properties.Name -or
+        -not $Budget.timePeriod.startDate -or [datetimeoffset]$Budget.timePeriod.startDate -gt $now -or
+        [datetimeoffset]$Budget.timePeriod.endDate -le $now) {
+        throw "Missing or invalid partner group budget"
+    }
+    foreach ($dollars in 100, 125, 140, 150) {
+        $alert = $Budget.notifications."actual$dollars"
+        $required = if ($dollars -eq 150) { 2 } else { 1 }
+        if ($alert.enabled -ne $true -or $alert.thresholdType -ne "Actual" -or $alert.operator -ne "GreaterThanOrEqualTo" -or
+            [math]::Round($Amount * [decimal]$alert.threshold / 100, 2) -ne $dollars -or
+            @($alert.contactEmails | Where-Object { $PSItem } | Sort-Object -Unique).Count -lt $required) {
+            throw "Missing partner spending notification"
+        }
+    }
+}
+
+function Read-PartnerBudget {
+    param([string]$Subscription, $Entry)
+    $scope = "https://management.azure.com/subscriptions/$Subscription/resourceGroups/$($Entry.resourceGroup)"
+    $uri = "$scope/providers/Microsoft.Consumption/budgets/dbatools-ci-spending-alerts?api-version=2024-08-01"
+    Assert-PartnerBudget -Budget (Read-FleetArm -Uri $uri).properties -Amount $Entry.budgetUsd
+}
+
+function Test-PartnerSpend {
+    param([string]$Subscription, [string]$ResourceGroup, [int]$Additional, [int]$MinimumExisting = 0)
+    $entries = (Get-Content "$PSScriptRoot/azure-environments.json" -Raw | ConvertFrom-Json).environments
+    $entry = $entries.partner
+    if ($ResourceGroup -notmatch "^[a-z0-9_-]{1,90}$" -or $Additional -lt 1) {
+        return $false
+    }
+    $entry.resourceGroup = $ResourceGroup
+    Read-PartnerBudget -Subscription $Subscription -Entry $entry
+    $period = Get-FleetPeriod -Now ([datetimeoffset]::UtcNow) -StartDay $entry.spendLimit.billingPeriodStartDay
+    $splatRead = @{
+        Subscription  = $Subscription
+        ResourceGroup = $ResourceGroup
+        Period        = $period
+    }
+    $charges = @(Read-FleetCost @splatRead)
+    if (-not ($charges | Where-Object { $PSItem.Day -ge $period.Start.ToString("yyyyMMdd") })) {
+        return $false
+    }
+    $live = 0
+    $splatRead.LiveCount = [ref]$live
+    $splatChoice = @{
+        Name         = "partner"
+        Environments = $entries
+        Period       = $period
+        Readings     = @{
+            SignedIn = $true
+            State    = "Enabled"
+            Previous = $entry.runnerLabel
+            Cost     = $charges
+            Hours    = Read-FleetHours @splatRead
+        }
+    }
+    $choice = Get-FleetChoice @splatChoice
+    # Reserve one extra janitor interval in case the cap falls between passes.
+    $hours = $entry.janitor.hardCapHours + $entry.janitor.intervalHours
+    $machines = [math]::Max($MinimumExisting, $live) + $Additional
+    $reserve = $machines * $hours * [decimal]$entry.spendLimit.usdPerVmHour
+    return $choice.Label -eq $entry.runnerLabel -and ($choice.Projected + $reserve) -lt $entry.budgetUsd
 }
 
 function Read-PreviousFleet {
@@ -387,7 +485,7 @@ function Read-PreviousFleet {
         throw "Invalid previous jobs"
     }
     $label = $publish[0].name.Substring(6)
-    if ($label -cnotin @($Environments.sponsorship.runnerLabel, $Environments.msdn.runnerLabel)) {
+    if ($label -cnotin @($Environments.sponsorship.runnerLabel, $Environments.msdn.runnerLabel, $Environments.partner.runnerLabel)) {
         throw "Invalid previous route"
     }
     if ([datetimeoffset]$decision[0].completed_at -lt $Period.Start) {
@@ -396,11 +494,18 @@ function Read-PreviousFleet {
     $label
 }
 
-function Invoke-FleetDecision {
-    $ErrorActionPreference = "Stop"
-    $entries = (Get-Content "$PSScriptRoot/azure-environments.json" -Raw | ConvertFrom-Json).environments
-    $period = Get-FleetPeriod -Now ([datetimeoffset]::UtcNow) -StartDay $entries.msdn.spendLimit.billingPeriodStartDay
-    $subscription = $env:AZURE_SUBSCRIPTION_ID_MSDN
+function Get-FleetAssessment {
+    param($Entries, [string]$Name, [datetimeoffset]$Now)
+    $entry = $Entries.$Name
+    $period = Get-FleetPeriod -Now $Now -StartDay $entry.spendLimit.billingPeriodStartDay
+    $suffix = $Name.ToUpperInvariant()
+    $subscription = [Environment]::GetEnvironmentVariable("AZURE_SUBSCRIPTION_ID_$suffix")
+    $client = [Environment]::GetEnvironmentVariable("AZURE_CLIENT_ID_$suffix")
+    $tenant = [Environment]::GetEnvironmentVariable("AZURE_TENANT_ID_$suffix")
+    $costGroup = $null
+    if ($Name -eq "partner") {
+        $costGroup = $entry.resourceGroup
+    }
     $readings = @{}
     $status = [ordered]@{
         SignedIn = "failed"
@@ -410,11 +515,14 @@ function Invoke-FleetDecision {
         Previous = "not read"
     }
     try {
-        if ($subscription -ne $entries.msdn.subscriptionId -or $env:AZURE_TENANT_ID_MSDN -notmatch "^[a-f0-9-]{36}$" -or
-            $env:AZURE_CLIENT_ID_MSDN -notmatch "^[a-f0-9-]{36}$") {
+        if ($subscription -ne $entry.subscriptionId -or $tenant -notmatch "^[a-f0-9-]{36}$" -or
+            $client -notmatch "^[a-f0-9-]{36}$") {
             throw "Incomplete identity"
         }
-        Connect-FleetReader -Tenant $env:AZURE_TENANT_ID_MSDN -Client $env:AZURE_CLIENT_ID_MSDN
+        Connect-FleetReader -Tenant $tenant -Client $client
+        if ($costGroup) {
+            Read-PartnerBudget -Subscription $subscription -Entry $entry
+        }
         $status.SignedIn = "ok"
         $readings.SignedIn = $true
     } catch {
@@ -426,24 +534,32 @@ function Invoke-FleetDecision {
         $splatGraphRead = @{
             Subscription  = $subscription
             Period        = $period
-            ResourceGroup = $entries.msdn.resourceGroup
+            ResourceGroup = $entry.resourceGroup
+        }
+        $splatCost = @{
+            Subscription  = $subscription
+            Period        = $period
+            ResourceGroup = $costGroup
         }
         $readers = @{
             State = { (Read-FleetArm -Uri ("https://management.azure.com/subscriptions/$subscription" + "?api-version=2022-12-01")).state }
-            Cost  = { Read-FleetCost -Subscription $subscription -Period $period }
+            Cost  = { Read-FleetCost @splatCost }
             Hours = { Read-FleetHours @splatGraphRead }
         }
-        foreach ($name in $readers.Keys) {
+        foreach ($reader in $readers.Keys) {
             try {
-                if ($name -eq "Cost") {
+                if ($reader -eq "Cost") {
                     $readings.Cost = @(& $readers.Cost)
+                    if ($costGroup -and -not ($readings.Cost | Where-Object { $PSItem.Day -ge $period.Start.ToString("yyyyMMdd") })) {
+                        throw "No current partner billing data"
+                    }
                 } else {
-                    $readings[$name] = & $readers[$name]
+                    $readings[$reader] = & $readers[$reader]
                 }
-                $status[$name] = "ok"
+                $status[$reader] = "ok"
             } catch {
-                $readings.Remove($name)
-                $status[$name] = "failed"
+                $readings.Remove($reader)
+                $status[$reader] = "failed"
             }
         }
         if ($readings.State -ne "Enabled") {
@@ -457,15 +573,15 @@ function Invoke-FleetDecision {
         $status.Previous = "failed"
     }
     $splatDecision = @{
+        Name         = $Name
         Environments = $entries
         Period       = $period
         Readings     = $readings
         Pin          = $env:CI_AZURE_ENVIRONMENT_PIN
     }
     $choice = Get-FleetChoice @splatDecision
-    "label=$($choice.Label)" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
     $summary = @(
-        "## Azure fleet decision"
+        "## Azure fleet decision for $Name"
         "Billing period from $($period.Start.ToString("yyyy-MM-dd")) UTC through $($period.Start.AddMonths(1).AddDays(-1).ToString("yyyy-MM-dd"))"
         ""
         "| Reading | Result |"
@@ -474,6 +590,9 @@ function Invoke-FleetDecision {
             "| $($item.Key) | $($item.Value) |"
         }
         foreach ($item in $choice.GetEnumerator()) {
+            if ($Name -eq "partner" -and $item.Key -notin @("Label", "Rule")) {
+                continue
+            }
             $value = $item.Value
             if ($choice.Rule -eq "Reader failure" -and $item.Key -in @("Reported", "UnreportedFleet", "UnreportedOther", "Projected")) {
                 $value = "unavailable"
@@ -484,6 +603,57 @@ function Invoke-FleetDecision {
         "All amounts are in USD."
     )
     $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+    $choice
+}
+
+function Invoke-FleetDecision {
+    $ErrorActionPreference = "Stop"
+    . "$PSScriptRoot/fleet-environment.ps1"
+    $entries = (Get-Content "$PSScriptRoot/azure-environments.json" -Raw | ConvertFrom-Json).environments
+    $splatAssessment = @{
+        Entries = $entries
+        Name    = "msdn"
+        Now     = [datetimeoffset]::UtcNow
+    }
+    $order = @("msdn")
+    if ($env:CI_AZURE_PARTNER_ENABLED -ceq "true" -and -not $env:CI_AZURE_ENVIRONMENT_PIN) {
+        $until = [datetimeoffset]::MinValue
+        $valid = [datetimeoffset]::TryParseExact(
+            $env:CI_AZURE_PARTNER_FIRST_UNTIL, "yyyy-MM-ddTHH:mm:ssZ",
+            [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$until
+        )
+        if ($valid -and $until -gt $splatAssessment.Now) {
+            $order = @("partner", "msdn")
+        } else {
+            $order = @("msdn", "partner")
+        }
+    }
+
+    $label = $entries.sponsorship.runnerLabel
+    foreach ($name in $order) {
+        $splatAssessment.Name = $name
+        if ($name -eq "msdn") {
+            $choice = Get-FleetAssessment @splatAssessment
+            # Only a verified spending decision can hand off from MSDN to the partner.
+            if ($choice.Rule -notin @("Spend limit", "Waiting to return")) {
+                $label = $choice.Label
+                break
+            }
+            continue
+        }
+        try {
+            $entries.partner = Get-FleetEnvironment -Name partner
+            $choice = Get-FleetAssessment @splatAssessment
+        } catch {
+            Write-Warning "Partner configuration or assessment failed. Skipping partner."
+            continue
+        }
+        if ($choice.Label -eq $entries.partner.runnerLabel) {
+            $label = $choice.Label
+            break
+        }
+    }
+    "label=$label" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
 }
 
 if ($MyInvocation.InvocationName -ne ".") {
