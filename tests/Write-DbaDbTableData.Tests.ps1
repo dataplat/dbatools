@@ -286,4 +286,250 @@ Describe $CommandName -Tag IntegrationTests {
             }
         }
     }
+
+    Context "Three-part table names" {
+        It "writes to the database of a three-part name without -Database" {
+            $splatThreePart = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Table           = "$dbName.dbo.threepart"
+                AutoCreateTable = $true
+            }
+            $result = [PSCustomObject]@{ Id = 1 } | Write-DbaDbTableData @splatThreePart
+
+            @($result).Count | Should -Be 0
+            $WarnVar | Should -BeNullOrEmpty
+            $server.Databases[$dbName].Query("SELECT COUNT(*) AS RowTotal FROM dbo.threepart").RowTotal | Should -Be 1
+        }
+
+        It "writes to the database of a three-part name in another case on an instance that is not case sensitive" {
+            $splatOtherCase = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = $dbName
+                Table           = "$($dbName.ToUpperInvariant()).dbo.othercase"
+                AutoCreateTable = $true
+            }
+            $result = [PSCustomObject]@{ Id = 1 } | Write-DbaDbTableData @splatOtherCase
+
+            @($result).Count | Should -Be 0
+            $WarnVar | Should -BeNullOrEmpty
+            $server.Databases[$dbName].Query("SELECT COUNT(*) AS RowTotal FROM dbo.othercase").RowTotal | Should -Be 1
+        }
+
+        It "closes its connection when the table of a three-part name without -Database does not exist" {
+            # The command connects to the database of the name, finds no table and stops. The sessions are counted before and
+            # after, because the pool can keep sessions of earlier tests in the database. The session of a closed connection
+            # vanishes from the server a moment after the close. sys.sysprocesses, because sys.dm_exec_sessions has no
+            # database_id before SQL Server 2012.
+            $sessionQuery = "SELECT COUNT(*) AS sessions FROM sys.sysprocesses WHERE dbid = DB_ID(N'$dbName') AND hostprocess = $PID"
+            $sessionsBefore = $server.Query($sessionQuery).sessions
+            $splatMissingTable = @{
+                SqlInstance   = $TestConfig.InstanceSingle
+                Table         = "$dbName.dbo.dbatoolsci_missing"
+                WarningAction = "SilentlyContinue"
+            }
+            $result = [PSCustomObject]@{ Id = 1 } | Write-DbaDbTableData @splatMissingTable
+
+            @($result).Count | Should -Be 0
+            $WarnVar | Should -BeLike "*Table does not exist*"
+            Start-Sleep -Milliseconds 500
+            $server.Query($sessionQuery).sessions | Should -Be $sessionsBefore
+        }
+    }
+
+    Context "When the table does not exist for a SqlConnection of the caller" {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Connect-DbaInstance wraps a SqlConnection of the caller instead of opening a connection of its own, so the stop
+            # at the missing table must not close it. It is built from the connection string of the server of the tests.
+            $rawBuilder = New-Object Microsoft.Data.SqlClient.SqlConnectionStringBuilder -ArgumentList $server.ConnectionContext.ConnectionString
+            $rawBuilder["Initial Catalog"] = $dbName
+            $rawConnection = New-Object Microsoft.Data.SqlClient.SqlConnection -ArgumentList $rawBuilder.ConnectionString
+            $rawConnection.Open()
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatRawMissing = @{
+                SqlInstance   = $rawConnection
+                Database      = $dbName
+                Table         = "dbo.dbatoolsci_rawmissing"
+                WarningAction = "SilentlyContinue"
+            }
+            $rawResult = [PSCustomObject]@{ Id = 1 } | Write-DbaDbTableData @splatRawMissing
+            $rawWarnings = @($WarnVar)
+            $rawStateAfter = $rawConnection.State
+        }
+
+        AfterAll {
+            if ($rawConnection) {
+                $rawConnection.Dispose()
+            }
+        }
+
+        It "warns that the table does not exist and leaves the connection of the caller open" {
+            @($rawResult).Count | Should -Be 0
+            ($rawWarnings -join " ") | Should -BeLike "*Table does not exist*"
+            $rawStateAfter | Should -Be "Open"
+        }
+    }
+
+    BeforeDiscovery {
+        # Databases whose names differ only in case exist on a case sensitive instance only. No CI environment has such an
+        # instance, so InstanceCaseSensitive comes from a lab configuration, as for the tests of Get-DbaDatabase, and these
+        # tests skip themselves everywhere else. The value decides a Skip, so it has to exist at discovery time.
+        $hasCaseSensitive = -not [string]::IsNullOrWhiteSpace($TestConfig.InstanceCaseSensitive)
+        # Azure SQL Database writes to the database of the connection only. No CI environment has one, so it comes from a
+        # lab configuration through AzureSqlDbServer, as for the tests of Connect-DbaInstance.
+        $hasAzureSqlDb = -not [string]::IsNullOrWhiteSpace($TestConfig.AzureSqlDbServer)
+    }
+
+    Context "When databases differ only in case on a case sensitive instance" -Skip:(-not $hasCaseSensitive) {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $csRandom = Get-Random
+            $csInstance = $TestConfig.InstanceCaseSensitive
+            $csUpperDb = "dbatoolsci_CaseWrite_$csRandom"
+            $csLowerDb = $csUpperDb.ToLowerInvariant()
+            $csTable = "dbatoolsci_casewrite"
+
+            $csServer = Connect-DbaInstance -SqlInstance $csInstance
+            $csBehaviour = $csServer.Query("SELECT CASE WHEN N'A' = N'a' THEN 0 ELSE 1 END AS IsCaseSensitive, CASE WHEN N'e' = NCHAR(233) THEN 1 ELSE 0 END AS IsAccentInsensitive")
+
+            # The file names follow the database name, and the file system ignores case. So the second database gets a name
+            # of its own first and is then renamed.
+            $null = New-DbaDatabase -SqlInstance $csServer -Name $csUpperDb
+            $null = New-DbaDatabase -SqlInstance $csServer -Name "$($csLowerDb)_tmp"
+            $null = $csServer.Query("ALTER DATABASE [$($csLowerDb)_tmp] MODIFY NAME = [$csLowerDb]")
+            $csUpperDbId = $csServer.Query("SELECT DB_ID(N'$csUpperDb') AS id").id
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Remove-DbaDatabase ends the sessions that the connection pool still keeps in the databases.
+            $null = Get-DbaDatabase -SqlInstance $csServer -Database $csUpperDb, $csLowerDb, "$($csLowerDb)_tmp" | Remove-DbaDatabase
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "runs on an instance that compares names with case" {
+            # On any other instance the tests below would pass without proving anything.
+            $csBehaviour.IsCaseSensitive | Should -Be 1
+        }
+
+        It "refuses a three-part name whose database differs from -Database only in case, and closes its connection" {
+            $splatCaseMismatch = @{
+                SqlInstance     = $csInstance
+                Database        = $csUpperDb
+                Table           = "$csLowerDb.dbo.$csTable"
+                AutoCreateTable = $true
+            }
+            $null = [PSCustomObject]@{ Id = 1 } | Write-DbaDbTableData @splatCaseMismatch
+
+            $WarnVar | Should -BeLike "*differs from value from the fully qualified table name*"
+            $csServer.Query("SELECT name FROM [$csUpperDb].sys.tables").name -ccontains $csTable | Should -BeFalse
+            $csServer.Query("SELECT name FROM [$csLowerDb].sys.tables").name -ccontains $csTable | Should -BeFalse
+            # The command connects to the database of -Database before it can ask the server whether the two names are one
+            # database. The session of a closed connection vanishes from the server a moment after the close.
+            # sys.sysprocesses, because sys.dm_exec_sessions has no database_id before SQL Server 2012.
+            Start-Sleep -Milliseconds 500
+            $csServer.Query("SELECT COUNT(*) AS sessions FROM sys.sysprocesses WHERE dbid = $csUpperDbId AND hostprocess = $PID").sessions | Should -Be 0
+        }
+
+        It "writes to the database of -Database when the server takes both spellings for one database" {
+            if ($csBehaviour.IsAccentInsensitive -ne 1) {
+                Set-ItResult -Skipped -Because "the instance compares names with accents"
+            }
+            # The table name spells the database with an accent that it does not have.
+            $splatAccent = @{
+                SqlInstance     = $csInstance
+                Database        = $csUpperDb
+                Table           = "$($csUpperDb.Replace("Write", "Writ$([char]0x00E9)")).dbo.accenttable"
+                AutoCreateTable = $true
+            }
+            $null = [PSCustomObject]@{ Id = 1 } | Write-DbaDbTableData @splatAccent
+
+            $WarnVar | Should -BeNullOrEmpty
+            $csServer.Query("SELECT name FROM [$csUpperDb].sys.tables").name -ccontains "accenttable" | Should -BeTrue
+        }
+
+        It "writes to the database of a three-part name without -Database" {
+            $splatCaseThreePart = @{
+                SqlInstance     = $csInstance
+                Table           = "$csLowerDb.dbo.$csTable"
+                AutoCreateTable = $true
+            }
+            $null = [PSCustomObject]@{ Id = 1 } | Write-DbaDbTableData @splatCaseThreePart
+
+            $WarnVar | Should -BeNullOrEmpty
+            $csServer.Query("SELECT name FROM [$csLowerDb].sys.tables").name -ccontains $csTable | Should -BeTrue
+            $csServer.Query("SELECT name FROM [$csUpperDb].sys.tables").name -ccontains $csTable | Should -BeFalse
+        }
+    }
+
+    Context "When the connection of the caller is on another database of Azure SQL Database" -Skip:(-not $hasAzureSqlDb) {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A serverless database that has been idle takes up to a minute to resume, and Azure answers every attempt in the
+            # meantime with error 40613 "is not currently available". So the first connection is retried until the database
+            # is up, as in the tests of Connect-DbaInstance, and only an error that says something else is thrown at once.
+            $splatAzureConnect = @{
+                SqlInstance         = $TestConfig.AzureSqlDbServer
+                Database            = $TestConfig.AzureSqlDbName
+                SqlCredential       = $TestConfig.AzureSqlDbCred
+                ConnectTimeout      = 120
+                NonPooledConnection = $true
+            }
+            $azureServer = $null
+            $azureResumeAttempt = 0
+            while ($null -eq $azureServer) {
+                $azureResumeAttempt++
+                try {
+                    $azureServer = Connect-DbaInstance @splatAzureConnect
+                } catch {
+                    if ($azureResumeAttempt -ge 10 -or $PSItem.Exception.Message -notmatch "is not currently available") {
+                        throw
+                    }
+                    Start-Sleep -Seconds 15
+                }
+            }
+            $azureTable = "dbatoolsci_azurewrite_$(Get-Random)"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The BeforeAll can fail before the connection exists, and the table exists only if the refusal failed.
+            if ($azureServer) {
+                $null = $azureServer.ConnectionContext.ExecuteNonQuery("IF OBJECT_ID(N'dbo.$azureTable') IS NOT NULL DROP TABLE dbo.[$azureTable]")
+                $null = $azureServer | Disconnect-DbaInstance
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "runs on Azure SQL Database" {
+            # On any other engine the connection could write to another database, and the test below would prove nothing.
+            $azureServer.DatabaseEngineEdition | Should -Be "SqlDatabase"
+        }
+
+        It "refuses a table in another database instead of writing it into the database of the connection" {
+            $splatAzureOtherDatabase = @{
+                SqlInstance     = $azureServer
+                Table           = "master.dbo.$azureTable"
+                AutoCreateTable = $true
+            }
+            $null = [PSCustomObject]@{ Id = 1 } | Write-DbaDbTableData @splatAzureOtherDatabase
+
+            $WarnVar | Should -BeLike "*Azure SQL Database cannot write*"
+            $azureServer.Query("SELECT name FROM sys.tables").name -ccontains $azureTable | Should -BeFalse
+        }
+    }
 }
