@@ -311,6 +311,12 @@ function Invoke-DbaAdvancedRestore {
         }
 
         if ($null -ne $PageRestore) {
+            # A managed instance restores whole databases only. Its branch below drops an existing database before the
+            # restore, which is the database a page restore repairs, so the page restore is refused before anything runs.
+            if ($server.DatabaseEngineEdition -eq "SqlManagedInstance") {
+                Stop-Function -Category InvalidArgument -Message "A page restore is not supported on Azure SQL Managed Instance" -Target $SqlInstance
+                return
+            }
             Write-Message -Message "Doing Page Recovery" -Level Verbose
             $tmpPages = @()
             foreach ($Page in $PageRestore) {
@@ -333,380 +339,494 @@ function Invoke-DbaAdvancedRestore {
             $WithReplace = $True
         }
         $databases = $internalHistory.Database | Select-Object -Unique
-        foreach ($database in $databases) {
-            $databaseRestoreStartTime = Get-Date
-            if ($database -in $server.Databases.Name) {
-                if (-not $OutputScriptOnly -and -not $VerifyOnly -and $server.DatabaseEngineEdition -ne "SqlManagedInstance") {
-                    if ($Pscmdlet.ShouldProcess("Killing processes in $database on $SqlInstance as it exists and WithReplace specified  `n", "Cannot proceed if processes exist, ", "Database Exists and WithReplace specified, need to kill processes to restore")) {
-                        try {
-                            Write-Message -Level Verbose -Message "Killing processes on $database"
-                            $null = Stop-DbaProcess -SqlInstance $server -Database $database -WarningAction Silentlycontinue
-                            $null = $server.Query("ALTER DATABASE $database SET OFFLINE WITH ROLLBACK IMMEDIATE; ALTER DATABASE $database SET RESTRICTED_USER; ALTER DATABASE $database SET ONLINE WITH ROLLBACK IMMEDIATE", 'master')
-                            $server.ConnectionContext.Connect()
-                        } catch {
-                            Write-Message -Level Verbose -Message "No processes to kill in $database"
-                        }
+        # How many EXECUTE AS LOGIN of this command are in effect on the connection: one per database restored with
+        # -ExecuteAs, as nothing reverts them after a successful restore. On a connection that stays open, each is executed
+        # on its own, before the restore statement, so it only counts when the impersonation really started. A pooled
+        # connection is reset between statements, so there it stays in the same batch as the restore and counts nothing.
+        # A failed restore then undoes these and no other, such as one the caller had already started on a connection it
+        # passed in.
+        $impersonationCount = 0
+        # One EXECUTE AS LOGIN statement for the permission check, the restore and the script alike. The N prefix keeps a
+        # login name outside the code page of the server: without it, SQL Server converts the name and looks up another
+        # login, so the check would pass for a login the restore then fails to impersonate.
+        $executeAsStatement = $null
+        if ($ExecuteAs -ne "") {
+            $executeAsStatement = "EXECUTE AS LOGIN = N'$($ExecuteAs.Replace("'", "''"))'"
+        }
+        # Whether the connection was open before this command. A server object the caller passes in may be closed, and
+        # the preparation below opens it with Connect(), which holds a session until it is disconnected. The finally after
+        # the loop releases a session opened here, also when a restore stops with a terminating error, and leaves a
+        # connection that was already open as it is.
+        $connectionWasOpen = $server.ConnectionContext.IsOpen
+        try {
+            foreach ($database in $databases) {
+                $databaseRestoreStartTime = Get-Date
+                # The access mode the database had before the preparation below put it in RESTRICTED_USER, and whether any
+                # backup file was restored since. When none was, the database is still the original one, and the finally
+                # after the restore puts its access mode back.
+                $originalUserAccess = $null
+                $backupRestored = $false
+                # Check that the -ExecuteAs login may restore this database before the preparation below stops sessions or
+                # takes the database offline: otherwise that only shows when the restore itself fails. RESTORE needs sysadmin
+                # or dbcreator, or to own the existing database, or CREATE DATABASE for a new one. A managed instance drops
+                # the existing database first, so there the login always needs the rights for a new one. A page restore runs
+                # no EXECUTE AS and no preparation, so it is not checked. The impersonation is reverted in the same batch, so
+                # it never outlives this check.
+                if ($ExecuteAs -ne "" -and $null -eq $Pages -and -not $OutputScriptOnly -and -not $VerifyOnly) {
+                    $checkDatabase = $database.Replace("'", "''")
+                    $mayCreate = "(HAS_PERMS_BY_NAME(NULL, NULL, 'CREATE ANY DATABASE') = 1 OR HAS_PERMS_BY_NAME(N'master', 'DATABASE', 'CREATE DATABASE') = 1)"
+                    if ($server.DatabaseEngineEdition -eq "SqlManagedInstance") {
+                        $databaseRights = $mayCreate
+                    } else {
+                        $databaseRights = "EXISTS (SELECT * FROM sys.databases WHERE name = N'$checkDatabase' AND owner_sid = SUSER_SID()) OR (DB_ID(N'$checkDatabase') IS NULL AND $mayCreate)"
                     }
-                } elseif (-not $OutputScriptOnly -and -not $VerifyOnly -and $server.DatabaseEngineEdition -eq "SqlManagedInstance") {
-                    if ($Pscmdlet.ShouldProcess("Dropping $database on $SqlInstance as it exists and WithReplace specified  `n", "Cannot proceed if database exist, ", "Database Exists and WithReplace specified, need to drop database to restore")) {
-                        try {
-                            Write-Message -Level Verbose "$SqlInstance is a Managed instance so dropping database was WithReplace not supported"
-                            $null = Stop-DbaProcess -SqlInstance $server -Database $database -WarningAction Silentlycontinue
-                            $null = Remove-DbaDatabase -SqlInstance $server -Database $database -Confirm:$false
-                            $server.ConnectionContext.Connect()
-                        } catch {
-                            Write-Message -Level Verbose -Message "No processes to kill in $database"
-                        }
+                    $restorePermissionQuery = "$executeAsStatement; SELECT CASE WHEN IS_SRVROLEMEMBER('sysadmin') = 1 OR IS_SRVROLEMEMBER('dbcreator') = 1 OR $databaseRights THEN 1 ELSE 0 END; REVERT;"
+                    $mayRestore = $null
+                    try {
+                        $mayRestore = $server.ConnectionContext.ExecuteScalar($restorePermissionQuery)
+                    } catch {
+                        Stop-Function -Message "Could not check whether $ExecuteAs may restore $database on $SqlInstance, nothing was changed" -ErrorRecord $_ -Target $database -Continue
                     }
-
-                } elseif (-not $WithReplace -and (-not $VerifyOnly)) {
-                    Write-Message -Level verbose -Message "$database exists and WithReplace not specified, stopping"
-                    continue
+                    if ($mayRestore -ne 1) {
+                        Stop-Function -Message "The login $ExecuteAs may not restore $database on $SqlInstance, nothing was changed" -Target $database -Continue
+                    }
                 }
-            }
-            Write-Message -Message "WithReplace  = $WithReplace" -Level Debug
-            $backups = @($internalHistory | Where-Object { $_.Database -eq $database } | Sort-Object -Property Type, FirstLsn)
-            $BackupCnt = 1
+                if ($database -in $server.Databases.Name) {
+                    if (-not $OutputScriptOnly -and -not $VerifyOnly -and $server.DatabaseEngineEdition -ne "SqlManagedInstance") {
+                        # A page restore leaves the database as it is: an online page restore keeps it online and for the offline
+                        # one it is already restoring. Taking it offline and putting it in RESTRICTED_USER would only leave the
+                        # database restricted for good after the restore (#10898).
+                        if ($null -eq $Pages -and $Pscmdlet.ShouldProcess("Killing processes in $database on $SqlInstance as it exists and WithReplace specified  `n", "Cannot proceed if processes exist, ", "Database Exists and WithReplace specified, need to kill processes to restore")) {
+                            try {
+                                Write-Message -Level Verbose -Message "Killing processes on $database"
+                                $null = Stop-DbaProcess -SqlInstance $server -Database $database -WarningAction Silentlycontinue
+                                # With -Continue the database is restoring or in standby, where the ALTER DATABASE statements fail.
+                                # A caller with database ALTER can take it offline but cannot bring it back online
+                                # without ALTER ANY DATABASE. Leave access unchanged in that case. The restore can
+                                # still succeed under -ExecuteAs when there are no other connections.
+                                if ($true -ne $Continue -and $server.ConnectionContext.ExecuteScalar("SELECT HAS_PERMS_BY_NAME(NULL, NULL, 'ALTER ANY DATABASE')") -eq 1) {
+                                    $quotedDatabase = "[" + $database.Replace("]", "]]") + "]"
+                                    $originalUserAccess = $server.Query("SELECT user_access_desc FROM sys.databases WHERE name = N'$($database.Replace("'", "''"))'", "master").user_access_desc
+                                    $null = $server.Query("ALTER DATABASE $quotedDatabase SET OFFLINE WITH ROLLBACK IMMEDIATE; ALTER DATABASE $quotedDatabase SET RESTRICTED_USER; ALTER DATABASE $quotedDatabase SET ONLINE WITH ROLLBACK IMMEDIATE", 'master')
+                                }
+                                $server.ConnectionContext.Connect()
+                            } catch {
+                                Write-Message -Level Verbose -Message "No processes to kill in $database"
+                            }
+                        }
+                    } elseif (-not $OutputScriptOnly -and -not $VerifyOnly -and $server.DatabaseEngineEdition -eq "SqlManagedInstance") {
+                        if ($Pscmdlet.ShouldProcess("Dropping $database on $SqlInstance as it exists and WithReplace specified  `n", "Cannot proceed if database exist, ", "Database Exists and WithReplace specified, need to drop database to restore")) {
+                            try {
+                                Write-Message -Level Verbose "$SqlInstance is a Managed instance so dropping database was WithReplace not supported"
+                                $null = Stop-DbaProcess -SqlInstance $server -Database $database -WarningAction Silentlycontinue
+                                $null = Remove-DbaDatabase -SqlInstance $server -Database $database -Confirm:$false
+                                $server.ConnectionContext.Connect()
+                            } catch {
+                                Write-Message -Level Verbose -Message "No processes to kill in $database"
+                            }
+                        }
 
-            # A restore that stops at a mark (an LSN is a mark to SQL Server as well) reaches its stop point in one of the
-            # log backups, and SQL Server refuses every log after that one with error 4305 ("too recent to apply"). The
-            # command used to attempt them anyway, so a successful stop-at-mark restore ended with warnings, threw under
-            # -EnableException, and left the database restoring (#10656). SQL Server says whether a log reached the mark:
-            # when it did not, the restore carries message 4329 ("contains records logged before the designated mark").
-            # No 4329 after a successful log restore with a mark means the stop point is reached: the remaining backups
-            # are skipped, and the database is recovered right there when the last backup would have recovered it.
-            # Point-in-time restores need none of this, SQL Server takes the later logs of the chain after a STOPAT and
-            # applies nothing from them.
-            $stopAtMarkRequested = -not [string]::IsNullOrEmpty($StopAtLsn) -or -not [string]::IsNullOrEmpty($StopMark)
-            $stopPointReached = $false
-
-            try {
-                foreach ($backup in $backups) {
-                    if ($stopPointReached) {
-                        Write-Message -Level Verbose -Message "The stop point was reached before $($backup.FullName -join ", "), skipping it"
-                        $BackupCnt++
+                    } elseif (-not $WithReplace -and (-not $VerifyOnly)) {
+                        Write-Message -Level verbose -Message "$database exists and WithReplace not specified, stopping"
                         continue
                     }
-                    $fileRestoreStartTime = Get-Date
-                    $restore = New-Object Microsoft.SqlServer.Management.Smo.Restore
-                    if (($backup -ne $backups[-1]) -or $true -eq $NoRecovery) {
-                        $restore.NoRecovery = $True
-                    } elseif ($backup -eq $backups[-1] -and '' -ne $StandbyDirectory) {
-                        $restore.StandbyFile = $StandByDirectory + "\" + $database + (Get-Date -Format yyyyMMddHHmmss) + ".bak"
-                        Write-Message -Level Verbose -Message "Setting standby on last file $($restore.StandbyFile)"
-                    } else {
-                        $restore.NoRecovery = $False
-                    }
-                    if (-not [string]::IsNullOrEmpty($StopAtLsn)) {
-                        if ($StopBefore -eq $True) {
-                            $restore.StopBeforeMarkName = "lsn:$StopAtLsn"
-                        } else {
-                            $restore.StopAtMarkName = "lsn:$StopAtLsn"
+                }
+                Write-Message -Message "WithReplace  = $WithReplace" -Level Debug
+                $backups = @($internalHistory | Where-Object { $_.Database -eq $database } | Sort-Object -Property Type, FirstLsn)
+                $BackupCnt = 1
+
+                # A restore that stops at a mark (an LSN is a mark to SQL Server as well) reaches its stop point in one of the
+                # log backups, and SQL Server refuses every log after that one with error 4305 ("too recent to apply"). The
+                # command used to attempt them anyway, so a successful stop-at-mark restore ended with warnings, threw under
+                # -EnableException, and left the database restoring (#10656). SQL Server says whether a log reached the mark:
+                # when it did not, the restore carries message 4329 ("contains records logged before the designated mark").
+                # No 4329 after a successful log restore with a mark means the stop point is reached: the remaining backups
+                # are skipped, and the database is recovered right there when the last backup would have recovered it.
+                # Point-in-time restores need none of this, SQL Server takes the later logs of the chain after a STOPAT and
+                # applies nothing from them.
+                $stopAtMarkRequested = -not [string]::IsNullOrEmpty($StopAtLsn) -or -not [string]::IsNullOrEmpty($StopMark)
+                $stopPointReached = $false
+
+                try {
+                    foreach ($backup in $backups) {
+                        if ($stopPointReached) {
+                            Write-Message -Level Verbose -Message "The stop point was reached before $($backup.FullName -join ", "), skipping it"
+                            $BackupCnt++
+                            continue
                         }
-                    } elseif (-not [string]::IsNullOrEmpty($StopMark)) {
-                        if ($StopBefore -eq $True) {
-                            $restore.StopBeforeMarkName = $StopMark
-                            if ($null -ne $StopAfterDate) {
-                                $restore.StopBeforeMarkAfterDate = $StopAfterDate
+                        $fileRestoreStartTime = Get-Date
+                        $restore = New-Object Microsoft.SqlServer.Management.Smo.Restore
+                        if (($backup -ne $backups[-1]) -or $true -eq $NoRecovery) {
+                            $restore.NoRecovery = $True
+                        } elseif ($backup -eq $backups[-1] -and '' -ne $StandbyDirectory) {
+                            $restore.StandbyFile = $StandByDirectory + "\" + $database + (Get-Date -Format yyyyMMddHHmmss) + ".bak"
+                            Write-Message -Level Verbose -Message "Setting standby on last file $($restore.StandbyFile)"
+                        } else {
+                            $restore.NoRecovery = $False
+                        }
+                        if (-not [string]::IsNullOrEmpty($StopAtLsn)) {
+                            if ($StopBefore -eq $True) {
+                                $restore.StopBeforeMarkName = "lsn:$StopAtLsn"
+                            } else {
+                                $restore.StopAtMarkName = "lsn:$StopAtLsn"
                             }
+                        } elseif (-not [string]::IsNullOrEmpty($StopMark)) {
+                            if ($StopBefore -eq $True) {
+                                $restore.StopBeforeMarkName = $StopMark
+                                if ($null -ne $StopAfterDate) {
+                                    $restore.StopBeforeMarkAfterDate = $StopAfterDate
+                                }
+                            } else {
+                                $restore.StopAtMarkName = $StopMark
+                                if ($null -ne $StopAfterDate) {
+                                    $restore.StopAtMarkAfterDate = $StopAfterDate
+                                }
+                            }
+                        } elseif ($backup -ne $backups[-1] -or $RestoreTime -gt (Get-Date) -or $backup.RestoreTime -gt (Get-Date) -or $backup.RecoveryModel -eq 'Simple') {
+                            $restore.ToPointInTime = $null
                         } else {
-                            $restore.StopAtMarkName = $StopMark
-                            if ($null -ne $StopAfterDate) {
-                                $restore.StopAtMarkAfterDate = $StopAfterDate
+                            if ($RestoreTime -ne $backup.RestoreTime) {
+                                $restore.ToPointInTime = $backup.RestoreTime.ToString("yyyy-MM-ddTHH:mm:ss.fff", [System.Globalization.CultureInfo]::InvariantCulture)
+                            } else {
+                                $restore.ToPointInTime = $RestoreTime.ToString("yyyy-MM-ddTHH:mm:ss.fff", [System.Globalization.CultureInfo]::InvariantCulture)
                             }
                         }
-                    } elseif ($backup -ne $backups[-1] -or $RestoreTime -gt (Get-Date) -or $backup.RestoreTime -gt (Get-Date) -or $backup.RecoveryModel -eq 'Simple') {
-                        $restore.ToPointInTime = $null
-                    } else {
-                        if ($RestoreTime -ne $backup.RestoreTime) {
-                            $restore.ToPointInTime = $backup.RestoreTime.ToString("yyyy-MM-ddTHH:mm:ss.fff", [System.Globalization.CultureInfo]::InvariantCulture)
-                        } else {
-                            $restore.ToPointInTime = $RestoreTime.ToString("yyyy-MM-ddTHH:mm:ss.fff", [System.Globalization.CultureInfo]::InvariantCulture)
-                        }
-                    }
 
-                    $restore.Database = $database
-                    if ($server.DatabaseEngineEdition -ne "SqlManagedInstance") {
-                        $restore.ReplaceDatabase = $WithReplace
-                    }
-                    if ($MaxTransferSize) {
-                        $restore.MaxTransferSize = $MaxTransferSize
-                    }
-                    if ($BufferCount) {
-                        $restore.BufferCount = $BufferCount
-                    }
-                    if ($BlockSize) {
-                        $restore.Blocksize = $BlockSize
-                    }
-                    if ($Checksum) {
-                        $restore.Checksum = $Checksum
-                    }
-                    if ($Restart) {
-                        $restore.Restart = $Restart
-                    }
-                    if ($KeepReplication) {
-                        $restore.KeepReplication = $KeepReplication
-                    }
-                    if ($true -ne $Continue -and ($null -eq $Pages)) {
-                        foreach ($file in $backup.FileList) {
-                            $moveFile = New-Object Microsoft.SqlServer.Management.Smo.RelocateFile
-                            $moveFile.LogicalFileName = $file.LogicalName
-                            $moveFile.PhysicalFileName = $file.PhysicalName
-                            $null = $restore.RelocateFiles.Add($moveFile)
+                        $restore.Database = $database
+                        if ($server.DatabaseEngineEdition -ne "SqlManagedInstance") {
+                            $restore.ReplaceDatabase = $WithReplace
                         }
-                    }
-                    $action = switch ($backup.Type) {
-                        '1' { 'Database' }
-                        '2' { 'Log' }
-                        '5' { 'Database' }
-                        'Transaction Log' { 'Log' }
-                        Default { 'Database' }
-                    }
-
-                    Write-Message -Level Debug -Message "restore action = $action"
-                    $restore.Action = $action
-                    foreach ($file in $backup.FullName) {
-                        Write-Message -Message "Adding device $file" -Level Debug
-                        $device = New-Object -TypeName Microsoft.SqlServer.Management.Smo.BackupDeviceItem
-                        $device.Name = $file
-                        if ($file -like "http*" -or $file -like "s3*") {
-                            $device.devicetype = "URL"
-                        } else {
-                            $device.devicetype = "File"
+                        if ($MaxTransferSize) {
+                            $restore.MaxTransferSize = $MaxTransferSize
+                        }
+                        if ($BufferCount) {
+                            $restore.BufferCount = $BufferCount
+                        }
+                        if ($BlockSize) {
+                            $restore.Blocksize = $BlockSize
+                        }
+                        if ($Checksum) {
+                            $restore.Checksum = $Checksum
+                        }
+                        if ($Restart) {
+                            $restore.Restart = $Restart
+                        }
+                        if ($KeepReplication) {
+                            $restore.KeepReplication = $KeepReplication
+                        }
+                        if ($true -ne $Continue -and ($null -eq $Pages)) {
+                            foreach ($file in $backup.FileList) {
+                                $moveFile = New-Object Microsoft.SqlServer.Management.Smo.RelocateFile
+                                $moveFile.LogicalFileName = $file.LogicalName
+                                $moveFile.PhysicalFileName = $file.PhysicalName
+                                $null = $restore.RelocateFiles.Add($moveFile)
+                            }
+                        }
+                        $action = switch ($backup.Type) {
+                            '1' { 'Database' }
+                            '2' { 'Log' }
+                            '5' { 'Database' }
+                            'Transaction Log' { 'Log' }
+                            Default { 'Database' }
                         }
 
-                        if ($StorageCredential) {
-                            $restore.CredentialName = $StorageCredential
-                        }
+                        Write-Message -Level Debug -Message "restore action = $action"
+                        $restore.Action = $action
+                        foreach ($file in $backup.FullName) {
+                            Write-Message -Message "Adding device $file" -Level Debug
+                            $device = New-Object -TypeName Microsoft.SqlServer.Management.Smo.BackupDeviceItem
+                            $device.Name = $file
+                            if ($file -like "http*" -or $file -like "s3*") {
+                                $device.devicetype = "URL"
+                            } else {
+                                $device.devicetype = "File"
+                            }
 
-                        $restore.FileNumber = $backup.Position
-                        $restore.Devices.Add($device)
-                    }
-                    Write-Message -Level Verbose -Message "Performing restore action"
-                    if ($Pscmdlet.ShouldProcess($SqlInstance, "Restoring $database to $SqlInstance based on these files: $($backup.FullName -join ', ')")) {
-                        try {
-                            $restoreComplete = $true
-                            $executeAsLogin = $null
-                            # The messages of the restore are read from the connection, which covers the SMO restore and the
-                            # statements executed directly alike. The flag is a reference so the handler can set it.
-                            # The handler is removed in the finally.
-                            $markNotReached = [ref]$false
-                            $stopHandler = $null
-                            if ($stopAtMarkRequested -and $action -eq "Log" -and -not $OutputScriptOnly -and -not $VerifyOnly) {
-                                $stopHandler = [Microsoft.Data.SqlClient.SqlInfoMessageEventHandler] {
-                                    param($sender, $eventArgs)
-                                    foreach ($sqlError in $eventArgs.Errors) {
-                                        if ($sqlError.Number -eq 4329) {
-                                            $markNotReached.Value = $true
+                            if ($StorageCredential) {
+                                $restore.CredentialName = $StorageCredential
+                            }
+
+                            $restore.FileNumber = $backup.Position
+                            $restore.Devices.Add($device)
+                        }
+                        Write-Message -Level Verbose -Message "Performing restore action"
+                        if ($Pscmdlet.ShouldProcess($SqlInstance, "Restoring $database to $SqlInstance based on these files: $($backup.FullName -join ', ')")) {
+                            try {
+                                $restoreComplete = $true
+                                $executeAsLogin = $null
+                                # The messages of the restore are read from the connection, which covers the SMO restore and the
+                                # statements executed directly alike. The flag is a reference so the handler can set it.
+                                # The handler is removed in the finally.
+                                $markNotReached = [ref]$false
+                                $stopHandler = $null
+                                if ($stopAtMarkRequested -and $action -eq "Log" -and -not $OutputScriptOnly -and -not $VerifyOnly) {
+                                    $stopHandler = [Microsoft.Data.SqlClient.SqlInfoMessageEventHandler] {
+                                        param($sender, $eventArgs)
+                                        foreach ($sqlError in $eventArgs.Errors) {
+                                            if ($sqlError.Number -eq 4329) {
+                                                $markNotReached.Value = $true
+                                            }
+                                        }
+                                    }
+                                    $server.ConnectionContext.SqlConnectionObject.add_InfoMessage($stopHandler)
+                                }
+                                if ($ExecuteAs -ne "" -and $BackupCnt -eq 1) {
+                                    $executeAsLogin = $ExecuteAs.Replace("'", "''")
+                                }
+                                # -VerifyOnly never takes the two branches that execute a restore statement of their own. Since
+                                # the verification goes on to the last backup file, it reaches the one that recovers, which the
+                                # first branch would restore.
+                                if (-not $VerifyOnly -and ($KeepCDC -or $ErrorBrokerConversations) -and $restore.NoRecovery -eq $false) {
+                                    $script = $restore.Script($server)
+                                    $withOptions = @()
+                                    if ($KeepCDC) { $withOptions += "KEEP_CDC" }
+                                    if ($ErrorBrokerConversations) { $withOptions += "ERROR_BROKER_CONVERSATIONS" }
+                                    if ($script -like "*WITH*") {
+                                        $script = $script.TrimEnd() + " , " + ($withOptions -join " , ")
+                                    } else {
+                                        $script = $script.TrimEnd() + " WITH " + ($withOptions -join " , ")
+                                    }
+                                    $restoreScript = $script
+                                    if ($null -ne $executeAsLogin) {
+                                        $script = "$executeAsStatement; " + $script
+                                    }
+                                    if ($true -ne $OutputScriptOnly) {
+                                        Write-Progress -id 1 -activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -percentcomplete 0 -status ([System.String]::Format("Progress: {0} %", 0))
+                                        if ($null -ne $executeAsLogin -and $server.ConnectionContext.IsOpen) {
+                                            $null = $server.ConnectionContext.ExecuteNonQuery($executeAsStatement)
+                                            $impersonationCount++
+                                            $null = $server.ConnectionContext.ExecuteNonQuery($restoreScript)
+                                        } else {
+                                            $null = $server.ConnectionContext.ExecuteNonQuery($script)
+                                        }
+                                        Write-Progress -id 1 -activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -status "Complete" -Completed
+                                    }
+                                } elseif (-not $VerifyOnly -and $null -ne $Pages -and $action -eq "Database") {
+                                    $script = $restore.Script($server)
+                                    $script = $script -replace "] FROM", "] PAGE='$pages' FROM"
+                                    if ($true -ne $OutputScriptOnly) {
+                                        Write-Progress -id 1 -activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -percentcomplete 0 -status ([System.String]::Format("Progress: {0} %", 0))
+                                        $null = $server.ConnectionContext.ExecuteNonQuery($script)
+                                        Write-Progress -id 1 -activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -status "Complete" -Completed
+                                    }
+                                } elseif ($OutputScriptOnly) {
+                                    $script = $restore.Script($server)
+                                    if ($null -ne $executeAsLogin) {
+                                        $script = "$executeAsStatement; " + $script
+                                    }
+                                } elseif ($VerifyOnly) {
+                                    Write-Message -Message "VerifyOnly restore" -Level Verbose
+                                    Write-Progress -id 1 -activity "Verifying $database backup file on $SqlInstance - Backup $BackupCnt of $($Backups.count)" -percentcomplete 0 -status ([System.String]::Format("Progress: {0} %", 0))
+                                    $verify = $restore.SqlVerify($server)
+                                    Write-Progress -id 1 -activity "Verifying $database backup file on $SqlInstance - Backup $BackupCnt of $($Backups.count)" -status "Complete" -Completed
+                                    # No return here: it left the whole end block, so only the first backup file was verified.
+                                    if ($verify) {
+                                        Write-Message -Message "VerifyOnly restore Succeeded" -Level Verbose
+                                        $restoreComplete = $true
+                                        "Verify successful"
+                                    } else {
+                                        Write-Message -Message "VerifyOnly restore Failed" -Level Warning
+                                        $restoreComplete = $False
+                                        "Verify failed"
+                                    }
+                                } else {
+                                    $outerProgress = $BackupCnt / $Backups.Count * 100
+                                    if ($BackupCnt -eq 1) {
+                                        Write-Progress -id 1 -Activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -percentcomplete 0
+                                    }
+                                    Write-Progress -id 2 -ParentId 1 -Activity "Restore $($backup.FullName -Join ',')" -percentcomplete 0
+                                    $script = $restore.Script($server)
+                                    if ($null -ne $executeAsLogin) {
+                                        Write-Progress -id 1 -activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -percentcomplete 0 -status ([System.String]::Format("Progress: {0} %", 0))
+                                        $restoreScript = $script
+                                        $script = "$executeAsStatement; " + $script
+                                        if ($server.ConnectionContext.IsOpen) {
+                                            $null = $server.ConnectionContext.ExecuteNonQuery($executeAsStatement)
+                                            $impersonationCount++
+                                            $null = $server.ConnectionContext.ExecuteNonQuery($restoreScript)
+                                        } else {
+                                            $null = $server.ConnectionContext.ExecuteNonQuery($script)
+                                        }
+                                        Write-Progress -id 1 -activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -status "Complete" -Completed
+                                    } else {
+                                        $percentcomplete = [Microsoft.SqlServer.Management.Smo.PercentCompleteEventHandler] {
+                                            Write-Progress -id 2 -ParentId 1 -Activity "Restore $($backup.FullName -Join ',')" -percentcomplete $_.Percent -status ([System.String]::Format("Progress: {0} %", $_.Percent))
+                                        }
+                                        $restore.add_PercentComplete($percentcomplete)
+                                        $restore.PercentCompleteNotification = 1
+                                        $restore.SqlRestore($server)
+                                        Write-Progress -id 2 -ParentId 1 -Activity "Restore $($backup.FullName -Join ',')" -Completed
+                                        Add-TeppCacheItem -SqlInstance $server -Type database -Name $database
+                                    }
+                                    Write-Progress -id 1 -Activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -percentcomplete $outerProgress -status ([System.String]::Format("Progress: {0:N2} %", $outerProgress))
+                                }
+                                # Only reached when the restore statement above did not fail.
+                                $backupRestored = $true
+                                if ($stopHandler -and -not $markNotReached.Value) {
+                                    $stopPointReached = $true
+                                    Write-Message -Level Verbose -Message "The stop point was reached in $($backup.FullName -join ", ")"
+                                    if ($backup -ne $backups[-1] -and $restore.NoRecovery -and -not $NoRecovery) {
+                                        # The backups after this one are skipped, so the recovery the last one would have done
+                                        # happens here, with the standby file the last one would have used.
+                                        # The name goes between brackets, so a closing bracket in it is doubled, as SMO does for the restores above.
+                                        $escapedDatabase = $database.Replace("]", "]]")
+                                        if ("" -ne $StandbyDirectory) {
+                                            $standbyFile = $StandbyDirectory + "\" + $database + (Get-Date -Format yyyyMMddHHmmss) + ".bak"
+                                            $recoverSql = "RESTORE DATABASE [$escapedDatabase] WITH STANDBY = N'$($standbyFile.Replace("'", "''"))'"
+                                        } else {
+                                            $recoverSql = "RESTORE DATABASE [$escapedDatabase] WITH RECOVERY"
+                                        }
+                                        # This statement is now the one that recovers, so it carries the recovery-only options
+                                        # the last backup would have carried: the branch above appends them only to a restore
+                                        # that recovers, and the marked log was restored with NORECOVERY.
+                                        $recoverOptions = @()
+                                        if ($KeepCDC) {
+                                            $recoverOptions += "KEEP_CDC"
+                                        }
+                                        if ($ErrorBrokerConversations) {
+                                            $recoverOptions += "ERROR_BROKER_CONVERSATIONS"
+                                        }
+                                        if ($recoverOptions) {
+                                            $recoverSql = $recoverSql + " , " + ($recoverOptions -join " , ")
+                                        }
+                                        Write-Message -Level Verbose -Message "Recovering $database after the stop point: $recoverSql"
+                                        $null = $server.ConnectionContext.ExecuteNonQuery($recoverSql)
+                                        $restore.NoRecovery = $false
+                                        if ($script -is [System.Collections.Specialized.StringCollection]) {
+                                            $null = $script.Add($recoverSql)
+                                        } else {
+                                            $script = "$script`n$recoverSql"
                                         }
                                     }
                                 }
-                                $server.ConnectionContext.SqlConnectionObject.add_InfoMessage($stopHandler)
-                            }
-                            if ($ExecuteAs -ne "" -and $BackupCnt -eq 1) {
-                                $executeAsLogin = $ExecuteAs.Replace("'", "''")
-                            }
-                            # -VerifyOnly never takes the two branches that execute a restore statement of their own. Since
-                            # the verification goes on to the last backup file, it reaches the one that recovers, which the
-                            # first branch would restore.
-                            if (-not $VerifyOnly -and ($KeepCDC -or $ErrorBrokerConversations) -and $restore.NoRecovery -eq $false) {
-                                $script = $restore.Script($server)
-                                $withOptions = @()
-                                if ($KeepCDC) { $withOptions += "KEEP_CDC" }
-                                if ($ErrorBrokerConversations) { $withOptions += "ERROR_BROKER_CONVERSATIONS" }
-                                if ($script -like "*WITH*") {
-                                    $script = $script.TrimEnd() + " , " + ($withOptions -join " , ")
-                                } else {
-                                    $script = $script.TrimEnd() + " WITH " + ($withOptions -join " , ")
-                                }
-                                if ($null -ne $executeAsLogin) {
-                                    $script = "EXECUTE AS LOGIN='$executeAsLogin'; " + $script
-                                }
-                                if ($true -ne $OutputScriptOnly) {
-                                    Write-Progress -id 1 -activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -percentcomplete 0 -status ([System.String]::Format("Progress: {0} %", 0))
-                                    $null = $server.ConnectionContext.ExecuteNonQuery($script)
-                                    Write-Progress -id 1 -activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -status "Complete" -Completed
-                                }
-                            } elseif (-not $VerifyOnly -and $null -ne $Pages -and $action -eq "Database") {
-                                $script = $restore.Script($server)
-                                $script = $script -replace "] FROM", "] PAGE='$pages' FROM"
-                                if ($true -ne $OutputScriptOnly) {
-                                    Write-Progress -id 1 -activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -percentcomplete 0 -status ([System.String]::Format("Progress: {0} %", 0))
-                                    $null = $server.ConnectionContext.ExecuteNonQuery($script)
-                                    Write-Progress -id 1 -activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -status "Complete" -Completed
-                                }
-                            } elseif ($OutputScriptOnly) {
-                                $script = $restore.Script($server)
-                                if ($null -ne $executeAsLogin) {
-                                    $script = "EXECUTE AS LOGIN='$executeAsLogin'; " + $script
-                                }
-                            } elseif ($VerifyOnly) {
-                                Write-Message -Message "VerifyOnly restore" -Level Verbose
-                                Write-Progress -id 1 -activity "Verifying $database backup file on $SqlInstance - Backup $BackupCnt of $($Backups.count)" -percentcomplete 0 -status ([System.String]::Format("Progress: {0} %", 0))
-                                $verify = $restore.SqlVerify($server)
-                                Write-Progress -id 1 -activity "Verifying $database backup file on $SqlInstance - Backup $BackupCnt of $($Backups.count)" -status "Complete" -Completed
-                                # No return here: it left the whole end block, so only the first backup file was verified.
-                                if ($verify) {
-                                    Write-Message -Message "VerifyOnly restore Succeeded" -Level Verbose
-                                    $restoreComplete = $true
-                                    "Verify successful"
-                                } else {
-                                    Write-Message -Message "VerifyOnly restore Failed" -Level Warning
-                                    $restoreComplete = $False
-                                    "Verify failed"
-                                }
-                            } else {
-                                $outerProgress = $BackupCnt / $Backups.Count * 100
-                                if ($BackupCnt -eq 1) {
-                                    Write-Progress -id 1 -Activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -percentcomplete 0
-                                }
-                                Write-Progress -id 2 -ParentId 1 -Activity "Restore $($backup.FullName -Join ',')" -percentcomplete 0
-                                $script = $restore.Script($server)
-                                if ($null -ne $executeAsLogin) {
-                                    Write-Progress -id 1 -activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -percentcomplete 0 -status ([System.String]::Format("Progress: {0} %", 0))
-                                    $script = "EXECUTE AS LOGIN='$executeAsLogin'; " + $script
-                                    $null = $server.ConnectionContext.ExecuteNonQuery($script)
-                                    Write-Progress -id 1 -activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -status "Complete" -Completed
-                                } else {
-                                    $percentcomplete = [Microsoft.SqlServer.Management.Smo.PercentCompleteEventHandler] {
-                                        Write-Progress -id 2 -ParentId 1 -Activity "Restore $($backup.FullName -Join ',')" -percentcomplete $_.Percent -status ([System.String]::Format("Progress: {0} %", $_.Percent))
+                            } catch {
+                                $restoreError = $_
+                                Write-Message -Level Verbose -Message "Failed to restore $database"
+                                $restoreComplete = $False
+                                $ExitError = $restoreError.Exception.InnerException
+                                # The EXECUTE AS LOGIN of this command stays in effect after a failed restore, so the connection would
+                                # go on as that login, which may not be allowed to give the database its access mode back in the
+                                # finally below. Only the impersonations this command started are undone: SQL Server keeps them on a
+                                # stack, one REVERT takes off one, and one the caller started before stays in place.
+                                while ($impersonationCount -gt 0) {
+                                    try {
+                                        $null = $server.ConnectionContext.ExecuteNonQuery("REVERT")
+                                        $impersonationCount--
+                                    } catch {
+                                        Write-Message -Level Verbose -Message "Could not revert the EXECUTE AS LOGIN of $ExecuteAs after the failed restore" -ErrorRecord $_
+                                        break
                                     }
-                                    $restore.add_PercentComplete($percentcomplete)
-                                    $restore.PercentCompleteNotification = 1
-                                    $restore.SqlRestore($server)
-                                    Write-Progress -id 2 -ParentId 1 -Activity "Restore $($backup.FullName -Join ',')" -Completed
-                                    Add-TeppCacheItem -SqlInstance $server -Type database -Name $database
                                 }
-                                Write-Progress -id 1 -Activity "Restoring $database to $SqlInstance - Backup $BackupCnt of $($Backups.count)" -percentcomplete $outerProgress -status ([System.String]::Format("Progress: {0:N2} %", $outerProgress))
-                            }
-                            if ($stopHandler -and -not $markNotReached.Value) {
-                                $stopPointReached = $true
-                                Write-Message -Level Verbose -Message "The stop point was reached in $($backup.FullName -join ", ")"
-                                if ($backup -ne $backups[-1] -and $restore.NoRecovery -and -not $NoRecovery) {
-                                    # The backups after this one are skipped, so the recovery the last one would have done
-                                    # happens here, with the standby file the last one would have used.
-                                    # The name goes between brackets, so a closing bracket in it is doubled, as SMO does for the restores above.
-                                    $escapedDatabase = $database.Replace("]", "]]")
-                                    if ("" -ne $StandbyDirectory) {
-                                        $standbyFile = $StandbyDirectory + "\" + $database + (Get-Date -Format yyyyMMddHHmmss) + ".bak"
-                                        $recoverSql = "RESTORE DATABASE [$escapedDatabase] WITH STANDBY = N'$($standbyFile.Replace("'", "''"))'"
+                                # No -Continue: it continued with the next backup file of this database, so the break that
+                                # stops the database and goes on with the next one was never reached.
+                                Stop-Function -Message "Failed to restore db $database, stopping" -ErrorRecord $restoreError
+                                break
+                            } finally {
+                                # The bar of this backup file ends with the file, also when its restore failed or was stopped.
+                                # It goes before the output below, which a downstream Select-Object -First may stop at.
+                                Write-Progress -Id 2 -Activity "Finished" -Completed
+                                if ($stopHandler) {
+                                    $server.ConnectionContext.SqlConnectionObject.remove_InfoMessage($stopHandler)
+                                }
+                                if ($OutputScriptOnly -eq $false) {
+                                    $pathSep = Get-DbaPathSep -Server $server
+                                    $RestoreDirectory = ((Split-Path $backup.FileList.PhysicalName -Parent) | Sort-Object -Unique).Replace('\', $pathSep) -Join ','
+
+                                    if ([bool]($backup.psobject.Properties.Name -contains 'CompressedBackupSize')) {
+                                        $bytes = [PSCustomObject]@{ Bytes = $backup.CompressedBackupSize.Byte }
+                                        $sum = ($bytes | Measure-Object -Property Bytes -Sum).Sum
+                                        $compressedbackupsize = [dbasize]($sum / $backup.FullName.Count)
+                                        $compressedbackupsizemb = [Math]::Round($sum / $backup.FullName.Count / 1mb, 2)
                                     } else {
-                                        $recoverSql = "RESTORE DATABASE [$escapedDatabase] WITH RECOVERY"
+                                        $compressedbackupsize = $null
+                                        $compressedbackupsizemb = $null
                                     }
-                                    # This statement is now the one that recovers, so it carries the recovery-only options
-                                    # the last backup would have carried: the branch above appends them only to a restore
-                                    # that recovers, and the marked log was restored with NORECOVERY.
-                                    $recoverOptions = @()
-                                    if ($KeepCDC) {
-                                        $recoverOptions += "KEEP_CDC"
-                                    }
-                                    if ($ErrorBrokerConversations) {
-                                        $recoverOptions += "ERROR_BROKER_CONVERSATIONS"
-                                    }
-                                    if ($recoverOptions) {
-                                        $recoverSql = $recoverSql + " , " + ($recoverOptions -join " , ")
-                                    }
-                                    Write-Message -Level Verbose -Message "Recovering $database after the stop point: $recoverSql"
-                                    $null = $server.ConnectionContext.ExecuteNonQuery($recoverSql)
-                                    $restore.NoRecovery = $false
-                                    if ($script -is [System.Collections.Specialized.StringCollection]) {
-                                        $null = $script.Add($recoverSql)
+
+                                    if ([bool]($backup.psobject.Properties.Name -contains 'TotalSize')) {
+                                        $bytes = [PSCustomObject]@{ Bytes = $backup.TotalSize.Byte }
+                                        $sum = ($bytes | Measure-Object -Property Bytes -Sum).Sum
+                                        $backupsize = [dbasize]($sum / $backup.FullName.Count)
+                                        $backupsizemb = [Math]::Round($sum / $backup.FullName.Count / 1mb, 2)
                                     } else {
-                                        $script = "$script`n$recoverSql"
+                                        $backupsize = $null
+                                        $backupsizemb = $null
                                     }
+
+                                    [PSCustomObject]@{
+                                        ComputerName           = $server.ComputerName
+                                        InstanceName           = $server.ServiceName
+                                        SqlInstance            = $server.DomainInstanceName
+                                        Database               = $backup.Database
+                                        DatabaseName           = $backup.Database
+                                        DatabaseOwner          = $server.ConnectionContext.TrueLogin
+                                        Owner                  = $server.ConnectionContext.TrueLogin
+                                        NoRecovery             = $restore.NoRecovery
+                                        WithReplace            = $WithReplace
+                                        KeepReplication        = $KeepReplication
+                                        RestoreComplete        = $restoreComplete
+                                        BackupFilesCount       = $backup.FullName.Count
+                                        RestoredFilesCount     = $backup.Filelist.PhysicalName.count
+                                        BackupSizeMB           = $backupsizemb
+                                        CompressedBackupSizeMB = $compressedbackupsizemb
+                                        BackupFile             = $backup.FullName -Join ','
+                                        RestoredFile           = $((Split-Path $backup.FileList.PhysicalName -Leaf) | Sort-Object -Unique) -Join ','
+                                        RestoredFileFull       = ($backup.Filelist.PhysicalName -Join ',')
+                                        RestoreDirectory       = $RestoreDirectory
+                                        BackupSize             = $backupsize
+                                        CompressedBackupSize   = $compressedbackupsize
+                                        BackupStartTime        = $backup.Start
+                                        BackupEndTime          = $backup.End
+                                        RestoreTargetTime      = if ($RestoreTime -lt (Get-Date)) { $RestoreTime } else { 'Latest' }
+                                        Script                 = $script
+                                        BackupFileRaw          = ($backups.Fullname)
+                                        FileRestoreTime        = New-TimeSpan -Seconds ((Get-Date) - $fileRestoreStartTime).TotalSeconds
+                                        DatabaseRestoreTime    = New-TimeSpan -Seconds ((Get-Date) - $databaseRestoreStartTime).TotalSeconds
+                                        ExitError              = $ExitError
+                                    } | Select-DefaultView -Property ComputerName, InstanceName, SqlInstance, BackupFile, BackupFilesCount, BackupSize, CompressedBackupSize, Database, Owner, DatabaseRestoreTime, FileRestoreTime, NoRecovery, RestoreComplete, RestoredFile, RestoredFilesCount, Script, RestoreDirectory, WithReplace
+                                } else {
+                                    $script
+                                }
+                                if ($restore.Devices.Count -gt 0) {
+                                    $restore.Devices.Clear()
+                                }
+                            }
+                        }
+                        $BackupCnt++
+                    }
+                } finally {
+                    Write-Progress -Id 1 -Activity "Finished" -Completed
+                    # When no backup file was restored, because the first restore failed (the backup file became unavailable,
+                    # for example) or was declined, the original database is still there and online. The preparation left it in
+                    # RESTRICTED_USER, which locks out its users although nothing was replaced, so it gets its access mode back.
+                    if ($null -ne $originalUserAccess -and "RESTRICTED_USER" -ne $originalUserAccess -and -not $backupRestored) {
+                        try {
+                            $currentDatabaseState = $server.Query("SELECT state_desc, user_access_desc FROM sys.databases WHERE name = N'$($database.Replace("'", "''"))'", "master")
+                            if ($currentDatabaseState.state_desc -eq "ONLINE" -and $currentDatabaseState.user_access_desc -eq "RESTRICTED_USER") {
+                                Write-Message -Level Verbose -Message "Nothing was restored to $database, setting it back to $originalUserAccess"
+                                if ($originalUserAccess -eq "SINGLE_USER") {
+                                    $null = $server.Query("ALTER DATABASE $quotedDatabase SET SINGLE_USER WITH ROLLBACK IMMEDIATE", "master")
+                                } else {
+                                    $null = $server.Query("ALTER DATABASE $quotedDatabase SET $originalUserAccess", "master")
                                 }
                             }
                         } catch {
-                            Write-Message -Level Verbose -Message "Failed to restore $database"
-                            $restoreComplete = $False
-                            $ExitError = $_.Exception.InnerException
-                            # No -Continue: it continued with the next backup file of this database, so the break that
-                            # stops the database and goes on with the next one was never reached.
-                            Stop-Function -Message "Failed to restore db $database, stopping" -ErrorRecord $_
-                            break
-                        } finally {
-                            # The bar of this backup file ends with the file, also when its restore failed or was stopped.
-                            # It goes before the output below, which a downstream Select-Object -First may stop at.
-                            Write-Progress -Id 2 -Activity "Finished" -Completed
-                            if ($stopHandler) {
-                                $server.ConnectionContext.SqlConnectionObject.remove_InfoMessage($stopHandler)
-                            }
-                            if ($OutputScriptOnly -eq $false) {
-                                $pathSep = Get-DbaPathSep -Server $server
-                                $RestoreDirectory = ((Split-Path $backup.FileList.PhysicalName -Parent) | Sort-Object -Unique).Replace('\', $pathSep) -Join ','
-
-                                if ([bool]($backup.psobject.Properties.Name -contains 'CompressedBackupSize')) {
-                                    $bytes = [PSCustomObject]@{ Bytes = $backup.CompressedBackupSize.Byte }
-                                    $sum = ($bytes | Measure-Object -Property Bytes -Sum).Sum
-                                    $compressedbackupsize = [dbasize]($sum / $backup.FullName.Count)
-                                    $compressedbackupsizemb = [Math]::Round($sum / $backup.FullName.Count / 1mb, 2)
-                                } else {
-                                    $compressedbackupsize = $null
-                                    $compressedbackupsizemb = $null
-                                }
-
-                                if ([bool]($backup.psobject.Properties.Name -contains 'TotalSize')) {
-                                    $bytes = [PSCustomObject]@{ Bytes = $backup.TotalSize.Byte }
-                                    $sum = ($bytes | Measure-Object -Property Bytes -Sum).Sum
-                                    $backupsize = [dbasize]($sum / $backup.FullName.Count)
-                                    $backupsizemb = [Math]::Round($sum / $backup.FullName.Count / 1mb, 2)
-                                } else {
-                                    $backupsize = $null
-                                    $backupsizemb = $null
-                                }
-
-                                [PSCustomObject]@{
-                                    ComputerName           = $server.ComputerName
-                                    InstanceName           = $server.ServiceName
-                                    SqlInstance            = $server.DomainInstanceName
-                                    Database               = $backup.Database
-                                    DatabaseName           = $backup.Database
-                                    DatabaseOwner          = $server.ConnectionContext.TrueLogin
-                                    Owner                  = $server.ConnectionContext.TrueLogin
-                                    NoRecovery             = $restore.NoRecovery
-                                    WithReplace            = $WithReplace
-                                    KeepReplication        = $KeepReplication
-                                    RestoreComplete        = $restoreComplete
-                                    BackupFilesCount       = $backup.FullName.Count
-                                    RestoredFilesCount     = $backup.Filelist.PhysicalName.count
-                                    BackupSizeMB           = $backupsizemb
-                                    CompressedBackupSizeMB = $compressedbackupsizemb
-                                    BackupFile             = $backup.FullName -Join ','
-                                    RestoredFile           = $((Split-Path $backup.FileList.PhysicalName -Leaf) | Sort-Object -Unique) -Join ','
-                                    RestoredFileFull       = ($backup.Filelist.PhysicalName -Join ',')
-                                    RestoreDirectory       = $RestoreDirectory
-                                    BackupSize             = $backupsize
-                                    CompressedBackupSize   = $compressedbackupsize
-                                    BackupStartTime        = $backup.Start
-                                    BackupEndTime          = $backup.End
-                                    RestoreTargetTime      = if ($RestoreTime -lt (Get-Date)) { $RestoreTime } else { 'Latest' }
-                                    Script                 = $script
-                                    BackupFileRaw          = ($backups.Fullname)
-                                    FileRestoreTime        = New-TimeSpan -Seconds ((Get-Date) - $fileRestoreStartTime).TotalSeconds
-                                    DatabaseRestoreTime    = New-TimeSpan -Seconds ((Get-Date) - $databaseRestoreStartTime).TotalSeconds
-                                    ExitError              = $ExitError
-                                } | Select-DefaultView -Property ComputerName, InstanceName, SqlInstance, BackupFile, BackupFilesCount, BackupSize, CompressedBackupSize, Database, Owner, DatabaseRestoreTime, FileRestoreTime, NoRecovery, RestoreComplete, RestoredFile, RestoredFilesCount, Script, RestoreDirectory, WithReplace
-                            } else {
-                                $script
-                            }
-                            if ($restore.Devices.Count -gt 0) {
-                                $restore.Devices.Clear()
-                            }
+                            Write-Message -Level Warning -Message "Nothing was restored to $database, but it could not be set back to $originalUserAccess and stays in RESTRICTED_USER" -ErrorRecord $_
                         }
                     }
-                    $BackupCnt++
                 }
-            } finally {
-                Write-Progress -Id 1 -Activity "Finished" -Completed
             }
-        }
 
-        # This used to sit inside the loop above and be guarded by ConnectionContext.exists, which is not a
-        # property of a ServerConnection, so it was never reached. Now it runs once, and only for a connection
-        # that was opened here.
-        if ($isNewConnection) {
-            Write-Message -Level Verbose -Message "Closing the connection that was opened for the restore"
-            $server.ConnectionContext.Disconnect()
+        } finally {
+            # This used to sit inside the loop above and be guarded by ConnectionContext.exists, which is not a
+            # property of a ServerConnection, so it was never reached. Now it runs once, for a connection that was opened
+            # here, and for a session this command opened on a connection of the caller that was closed.
+            if ($isNewConnection) {
+                Write-Message -Level Verbose -Message "Closing the connection that was opened for the restore"
+                $server.ConnectionContext.Disconnect()
+            } elseif (-not $connectionWasOpen -and $server.ConnectionContext.IsOpen) {
+                Write-Message -Level Verbose -Message "Releasing the session that was opened for the restore"
+                $server.ConnectionContext.Disconnect()
+            }
         }
     }
 }
