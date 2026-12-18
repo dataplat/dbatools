@@ -19,10 +19,12 @@ function Get-DbaLogin {
     .PARAMETER Login
         Specifies specific login names to retrieve instead of returning all logins from the instance.
         Use this when you need information about particular accounts for troubleshooting access issues or security audits.
+        The names are compared as the server compares them: with case on a case sensitive server, where Ops and ops are two logins, and without case on any other.
 
     .PARAMETER ExcludeLogin
         Excludes specific login names from the results.
         Useful when you want all logins except certain service accounts or system logins that you don't need to review.
+        The names are compared as the server compares them, as for Login.
 
     .PARAMETER IncludeFilter
         Includes only logins matching the specified wildcard patterns (supports * and ? wildcards).
@@ -213,15 +215,18 @@ function Get-DbaLogin {
     begin {
 
         $loginTimeSql = "SELECT login_name, MAX(login_time) AS login_time FROM sys.dm_exec_sessions GROUP BY login_name"
-        $loginProperty = "SELECT
-                            LOGINPROPERTY ('/*LoginName*/' , 'BadPasswordCount') AS BadPasswordCount ,
-                            LOGINPROPERTY ('/*LoginName*/' , 'BadPasswordTime') AS BadPasswordTime,
-                            LOGINPROPERTY ('/*LoginName*/' , 'DaysUntilExpiration') AS DaysUntilExpiration,
-                            LOGINPROPERTY ('/*LoginName*/' , 'HistoryLength') AS HistoryLength,
-                            LOGINPROPERTY ('/*LoginName*/' , 'IsMustChange') AS IsMustChange,
-                            LOGINPROPERTY ('/*LoginName*/' , 'LockoutTime') AS LockoutTime,
-                            CONVERT (VARCHAR(514),  (LOGINPROPERTY('/*LoginName*/', 'PasswordHash')),1) AS PasswordHash,
-                            LOGINPROPERTY ('/*LoginName*/' , 'PasswordLastSetTime') AS PasswordLastSetTime"
+        # The name goes into Unicode literals with its apostrophes doubled, see where the placeholder is replaced.
+        $loginProperty = @"
+SELECT
+    LOGINPROPERTY (N'/*LoginName*/' , 'BadPasswordCount') AS BadPasswordCount ,
+    LOGINPROPERTY (N'/*LoginName*/' , 'BadPasswordTime') AS BadPasswordTime,
+    LOGINPROPERTY (N'/*LoginName*/' , 'DaysUntilExpiration') AS DaysUntilExpiration,
+    LOGINPROPERTY (N'/*LoginName*/' , 'HistoryLength') AS HistoryLength,
+    LOGINPROPERTY (N'/*LoginName*/' , 'IsMustChange') AS IsMustChange,
+    LOGINPROPERTY (N'/*LoginName*/' , 'LockoutTime') AS LockoutTime,
+    CONVERT (VARCHAR(514),  (LOGINPROPERTY(N'/*LoginName*/', 'PasswordHash')),1) AS PasswordHash,
+    LOGINPROPERTY (N'/*LoginName*/' , 'PasswordLastSetTime') AS PasswordLastSetTime
+"@
     }
     process {
         foreach ($instance in $SqlInstance) {
@@ -233,8 +238,24 @@ function Get-DbaLogin {
 
             $serverLogins = $server.Logins
 
+            # -Login and -ExcludeLogin take the names as the server compares them. On a case sensitive server
+            # dbatoolsci_CaseOps and dbatoolsci_caseops are two logins, and -in and -notin took both. The comparer of the
+            # server is the one SMO uses for the collections of the server. Without it no name can be matched as the server
+            # does, so the instance is skipped rather than returning logins that were not asked for.
+            try {
+                $nameComparer = $server.GetStringComparer()
+            } catch {
+                Stop-Function -Message "Could not get the string comparer of $instance to match the names of the logins" -ErrorRecord $_ -Target $instance -Continue
+            }
+
             if ($Login) {
-                $serverLogins = $serverLogins | Where-Object Name -in $Login
+                $splatLoginFilter = @{
+                    Property = "Name"
+                    In       = $true
+                    Value    = $Login
+                    Comparer = $nameComparer
+                }
+                $serverLogins = $serverLogins | Compare-DbaCollationSensitiveObject @splatLoginFilter
             }
 
             if ($ExcludeSystemLogin) {
@@ -260,7 +281,13 @@ function Get-DbaLogin {
             }
 
             if ($ExcludeLogin) {
-                $serverLogins = $serverLogins | Where-Object Name -NotIn $ExcludeLogin
+                $splatExcludeLoginFilter = @{
+                    Property = "Name"
+                    NotIn    = $true
+                    Value    = $ExcludeLogin
+                    Comparer = $nameComparer
+                }
+                $serverLogins = $serverLogins | Compare-DbaCollationSensitiveObject @splatExcludeLoginFilter
             }
 
             if ($ExcludeFilter) {
@@ -295,7 +322,9 @@ function Get-DbaLogin {
 
             foreach ($serverLogin in $serverLogins) {
                 Write-Message -Level Verbose -Message "Processing $serverLogin on $instance"
-                $loginTime = $loginTimes | Where-Object { $_.login_name -eq $serverLogin.name } | Select-Object -ExpandProperty login_time
+                # The sessions are grouped by the name as the server compares names. On a case sensitive server
+                # dbatoolsci_CaseOps and dbatoolsci_caseops have a row each, and -eq gave each of the two logins both times.
+                $loginTime = $loginTimes | Where-Object { $nameComparer.Compare([string]$PSItem.login_name, $serverLogin.Name) -eq 0 } | Select-Object -ExpandProperty login_time
 
                 Add-Member -Force -InputObject $serverLogin -MemberType NoteProperty -Name ComputerName -Value $server.ComputerName
                 Add-Member -Force -InputObject $serverLogin -MemberType NoteProperty -Name InstanceName -Value $server.ServiceName
@@ -304,7 +333,9 @@ function Get-DbaLogin {
 
                 if ($Detailed) {
                     $loginName = $serverLogin.name
-                    $query = $loginProperty.Replace('/*LoginName*/', "$loginName")
+                    # An apostrophe in the name, as in a Windows login like DOMAIN\o'brien, ended the literal early. The query
+                    # failed: the login got the values of the login before it, or the command stopped inside a try of the caller.
+                    $query = $loginProperty.Replace("/*LoginName*/", $loginName.Replace("'", "''"))
                     $loginProperties = $server.ConnectionContext.ExecuteWithResults($query).Tables[0]
                     Add-Member -Force -InputObject $serverLogin -MemberType NoteProperty -Name BadPasswordCount -Value $loginProperties.BadPasswordCount
                     Add-Member -Force -InputObject $serverLogin -MemberType NoteProperty -Name BadPasswordTime -Value $loginProperties.BadPasswordTime
