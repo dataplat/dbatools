@@ -17,14 +17,16 @@ function Backup-DbaDatabase {
         For MFA support, please use Connect-DbaInstance.
 
     .PARAMETER Database
-        Specifies which databases to include in the backup operation. Accepts database names, wildcards, or arrays.
+        Specifies which databases to include in the backup operation. Accepts one or more database names, without wildcards.
         When omitted, all user databases are backed up (tempdb is automatically excluded).
         Use this to target specific databases instead of backing up the entire instance.
+        The names are compared as the server compares them: with case on a case sensitive server, where AppDb and appdb are two databases, and without case on any other.
 
     .PARAMETER ExcludeDatabase
-        Specifies which databases to exclude from the backup operation. Accepts database names, wildcards, or arrays.
+        Specifies which databases to exclude from the backup operation. Accepts one or more database names, without wildcards.
         Useful when you want to backup most databases but skip specific ones like test or temporary databases.
         Combined with Database parameter, exclusions are applied after inclusions.
+        The names are compared as the server compares them, as for Database.
 
     .PARAMETER FilePath
         Specifies the complete backup file name including extension. Only valid for single database backups.
@@ -429,14 +431,31 @@ function Backup-DbaDatabase {
                 }
             }
 
-            $InputObject = $server.Databases | Where-Object Name -ne 'tempdb'
+            # tempdb is always spelled in lower case. On a case sensitive server a user database can be named TempDB.
+            $InputObject = $server.Databases | Where-Object Name -cne "tempdb"
 
+            # The names are compared as the server compares them. On a case sensitive server dbatoolsci_CaseDb and
+            # dbatoolsci_casedb are two databases, and -in took both. The comparer of the server is the one SMO uses
+            # for the collections of the server.
+            $nameComparer = $server.GetStringComparer()
             if ($Database) {
-                $InputObject = $InputObject | Where-Object Name -in $Database
+                $splatDatabaseFilter = @{
+                    Property = "Name"
+                    In       = $true
+                    Value    = $Database
+                    Comparer = $nameComparer
+                }
+                $InputObject = $InputObject | Compare-DbaCollationSensitiveObject @splatDatabaseFilter
             }
 
             if ($ExcludeDatabase) {
-                $InputObject = $InputObject | Where-Object Name -notin $ExcludeDatabase
+                $splatExcludeDatabaseFilter = @{
+                    Property = "Name"
+                    NotIn    = $true
+                    Value    = $ExcludeDatabase
+                    Comparer = $nameComparer
+                }
+                $InputObject = $InputObject | Compare-DbaCollationSensitiveObject @splatExcludeDatabaseFilter
             }
 
             if ($Path.Count -gt 1) {
@@ -475,12 +494,30 @@ function Backup-DbaDatabase {
 
         Write-Message -Level Verbose -Message "$($InputObject.Count) database to backup"
 
+        # Piped databases can come from several servers, so each one is compared as its own server compares names. A loop
+        # over no database runs no comparison, also when the filters in begin left none.
         if ($Database) {
-            $InputObject = $InputObject | Where-Object Name -in $Database
+            $InputObject = foreach ($inputDatabase in $InputObject) {
+                $splatPipedDatabaseFilter = @{
+                    Property = "Name"
+                    In       = $true
+                    Value    = $Database
+                    Comparer = $inputDatabase.Parent.GetStringComparer()
+                }
+                $inputDatabase | Compare-DbaCollationSensitiveObject @splatPipedDatabaseFilter
+            }
         }
 
         if ($ExcludeDatabase) {
-            $InputObject = $InputObject | Where-Object Name -notin $ExcludeDatabase
+            $InputObject = foreach ($inputDatabase in $InputObject) {
+                $splatPipedExcludeDatabaseFilter = @{
+                    Property = "Name"
+                    NotIn    = $true
+                    Value    = $ExcludeDatabase
+                    Comparer = $inputDatabase.Parent.GetStringComparer()
+                }
+                $inputDatabase | Compare-DbaCollationSensitiveObject @splatPipedExcludeDatabaseFilter
+            }
         }
 
         if ($InputObject.count -eq 0) {
@@ -680,7 +717,10 @@ function Backup-DbaDatabase {
                     $Path = (Get-DbaDefaultPath -SqlInstance $server).Backup
                 }
 
-                if ($dbName -eq "tempdb") {
+                # The name is compared as the server compares it. On a case sensitive server a user database can be named TempDB.
+                # On any other server TempDB is tempdb, and a database that the caller looked up by name keeps the spelling of the
+                # caller: $server.Databases["TEMPDB"] is tempdb with the name TEMPDB.
+                if ($server.GetStringComparer().Compare($dbName, "tempdb") -eq 0) {
                     Stop-Function -Message "Backing up tempdb not supported" -Continue
                 }
 

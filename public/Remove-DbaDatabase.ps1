@@ -19,8 +19,9 @@ function Remove-DbaDatabase {
         For MFA support, please use Connect-DbaInstance.
 
     .PARAMETER Database
-        Specifies the user database(s) to remove from the SQL Server instance. Accepts multiple database names and supports wildcards for pattern matching.
+        Specifies the user database(s) to remove from the SQL Server instance. Accepts multiple database names, without wildcards.
         Use this when you need to remove specific databases rather than all user databases. System databases (master, model, msdb, tempdb, resource) are automatically excluded and cannot be removed.
+        The names are compared as the server compares them: with case on a case sensitive server, where AppDb and appdb are two databases, and without case on any other.
 
     .PARAMETER InputObject
         Accepts database objects from the pipeline, typically from Get-DbaDatabase or other dbatools database commands.
@@ -110,12 +111,37 @@ function Remove-DbaDatabase {
             } catch {
                 Stop-Function -Message "Failure" -Category ConnectionError -ErrorRecord $_ -Target $instance -Continue
             }
-            $InputObject += $server.Databases | Where-Object { $_.Name -in $Database }
+            # The names are compared as the server compares them. On a case sensitive server dbatoolsci_CaseDb and
+            # dbatoolsci_casedb are two databases, and -in dropped both. The comparer of the server is the one SMO uses
+            # for the collections of the server.
+            $splatDatabaseFilter = @{
+                Property = "Name"
+                In       = $true
+                Value    = $Database
+                Comparer = $server.GetStringComparer()
+            }
+            $InputObject += $server.Databases | Compare-DbaCollationSensitiveObject @splatDatabaseFilter
         }
 
         # Excludes system databases as these cannot be deleted
+        # The names are compared as the server of each database compares them. On a case sensitive server a user database
+        # can be named MSDB. On any other server MSDB is msdb, and a database that the caller looked up by name keeps the
+        # spelling of the caller: $server.Databases["MSDB"] is msdb with the name MSDB.
         $system_dbs = @( "master", "model", "tempdb", "resource", "msdb" )
-        $InputObject = $InputObject | Where-Object { $_.Name -notin $system_dbs }
+        $InputObject = foreach ($inputDb in $InputObject) {
+            # A database whose server cannot say how it compares names is not removed, as it could be a system database.
+            try {
+                $systemDbComparer = $inputDb.Parent.GetStringComparer()
+            } catch {
+                Stop-Function -Message "Could not read how $($inputDb.Parent) compares names, so database $inputDb is not removed" -ErrorRecord $_ -Target $inputDb -Continue
+            }
+            $systemDbName = $system_dbs | Where-Object { $systemDbComparer.Compare($inputDb.Name, $PSItem) -eq 0 }
+            if ($systemDbName) {
+                Write-Message -Level Verbose -Message "Database $inputDb on $($inputDb.Parent) is the system database $systemDbName, which cannot be removed"
+            } else {
+                $inputDb
+            }
+        }
 
         foreach ($db in $InputObject) {
             $server = $db.Parent

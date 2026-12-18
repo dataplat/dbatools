@@ -207,6 +207,130 @@ Describe $CommandName -Tag IntegrationTests {
     }
 }
 
+Describe $CommandName -Tag IntegrationTests {
+    BeforeDiscovery {
+        # Databases and logins whose names differ only in case exist on a case sensitive instance only. No CI environment
+        # has such an instance, so InstanceCaseSensitive comes from a lab configuration, as for the tests of Copy-DbaLogin,
+        # and these tests skip themselves everywhere else. The value decides a Skip, so it has to exist at discovery time.
+        $hasCaseSensitive = -not [string]::IsNullOrWhiteSpace($TestConfig.InstanceCaseSensitive)
+    }
+
+    Context "When a name is given in another case on an instance that is not case sensitive" {
+        It "Finds the database and its owner" {
+            $master = Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database master
+            $splatOtherCase = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = "MASTER"
+                Owner       = $master.Owner.ToUpperInvariant()
+            }
+            $results = Get-DbaDatabase @splatOtherCase
+            @($results).Count | Should -Be 1
+            $results.Name | Should -BeExactly "master"
+            $WarnVar | Should -BeNullOrEmpty
+        }
+
+        It "Excludes the database" {
+            $splatExcludeOtherCase = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                ExcludeUser     = $true
+                ExcludeDatabase = "MASTER"
+            }
+            $results = Get-DbaDatabase @splatExcludeOtherCase
+            @($results).Count | Should -Be 3
+            $results.Name | Should -Not -Contain "master"
+            $WarnVar | Should -BeNullOrEmpty
+        }
+    }
+
+    Context "When databases and their owners differ only in case on a case sensitive instance" -Skip:(-not $hasCaseSensitive) {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $csRandom = Get-Random
+            $csInstance = $TestConfig.InstanceCaseSensitive
+            $csUpperDb = "dbatoolsci_CaseDb_$csRandom"
+            $csLowerDb = $csUpperDb.ToLowerInvariant()
+            $csUpperOwner = "dbatoolsci_CaseOwner_$csRandom"
+            $csLowerOwner = $csUpperOwner.ToLowerInvariant()
+            $splatOwnerPassword = @{
+                String      = "dbatools.IO!$csRandom"
+                AsPlainText = $true
+                Force       = $true
+            }
+            $csPassword = ConvertTo-SecureString @splatOwnerPassword
+
+            $csServer = Connect-DbaInstance -SqlInstance $csInstance
+            $csBehaviour = $csServer.Query("SELECT CASE WHEN N'A' = N'a' THEN 0 ELSE 1 END AS IsCaseSensitive")
+
+            # The file names follow the database name, and the file system ignores case. So the second database gets a name
+            # of its own first and is then renamed.
+            $null = New-DbaDatabase -SqlInstance $csServer -Name $csUpperDb
+            $null = New-DbaDatabase -SqlInstance $csServer -Name "$($csLowerDb)_tmp"
+            $null = $csServer.Query("ALTER DATABASE [$($csLowerDb)_tmp] MODIFY NAME = [$csLowerDb]")
+            # The logins only own the databases, so nobody logs in with them.
+            foreach ($csOwner in $csUpperOwner, $csLowerOwner) {
+                $splatOwnerLogin = @{
+                    SqlInstance    = $csServer
+                    Login          = $csOwner
+                    SecurePassword = $csPassword
+                    Disabled       = $true
+                }
+                $null = New-DbaLogin @splatOwnerLogin
+            }
+            $null = $csServer.Query("ALTER AUTHORIZATION ON DATABASE::[$csUpperDb] TO [$csUpperOwner]")
+            $null = $csServer.Query("ALTER AUTHORIZATION ON DATABASE::[$csLowerDb] TO [$csLowerOwner]")
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            foreach ($csDb in $csUpperDb, $csLowerDb, "$($csLowerDb)_tmp") {
+                $null = $csServer.Query("IF DB_ID(N'$csDb') IS NOT NULL DROP DATABASE [$csDb]")
+            }
+            foreach ($csOwner in $csUpperOwner, $csLowerOwner) {
+                $null = $csServer.Query("IF SUSER_ID(N'$csOwner') IS NOT NULL DROP LOGIN [$csOwner]")
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Runs on an instance that compares names with case" {
+            # On any other instance the tests below would pass without proving anything.
+            $csBehaviour.IsCaseSensitive | Should -Be 1
+        }
+
+        It "Returns only the database of the name given" {
+            $results = Get-DbaDatabase -SqlInstance $csInstance -Database $csUpperDb
+            @($results).Count | Should -Be 1
+            $results.Name | Should -BeExactly $csUpperDb
+            $WarnVar | Should -BeNullOrEmpty
+        }
+
+        It "Excludes only the database of the name given" {
+            $splatExcludeCase = @{
+                SqlInstance     = $csInstance
+                ExcludeSystem   = $true
+                ExcludeDatabase = $csUpperDb
+            }
+            $names = (Get-DbaDatabase @splatExcludeCase).Name
+            $names -ccontains $csUpperDb | Should -BeFalse
+            $names -ccontains $csLowerDb | Should -BeTrue
+            $WarnVar | Should -BeNullOrEmpty
+        }
+
+        It "Returns only the databases of the owner of the name given" {
+            $results = Get-DbaDatabase -SqlInstance $csInstance -Owner $csUpperOwner
+            @($results).Count | Should -Be 1
+            $results.Name | Should -BeExactly $csUpperDb
+            $WarnVar | Should -BeNullOrEmpty
+        }
+    }
+}
+
 Describe $CommandName -Tag UnitTests -Skip {
     # Skip UnitTests because they need refactoring.
 
