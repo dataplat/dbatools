@@ -578,3 +578,113 @@ WHERE host_process_id = $PID
         }
     }
 }
+
+Describe $CommandName -Tag IntegrationTests {
+    BeforeDiscovery {
+        # Databases whose names differ only in case exist on a case sensitive instance only. No CI environment has such an
+        # instance, so InstanceCaseSensitive comes from a lab configuration, as for the tests of Get-DbaDatabase, and these
+        # tests skip themselves everywhere else. The value decides a Skip, so it has to exist at discovery time.
+        $hasCaseSensitive = -not [string]::IsNullOrWhiteSpace($TestConfig.InstanceCaseSensitive)
+    }
+
+    Context "When the database is named in another case on an instance that is not case sensitive" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A non-pooled connection keeps its session, so the spid shows whether a query ran on it. The connection is
+            # opened with the name in upper case and is on the same database as the name in lower case.
+            $splatOtherCaseConnection = @{
+                SqlInstance         = $TestConfig.InstanceMulti1
+                Database            = "TEMPDB"
+                NonPooledConnection = $true
+            }
+            $otherCaseServer = Connect-DbaInstance @splatOtherCaseConnection
+            $otherCaseSpid = $otherCaseServer.ConnectionContext.ExecuteScalar("SELECT @@SPID")
+            $splatOtherCaseQuery = @{
+                SqlInstance = $otherCaseServer
+                Database    = "tempdb"
+                Query       = "SELECT @@SPID AS spid"
+                As          = "SingleValue"
+            }
+            $otherCaseNamedSpid = Invoke-DbaQuery @splatOtherCaseQuery
+            $otherCasePipedSpid = $otherCaseServer.Databases | Where-Object Name -eq "tempdb" | Invoke-DbaQuery -Query "SELECT @@SPID AS spid" -As SingleValue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = $otherCaseServer | Disconnect-DbaInstance
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "reuses the connection for -Database" {
+            $otherCaseNamedSpid | Should -Be $otherCaseSpid
+        }
+
+        It "reuses the connection for a piped database" {
+            $otherCasePipedSpid | Should -Be $otherCaseSpid
+        }
+    }
+
+    Context "When databases differ only in case on a case sensitive instance" -Skip:(-not $hasCaseSensitive) {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $csRandom = Get-Random
+            $csInstance = $TestConfig.InstanceCaseSensitive
+            $csUpperDb = "dbatoolsci_CaseQuery_$csRandom"
+            $csLowerDb = $csUpperDb.ToLowerInvariant()
+
+            $csServer = Connect-DbaInstance -SqlInstance $csInstance
+            $csBehaviour = $csServer.Query("SELECT CASE WHEN N'A' = N'a' THEN 0 ELSE 1 END AS IsCaseSensitive")
+
+            # The file names follow the database name, and the file system ignores case. So the second database gets a name
+            # of its own first and is then renamed.
+            $null = New-DbaDatabase -SqlInstance $csServer -Name $csUpperDb
+            $null = New-DbaDatabase -SqlInstance $csServer -Name "$($csLowerDb)_tmp"
+            $null = $csServer.Query("ALTER DATABASE [$($csLowerDb)_tmp] MODIFY NAME = [$csLowerDb]")
+
+            $csCaller = Connect-DbaInstance -SqlInstance $csInstance -Database $csLowerDb
+            $splatCaseQuery = @{
+                SqlInstance = $csCaller
+                Database    = $csUpperDb
+                Query       = "SELECT DB_NAME() AS dbname"
+                As          = "SingleValue"
+            }
+            $csNamedDatabase = Invoke-DbaQuery @splatCaseQuery
+            $csPipedDatabase = $csCaller.Databases | Where-Object { $PSItem.Name -ceq $csUpperDb } | Invoke-DbaQuery -Query "SELECT DB_NAME() AS dbname" -As SingleValue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = $csCaller | Where-Object { $null -ne $PSItem } | Disconnect-DbaInstance
+            # Remove-DbaDatabase ends the sessions that the connection pool still keeps in the databases.
+            $null = Get-DbaDatabase -SqlInstance $csServer -Database $csUpperDb, $csLowerDb, "$($csLowerDb)_tmp" | Remove-DbaDatabase
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "runs on an instance that compares names with case" {
+            # On any other instance the tests below would pass without proving anything.
+            $csBehaviour.IsCaseSensitive | Should -Be 1
+        }
+
+        It "runs the query for -Database in the database of the name given" {
+            $csNamedDatabase | Should -BeExactly $csUpperDb
+        }
+
+        It "runs the query for a piped database in that database" {
+            $csPipedDatabase | Should -BeExactly $csUpperDb
+        }
+
+        It "leaves the server object of the caller on its own database" {
+            $csCaller.ConnectionContext.ExecuteScalar("SELECT DB_NAME()") | Should -BeExactly $csLowerDb
+        }
+    }
+}

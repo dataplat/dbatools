@@ -1050,20 +1050,34 @@ WHERE c.object_id = OBJECT_ID(@tableName)
                 # Open Connection to SQL Server
                 # Detect if user passed an already-open connection that we should preserve
                 $startedWithAnOpenConnection = $false
+                $openedCallerConnection = $false
                 try {
                     # Check if user passed a Server SMO object with an open connection
                     # Following the pattern from Invoke-DbaQuery.ps1
-                    if ($instance.InputObject.GetType().Name -eq "Server" -and
-                        (-not $SqlCredential) -and
-                        ($instance.InputObject.ConnectionContext.DatabaseName -eq $Database -or -not $Database)) {
+                    # Connect-DbaInstance knows whether it returns the connection of the caller or opened one for the
+                    # import, so the import asks it instead of guessing from the input. The guess missed both ways: a
+                    # connection of the caller that a USE had moved to the database counted as one of the import,
+                    # which then closed it under the caller, and on a case sensitive server a connection of the
+                    # caller on appdb counted as the one for -Database AppDb, so the rows went into appdb.
+                    $isNewConnection = $false
+                    $splatConnection = @{
+                        SqlInstance              = $instance
+                        SqlCredential            = $SqlCredential
+                        Database                 = $Database
+                        MinimumVersion           = 9
+                        IsNewConnectionReference = [ref]$isNewConnection
+                    }
+                    $server = Connect-DbaInstance @splatConnection
+                    if (-not $isNewConnection) {
                         $startedWithAnOpenConnection = $true
                         Write-Message -Level Debug -Message "User provided an open connection - will preserve it after import"
                     }
-
-                    $server = Connect-DbaInstance -SqlInstance $instance -SqlCredential $SqlCredential -Database $Database -MinimumVersion 9
                     $sqlconn = $server.ConnectionContext.SqlConnectionObject
                     if ($sqlconn.State -ne 'Open') {
                         $sqlconn.Open()
+                        # A closed connection of the caller is opened for the import only and closed again after it, so
+                        # that it does not stay checked out of the pool for as long as the server object of the caller lives.
+                        $openedCallerConnection = $startedWithAnOpenConnection
                     }
                 } catch {
                     Stop-Function -Message "Failure" -Category ConnectionError -ErrorRecord $_ -Target $instance -Continue
@@ -1485,6 +1499,12 @@ WHERE c.object_id = OBJECT_ID(@tableName)
                                 $sqlconn.Dispose()
                             } catch {
                             }
+                        } elseif ($openedCallerConnection) {
+                            # Closed only, not disposed: the server object of the caller opens it again on its next use.
+                            try {
+                                $sqlconn.Close()
+                            } catch {
+                            }
                         }
 
                         try {
@@ -1545,6 +1565,8 @@ WHERE c.object_id = OBJECT_ID(@tableName)
             if (-not $startedWithAnOpenConnection) {
                 $null = $sqlconn.Close()
                 $null = $sqlconn.Dispose()
+            } elseif ($openedCallerConnection) {
+                $null = $sqlconn.Close()
             }
             $null = $bulkCopy.Close()
             $bulkcopy.Dispose()

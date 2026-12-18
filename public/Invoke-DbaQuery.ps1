@@ -439,7 +439,16 @@ function Invoke-DbaQuery {
             }
             $server = $db.Parent
             $conncontext = $server.ConnectionContext
-            if ($conncontext.DatabaseName -ne $db.Name) {
+            # On a case sensitive server appdb and AppDb are two databases, and -ne took them for one: the query for
+            # a piped AppDb ran on the connection of its server in appdb. The comparer of the server compares the
+            # names as the server does. Without that comparer only the same spelling is surely the same database.
+            try {
+                $databaseNameComparer = $server.GetStringComparer()
+            } catch {
+                Write-Message -Level Debug -Message "The server gave no string comparer, so the database names are compared exactly: $PSItem"
+                $databaseNameComparer = [System.StringComparer]::Ordinal
+            }
+            if ($databaseNameComparer.Compare($conncontext.DatabaseName, $db.Name) -ne 0) {
                 # Save StatementTimeout because it might be reset on GetDatabaseConnection
                 $savedStatementTimeout = $conncontext.StatementTimeout
                 $conncontext = $conncontext.Copy().GetDatabaseConnection($db.Name)
@@ -503,11 +512,22 @@ function Invoke-DbaQuery {
                 # was opened with. The two differ as soon as anything runs a USE, and then reusing the connection
                 # runs the query in the wrong database. Connect-DbaInstance tests CurrentDatabase as well, so both
                 # commands now ask the same question.
+                # Both compare the names with the comparer of the server, as the server does: on a case sensitive
+                # server appdb and AppDb are two databases, and -eq took them for one. Without that comparer the
+                # connection is not reused here, and Connect-DbaInstance decides.
+                $connectionIsOnDatabase = -not $Database
+                if ($Database -and $instance.InputObject.GetType().Name -eq "Server") {
+                    try {
+                        $connectionIsOnDatabase = $instance.InputObject.GetStringComparer().Compare($instance.InputObject.ConnectionContext.CurrentDatabase, $Database) -eq 0
+                    } catch {
+                        Write-Message -Level Debug -Message "The server gave no string comparer, so Connect-DbaInstance decides about the database: $PSItem"
+                    }
+                }
 
                 $startedWithAnOpenConnection = # we want to bypass Connect-DbaInstance if
                 ($instance.InputObject.GetType().Name -eq "Server") -and # we have Server SMO object and
                 (-not $ReadOnly) -and # no readonly intent is requested and
-                (-not $Database -or $instance.InputObject.ConnectionContext.CurrentDatabase -eq $Database) -and # the database is not set or the connection is on it and
+                $connectionIsOnDatabase -and # the database is not set or the connection is on it and
                 (-not $AppendConnectionString) -and # we don't use AppendConnectionString and
                 ($instance.InputObject.ConnectionContext.ConnectAsUserName -eq '') # we don't use a DIFFERENT operating system user than the current logged in
                 # Connect-DbaInstance tells us whether it opened a connection for us. We must only close what we opened

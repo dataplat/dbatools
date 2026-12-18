@@ -797,7 +797,18 @@ function Connect-DbaInstance {
                         }
                         Write-Message -Level Debug -Message "ConnectionContext.CurrentDatabase was [$inputObjectCurrentDatabase]"
                     }
-                    if ($inputObjectCurrentDatabase -ne $Database) {
+                    # On a case sensitive server appdb and AppDb are two databases, and -ne took them for one: a
+                    # server object of the caller on appdb was returned unchanged for -Database AppDb. The comparer
+                    # of the server compares the names as the server does, and on any other server a name in
+                    # another case still finds the connection of the caller. Without that comparer only the same
+                    # spelling is surely the same database, and a copy on the database asked for is right anyway.
+                    try {
+                        $databaseNameComparer = $inputObject.GetStringComparer()
+                    } catch {
+                        Write-Message -Level Debug -Message "The server gave no string comparer, so the database names are compared exactly: $PSItem"
+                        $databaseNameComparer = [System.StringComparer]::Ordinal
+                    }
+                    if ($databaseNameComparer.Compare($inputObjectCurrentDatabase, $Database) -ne 0) {
                         Write-Message -Level Verbose -Message "Database [$Database] provided. Does not match ConnectionContext.CurrentDatabase [$inputObjectCurrentDatabase], copying ConnectionContext and setting the CurrentDatabase"
                         $copyContext = $true
                         if ($inputObject.ConnectionContext.ConnectAsUserName -ne '') {
@@ -1011,7 +1022,7 @@ function Connect-DbaInstance {
                         }
                         $server = New-Object -TypeName Microsoft.SqlServer.Management.Smo.Server -ArgumentList $connContext
                         $connContextTransferred = $true
-                        if ($Database -and $server.ConnectionContext.CurrentDatabase -ne $Database) {
+                        if ($Database -and $databaseNameComparer.Compare($server.ConnectionContext.CurrentDatabase, $Database) -ne 0) {
                             Write-Message -Level Warning -Message "Changing connection context to database $Database was not successful. Current database is $($server.ConnectionContext.CurrentDatabase). Please open an issue on https://github.com/dataplat/dbatools/issues."
                         }
                     } finally {
@@ -1066,14 +1077,17 @@ function Connect-DbaInstance {
                 if ($specifiedDatabase -eq '') {
                     $specifiedDatabase = $csb['Initial Catalog']
                 }
-                if ($Database -and $Database -ne $specifiedDatabase) {
+                # Compared with case: on a case sensitive server a connection string on appdb and -Database AppDb name
+                # two databases, and -ne took them for one. On any other server -Database then only spells the same
+                # database in another way, and using it changes nothing.
+                if ($Database -and $Database -cne $specifiedDatabase) {
                     Write-Message -Level Debug -Message "Database specified in connection string '$specifiedDatabase' does not match Database parameter '$Database'. Database parameter will be used."
                     # clear both, in order to not be overridden later by setting all AddtionalParameters
                     if ($csb.ShouldSerialize('Database')) {
-                        $csb.Remove('Database')
+                        $null = $csb.Remove("Database")
                     }
                     if ($csb.ShouldSerialize('Initial Catalog')) {
-                        $csb.Remove('Initial Catalog')
+                        $null = $csb.Remove("Initial Catalog")
                     }
                     $sqlConnectionInfo.DatabaseName = $Database
                 }

@@ -27,7 +27,7 @@ function Write-DbaDbTableData {
 
     .PARAMETER Table
         Specifies the destination table using one, two, or three-part naming (database.schema.table). Supports temp tables with # prefix.
-        Use square brackets for special characters: [Schema.Name].[Table]] for tables containing brackets. Three-part names override the Database parameter.
+        Use square brackets for special characters: [Schema.Name].[Table]] for tables containing brackets. A three-part name sets the database, so -Database is not needed. If -Database is given as well, both have to name the same database, compared as the server compares database names.
         Combine with -AutoCreateTable to create missing tables, though manual table creation provides better data type control.
 
     .PARAMETER Schema
@@ -226,15 +226,15 @@ function Write-DbaDbTableData {
         }
         $startedWithANonPooledConnection = [bool]$context.NonPooledConnection
 
+        # The database of the connection fills $Database only. Put into $PSBoundParameters as well, it made Test-Bound
+        # report a -Database that the caller never gave, and a three-part table name in another database was refused.
         if (-not $PSBoundParameters.Database) {
             if ($context.DatabaseName) {
                 $Database = $context.DatabaseName
-                $PSBoundParameters.Database = $context.DatabaseName
                 $databaseName = $context.DatabaseName
             } else {
                 $dbname = (Invoke-DbaQuery -SqlInstance $SqlInstance -SqlCredential $SqlCredential -Query "SELECT DB_NAME() AS dbname").dbname
                 $Database = $dbname
-                $PSBoundParameters.Database = $dbname
                 $databaseName = $dbname
             }
         }
@@ -464,17 +464,15 @@ function Write-DbaDbTableData {
             return
         }
 
-        if (Test-Bound -ParameterName Database) {
-            if ($null -eq $fqtnObj.Database) {
-                $databaseName = "$Database"
-            } else {
-                if ($fqtnObj.Database -eq $Database) {
-                    $databaseName = "$Database"
-                } else {
-                    Stop-Function -Message "The database parameter $($Database) differs from value from the fully qualified table name $($fqtnObj.Database)."
-                    return
-                }
-            }
+        $compareTableDatabase = $false
+        if ($null -eq $fqtnObj.Database) {
+            $databaseName = "$Database"
+        } elseif (Test-Bound -ParameterName Database) {
+            $databaseName = "$Database"
+            # Both name a database, and they have to name the same one. Only the server can say whether two spellings
+            # do: on a case sensitive server appdb and AppDb are two databases, on an accent insensitive one Cafe and
+            # Café are one. -eq knows neither, so the comparer of the server decides once the connection is open.
+            $compareTableDatabase = $fqtnObj.Database -cne $Database
         } else {
             $databaseName = $fqtnObj.Database
         }
@@ -520,6 +518,41 @@ function Write-DbaDbTableData {
         } catch {
             Stop-Function -Message "Error occurred while establishing connection to $SqlInstance" -Category ConnectionError -ErrorRecord $_ -Target $SqlInstance
             return
+        }
+
+        if ($compareTableDatabase) {
+            try {
+                $tableDatabaseDiffers = $server.GetStringComparer().Compare($fqtnObj.Database, $Database) -ne 0
+            } catch {
+                # Without the comparer of the server only the same spelling is surely the same database.
+                Write-Message -Level Debug -Message "The server gave no string comparer, so the database names are compared exactly: $PSItem"
+                $tableDatabaseDiffers = $true
+            }
+            if ($tableDatabaseDiffers) {
+                if (-not $startedWithANonPooledConnection) {
+                    # The connection was opened for this command and nothing else can close it. -WhatIf:$false because
+                    # this is bookkeeping of the connection, not the work the caller asked for.
+                    $null = $server | Disconnect-DbaInstance -WhatIf:$false -Confirm:$false
+                }
+                Stop-Function -Message "The database parameter $($Database) differs from value from the fully qualified table name $($fqtnObj.Database)."
+                return
+            }
+        }
+
+        if ($startedWithANonPooledConnection -and $server.ServerType -eq "SqlAzureDatabase" -and -not $tableName.StartsWith("#")) {
+            # Azure SQL Database takes neither a three-part name nor a USE, so the rows go to the database of the
+            # connection, whatever database the table name or -Database gives. A connection of the caller on another
+            # database would get them.
+            try {
+                $connectionIsOnTarget = $server.GetStringComparer().Compare($connectionDatabase, $databaseName) -eq 0
+            } catch {
+                Write-Message -Level Debug -Message "The server gave no string comparer, so the database names are compared exactly: $PSItem"
+                $connectionIsOnTarget = $connectionDatabase -ceq $databaseName
+            }
+            if (-not $connectionIsOnTarget) {
+                Stop-Function -Message "The connection is on the database $connectionDatabase, and Azure SQL Database cannot write from there to a table in $databaseName. Pass a connection to $databaseName instead."
+                return
+            }
         }
         #endregion Connect to server
 
