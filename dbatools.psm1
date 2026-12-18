@@ -118,7 +118,9 @@ try {
 }
 
 # Import can log before configuration loads. Without a writer, queued records retain their runspaces.
-if ($env:DBATOOLS_DISABLE_LOGGING) {
+$disableLogging = [bool]$env:DBATOOLS_DISABLE_LOGGING
+if ($disableLogging) {
+    [AppDomain]::CurrentDomain.SetData("dbatools.FileLoggingSuppressed", $true)
     [Dataplat.Dbatools.Message.LogHost]::MessageLogFileEnabled = $false
     [Dataplat.Dbatools.Message.LogHost]::ErrorLogFileEnabled = $false
 }
@@ -333,11 +335,19 @@ DBATOOLS_DISABLE_LOGGING    -- used to disable runspace that handles message log
 DBATOOLS_DISABLE_TEPP       -- used to disable TEPP, we will not even import the code behind 😉
 #>
 # Start the logging system (requires the configuration system up and running)
-if (-not $env:DBATOOLS_DISABLE_LOGGING) {
+if (-not $disableLogging) {
     foreach ($file in (Get-ChildItem -File -Path "$script:PSModuleRoot/private/scripts/logfilescript*")) {
         Import-Command -Path $file.FullName
     }
     Write-ImportTime -Text "Loading Script: Logging"
+
+    # Restore the configured queues only when recovering from a disabled import and the writer is running.
+    if ([AppDomain]::CurrentDomain.GetData("dbatools.FileLoggingSuppressed") -and
+        [Dataplat.Dbatools.Runspace.RunspaceHost]::Runspaces["dbatools-logging"].State -eq "Running") {
+        [Dataplat.Dbatools.Message.LogHost]::MessageLogFileEnabled = Get-DbatoolsConfigValue -FullName "Logging.MessageLogFileEnabled"
+        [Dataplat.Dbatools.Message.LogHost]::ErrorLogFileEnabled = Get-DbatoolsConfigValue -FullName "Logging.ErrorLogFileEnabled"
+        [AppDomain]::CurrentDomain.SetData("dbatools.FileLoggingSuppressed", $null)
+    }
 }
 
 if (-not $env:DBATOOLS_DISABLE_TEPP -and -not $global:disablerunspacetepp) {
@@ -348,7 +358,7 @@ if (-not $env:DBATOOLS_DISABLE_TEPP -and -not $global:disablerunspacetepp) {
     Write-ImportTime -Text "Loading Script: Asynchronous TEPP Cache"
 }
 
-if (-not $env:DBATOOLS_DISABLE_LOGGING) {
+if (-not $disableLogging) {
     # Start the maintenance system (requires pretty much everything else already up and running)
     foreach ($file in (Get-ChildItem -File -Path "$script:PSModuleRoot/private/scripts/dbatools-maintenance*")) {
         Import-Command -Path $file.FullName
