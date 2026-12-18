@@ -697,7 +697,6 @@ GRANT ALTER TO [$caller];
         }
 
         It "leaves the database accessible and replaces data only with valid media" {
-            Write-Host "SQLCASE $Media serverAlter=$serverAlter databaseAlter=$databaseAlter state=$($state.state_desc) access=$($state.user_access_desc) restored=$($result.RestoreComplete) rows=$rows"
             $serverAlter | Should -Be 0
             $databaseAlter | Should -Be 1
             $state.state_desc | Should -Be "ONLINE"
