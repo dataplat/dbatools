@@ -3316,6 +3316,11 @@ ALTER LOGIN [$sessionSaName] ENABLE;
                 if ($sessionSaServer) {
                     $sessionSaServer.ConnectionContext.Disconnect()
                 }
+                # The connections that the command opened as sa, in case a test found one of them still open.
+                $sessionCommandServers = @(Get-DbaConnectedInstance | ForEach-Object { $PSItem.ConnectionObject } | Where-Object { $PSItem -is [Microsoft.SqlServer.Management.Smo.Server] -and $PSItem.ConnectionContext.Login -ceq $sessionSaName })
+                foreach ($sessionCommandServer in $sessionCommandServers) {
+                    $sessionCommandServer.ConnectionContext.Disconnect()
+                }
                 $splatRestoreSessionSaState = @{
                     SqlInstance  = $TestConfig.InstanceCopy2
                     Query        = $restoreSaStateQuery
@@ -3377,6 +3382,183 @@ ALTER LOGIN [$sessionSaName] ENABLE;
                 @($resultsSessionCopy | Where-Object Status -eq "Successful").Count | Should -Be 2
                 (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $saNameQuery).name | Should -Be $sourceSaName
                 @(Get-DbaLogin -SqlInstance $TestConfig.InstanceCopy2 -Login $sessionLoginNames).Count | Should -Be 2
+            }
+
+            It "copies every login through a destination given as a connection string" {
+                # The connection string brings its own login, so the later logins connect with that string under the new
+                # name of sa. It is the string of a connection as sa, which keeps the password.
+                $sessionSaTemplate = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy2 -SqlCredential $sessionSaCredential
+                $sessionSaConnectionString = $sessionSaTemplate.ConnectionContext.ConnectionString
+                $null = $sessionSaTemplate | Disconnect-DbaInstance
+                $splatStringCopy = @{
+                    Source                = $TestConfig.InstanceCopy1
+                    Destination           = $sessionSaConnectionString
+                    Login                 = $sessionLoginNames
+                    SyncSaName            = $true
+                    ExcludePermissionSync = $true
+                }
+                $resultsStringCopy = Copy-DbaLogin @splatStringCopy
+                $WarnVar | Should -BeNullOrEmpty
+                @($resultsStringCopy).Count | Should -Be 2
+                @($resultsStringCopy | Where-Object Status -eq "Successful").Count | Should -Be 2
+                (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $saNameQuery).name | Should -Be $sourceSaName
+                @(Get-DbaLogin -SqlInstance $TestConfig.InstanceCopy2 -Login $sessionLoginNames).Count | Should -Be 2
+            }
+
+            It "closes the session it kept for the rename when the pipeline stops after the first login" {
+                # Select-Object -First stops the pipeline, and then end does not run.
+                $splatStoppedCopy = @{
+                    Source                   = $TestConfig.InstanceCopy1
+                    Destination              = $TestConfig.InstanceCopy2
+                    DestinationSqlCredential = $sessionSaCredential
+                    Login                    = $sessionLoginNames
+                    SyncSaName               = $true
+                    ExcludePermissionSync    = $true
+                }
+                $firstResult = Copy-DbaLogin @splatStoppedCopy | Select-Object -First 1
+                $firstResult.Status | Should -Be "Successful"
+                $WarnVar | Should -BeNullOrEmpty
+                (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $saNameQuery).name | Should -Be $sourceSaName
+                # The command connected under the name sa had before the rename, and dbatools lists that connection.
+                $commandSaServers = @(Get-DbaConnectedInstance | ForEach-Object { $PSItem.ConnectionObject } | Where-Object { $PSItem -is [Microsoft.SqlServer.Management.Smo.Server] -and $PSItem.ConnectionContext.Login -ceq $sessionSaName })
+                $commandSaServers.Count | Should -BeGreaterThan 0
+                foreach ($commandSaServer in $commandSaServers) {
+                    $commandSaServer.ConnectionContext.IsOpen | Should -BeFalse
+                    $commandSaServer.ConnectionContext.AutoDisconnectMode | Should -Be "DisconnectIfPooled"
+                }
+            }
+
+            It "closes the session it kept for the rename when a command before it in the pipeline fails" {
+                # The error ends the pipeline after the first login, and then end does not run.
+                $upstreamLogin = Get-DbaLogin -SqlInstance $TestConfig.InstanceCopy1 -Login $sessionLoginNames[0]
+                $splatPipedCopy = @{
+                    Destination              = $TestConfig.InstanceCopy2
+                    DestinationSqlCredential = $sessionSaCredential
+                    SyncSaName               = $true
+                    ExcludePermissionSync    = $true
+                }
+                $upstreamError = $null
+                try {
+                    $null = & { $upstreamLogin; throw "dbatoolsci upstream failure" } | Copy-DbaLogin @splatPipedCopy
+                } catch {
+                    $upstreamError = $PSItem
+                }
+                "$upstreamError" | Should -Be "dbatoolsci upstream failure"
+                $WarnVar | Should -BeNullOrEmpty
+                (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $saNameQuery).name | Should -Be $sourceSaName
+                @(Get-DbaLogin -SqlInstance $TestConfig.InstanceCopy2 -Login $sessionLoginNames[0]).Count | Should -Be 1
+                $commandSaServers = @(Get-DbaConnectedInstance | ForEach-Object { $PSItem.ConnectionObject } | Where-Object { $PSItem -is [Microsoft.SqlServer.Management.Smo.Server] -and $PSItem.ConnectionContext.Login -ceq $sessionSaName })
+                $commandSaServers.Count | Should -BeGreaterThan 0
+                foreach ($commandSaServer in $commandSaServers) {
+                    $commandSaServer.ConnectionContext.IsOpen | Should -BeFalse
+                    $commandSaServer.ConnectionContext.AutoDisconnectMode | Should -Be "DisconnectIfPooled"
+                }
+            }
+
+            Context "When sa cannot be renamed" {
+                BeforeEach {
+                    $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                    # The sa of the source gets a name of its own, and a login of that name on the destination makes the
+                    # rename fail. AfterEach drops that login again only when BeforeEach created it.
+                    $blockedSaName = "dbatoolsci_sasessionblock_$(Get-Random)"
+                    $sessionBlockerCreated = $false
+                    $splatRenameSourceSa = @{
+                        SqlInstance  = $TestConfig.InstanceCopy1
+                        Query        = $renameSaQuery
+                        SqlParameter = @{
+                            NewName = $blockedSaName
+                        }
+                    }
+                    $null = Invoke-DbaQuery @splatRenameSourceSa
+                    $splatSessionBlocker = @{
+                        SqlInstance = $TestConfig.InstanceCopy2
+                        Query       = "CREATE LOGIN [$blockedSaName] WITH PASSWORD = N'dbatools.IO_$(Get-Random)', CHECK_POLICY = OFF"
+                    }
+                    $null = Invoke-DbaQuery @splatSessionBlocker
+                    $sessionBlockerCreated = $true
+                    # A pooled server as sa, passed in: it keeps the way of disconnecting it had, and its session is closed again.
+                    $sessionSaServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy2 -SqlCredential $sessionSaCredential
+                    $modeBefore = $sessionSaServer.ConnectionContext.AutoDisconnectMode
+
+                    $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+                }
+
+                AfterEach {
+                    $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                    $null = Invoke-DbaQuery @splatRestoreSourceSa
+                    if ($sessionBlockerCreated) {
+                        $splatDropSessionBlocker = @{
+                            SqlInstance = $TestConfig.InstanceCopy2
+                            Query       = "DROP LOGIN [$blockedSaName]"
+                        }
+                        $null = Invoke-DbaQuery @splatDropSessionBlocker
+                    }
+
+                    $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+                }
+
+                It "leaves a server that is passed in as it was" {
+                    $splatBlockedCopy = @{
+                        Source                = $TestConfig.InstanceCopy1
+                        Destination           = $sessionSaServer
+                        Login                 = $sessionLoginNames[0]
+                        SyncSaName            = $true
+                        ExcludePermissionSync = $true
+                        WarningAction         = "SilentlyContinue"
+                    }
+                    $resultsBlocked = Copy-DbaLogin @splatBlockedCopy
+                    ($WarnVar -join " ") | Should -Match "Could not change sa username to match source"
+                    $resultsBlocked.Status | Should -Be "Successful"
+                    (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $saNameQuery).name | Should -Be $sessionSaName
+                    $sessionSaServer.ConnectionContext.AutoDisconnectMode | Should -Be $modeBefore
+                    $sessionSaServer.ConnectionContext.IsOpen | Should -BeFalse
+                    $sessionSaServer.Query("SELECT 1 AS One").One | Should -Be 1
+                }
+
+                It "keeps the open session of a server that is passed in" {
+                    # The caller keeps its session open itself. It stays open, in the same session and with its way of
+                    # disconnecting.
+                    $sessionSaServer.ConnectionContext.AutoDisconnectMode = "NoAutoDisconnect"
+                    $callerSpid = $sessionSaServer.ConnectionContext.ExecuteScalar("SELECT @@SPID")
+                    $splatOpenBlockedCopy = @{
+                        Source                = $TestConfig.InstanceCopy1
+                        Destination           = $sessionSaServer
+                        Login                 = $sessionLoginNames[0]
+                        SyncSaName            = $true
+                        ExcludePermissionSync = $true
+                        WarningAction         = "SilentlyContinue"
+                    }
+                    $resultsOpenBlocked = Copy-DbaLogin @splatOpenBlockedCopy
+                    ($WarnVar -join " ") | Should -Match "Could not change sa username to match source"
+                    $resultsOpenBlocked.Status | Should -Be "Successful"
+                    $sessionSaServer.ConnectionContext.AutoDisconnectMode | Should -Be "NoAutoDisconnect"
+                    $sessionSaServer.ConnectionContext.IsOpen | Should -BeTrue
+                    $sessionSaServer.ConnectionContext.ExecuteScalar("SELECT @@SPID") | Should -Be $callerSpid
+                }
+
+                It "leaves a server that is passed in as it was when the warning stops the command" {
+                    # Under -WarningAction Stop the warning ends the command, so the server is put back before it.
+                    $splatStoppedBlockedCopy = @{
+                        Source                = $TestConfig.InstanceCopy1
+                        Destination           = $sessionSaServer
+                        Login                 = $sessionLoginNames[0]
+                        SyncSaName            = $true
+                        ExcludePermissionSync = $true
+                        WarningAction         = "Stop"
+                    }
+                    $stopError = $null
+                    try {
+                        $null = Copy-DbaLogin @splatStoppedBlockedCopy
+                    } catch {
+                        $stopError = $PSItem
+                    }
+                    "$stopError" | Should -Match "Could not change sa username to match source"
+                    (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $saNameQuery).name | Should -Be $sessionSaName
+                    $sessionSaServer.ConnectionContext.AutoDisconnectMode | Should -Be $modeBefore
+                    $sessionSaServer.ConnectionContext.IsOpen | Should -BeFalse
+                }
             }
         }
     }

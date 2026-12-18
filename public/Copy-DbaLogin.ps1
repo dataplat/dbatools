@@ -54,7 +54,7 @@ function Copy-DbaLogin {
         Renames the destination sa account to match the source sa account name if they differ.
         Use this during migrations when your organization has renamed the sa account for security purposes and you need consistent naming across instances.
         The rename runs once per destination, before its logins are copied, so that the copy sees the names the logins of the destination have after it. The sa of the destination (principal 1) is never replaced by a login of the source, whatever its name.
-        When the connection to a destination authenticates as its sa, the session that renames sa stays open and copies every later login of that destination, because sa can no longer log in under the name the connection uses. A server object passed to -Destination keeps that session after the command; close it with Disconnect-DbaInstance when it is no longer needed.
+        When the connection to a destination authenticates as its sa, the session that renames sa stays open, because sa can no longer log in under the name the connection uses. A server object passed to -Destination keeps that session for every later login and after the command; close it with Disconnect-DbaInstance when it is no longer needed. A connection that the command opens itself is closed after the login it renamed sa for, also when the pipeline stops early; the later logins connect anew under the new name of sa, with the connection string of that connection, which keeps its password. If sa cannot be renamed, the connection is left as it was.
 
     .PARAMETER OutFile
         Exports login creation scripts to a T-SQL file instead of copying directly to a destination instance.
@@ -249,8 +249,27 @@ function Copy-DbaLogin {
         # -SyncSaName renames the sa of a destination once, not once for every login copied to it.
         $saSyncedDestinations = @{}
         # The destinations whose connection authenticates as the sa that -SyncSaName renames, with the server whose session
-        # stays open for every later login: after the rename, a new session under the name of the connection is refused.
+        # stays open: after the rename, a new session under the name of the connection is refused.
         $saSessions = @{}
+        # For a connection that this command opened as sa, its connection string with the new name of sa as User ID, for the
+        # logins after the one sa was renamed for. Built from the string of the connection, not from a credential: so it stays
+        # SQL authentication whatever the name looks like, and a destination given as a connection string or a registered
+        # server connects with all its settings again.
+        $saRenamedConnectionStrings = @{}
+        $saNameQuery = "SELECT name FROM sys.server_principals WHERE principal_id = 1"
+        # Gives a server the way of disconnecting it had before its session was kept open for the rename of sa, and closes
+        # the session if it was closed before. A connection of this command is closed in any case, whatever state it had.
+        # Only .NET calls, so that it also works while the pipeline stops.
+        function Close-SaSession {
+            param (
+                [Parameter(Mandatory)]
+                [object]$SaSession
+            )
+            $SaSession.Server.ConnectionContext.AutoDisconnectMode = $SaSession.AutoDisconnectMode
+            if ($SaSession.IsNewConnection -or -not $SaSession.WasOpen) {
+                $SaSession.Server.ConnectionContext.Disconnect()
+            }
+        }
         function Copy-Login {
             [CmdletBinding(SupportsShouldProcess, ConfirmImpact = "Medium")]
             Param (
@@ -900,10 +919,18 @@ function Copy-DbaLogin {
                         $destServer = $saSessions[$saSyncKey].Server
                     } else {
                         $destIsNewConnection = $false
+                        # After -SyncSaName renamed the sa that the connection of this command logged in as, that sa logs in
+                        # under its new name, through the connection string of that connection.
+                        $destTarget = $destinstance
+                        $destCredential = $DestinationSqlCredential
+                        if ($saRenamedConnectionStrings.ContainsKey($saSyncKey)) {
+                            $destTarget = $saRenamedConnectionStrings[$saSyncKey]
+                            $destCredential = $null
+                        }
                         try {
                             $splatConnectDestination = @{
-                                SqlInstance              = $destinstance
-                                SqlCredential            = $DestinationSqlCredential
+                                SqlInstance              = $destTarget
+                                SqlCredential            = $destCredential
                                 AzureUnsupported         = $true
                                 IsNewConnectionReference = ([ref]$destIsNewConnection)
                             }
@@ -947,23 +974,56 @@ function Copy-DbaLogin {
                             if ($saName -ne $destSa.name) {
                                 Write-Message -Level Verbose -Message "Changing sa username to match source ($saName)."
                                 if ($Pscmdlet.ShouldProcess($destinstance, "Changing sa username to match source ($saName)")) {
+                                    $saRenamed = $false
                                     try {
                                         # A connection that authenticates as sa cannot log in again under its name once sa
                                         # has another one: SMO gives the connection back after every batch, and the next
                                         # batch is refused, on a new session and on one from the pool alike. So its session
                                         # is opened by the rename and kept open for the logins that follow.
+                                        $saSessionWasOpen = $destServer.ConnectionContext.IsOpen
                                         $saSessionQuery = "SELECT CASE WHEN SUSER_SID(ORIGINAL_LOGIN()) = 0x01 THEN 1 ELSE 0 END"
                                         if ($destServer.ConnectionContext.ExecuteScalar($saSessionQuery) -eq 1) {
-                                            $destServer.ConnectionContext.AutoDisconnectMode = [Microsoft.SqlServer.Management.Common.AutoDisconnectMode]::NoAutoDisconnect
                                             $saSessions[$saSyncKey] = [PSCustomObject]@{
-                                                Server          = $destServer
-                                                IsNewConnection = $destIsNewConnection
+                                                Server             = $destServer
+                                                IsNewConnection    = $destIsNewConnection
+                                                AutoDisconnectMode = $destServer.ConnectionContext.AutoDisconnectMode
+                                                WasOpen            = $saSessionWasOpen
                                             }
+                                            $destServer.ConnectionContext.AutoDisconnectMode = [Microsoft.SqlServer.Management.Common.AutoDisconnectMode]::NoAutoDisconnect
                                         }
                                         $destSa.Rename($saName)
+                                        $saRenamed = $true
                                         $destSa.Alter()
                                     } catch {
-                                        Write-Message -Level Warning -Message "Could not change sa username to match source ($saName) on $destinstance" -ErrorRecord $PSItem -Target $destinstance
+                                        $saRenameError = $PSItem
+                                        if (-not $saRenamed -and $saSessions.ContainsKey($saSyncKey)) {
+                                            # SMO can fail after the rename went through, so the session that is still open
+                                            # tells. sa kept its name: the connection can log in as before and gets back the
+                                            # way it was. After a rename, or when the session cannot tell, the session stays
+                                            # open: no other one can log in. Before the warning, which ends the command under
+                                            # -WarningAction Stop.
+                                            $saRenameKnown = $false
+                                            try {
+                                                $saRenamed = $destServer.ConnectionContext.ExecuteScalar($saNameQuery) -ceq $saName
+                                                $saRenameKnown = $true
+                                            } catch {
+                                                Write-Message -Level Verbose -Message "Could not read the name of sa on $destinstance after the failed rename, so the session stays open: $PSItem"
+                                            }
+                                            if ($saRenameKnown -and -not $saRenamed) {
+                                                Close-SaSession -SaSession $saSessions[$saSyncKey]
+                                                $saSessions.Remove($saSyncKey)
+                                            }
+                                        }
+                                        Write-Message -Level Warning -Message "Could not change sa username to match source ($saName) on $destinstance" -ErrorRecord $saRenameError -Target $destinstance
+                                    }
+                                    if ($saRenamed -and $saSessions.ContainsKey($saSyncKey) -and $saSessions[$saSyncKey].IsNewConnection) {
+                                        # The string of the connection still has the password after it was opened. Without
+                                        # one there is nothing to log in with, and the later logins fail as before the rename.
+                                        $saConnectionString = New-Object -TypeName Microsoft.Data.SqlClient.SqlConnectionStringBuilder -ArgumentList $destServer.ConnectionContext.ConnectionString
+                                        if ($saConnectionString["Password"]) {
+                                            $saConnectionString["User ID"] = $saName
+                                            $saRenamedConnectionStrings[$saSyncKey] = $saConnectionString.ConnectionString
+                                        }
                                     }
                                     # After a Rename, Logins.Item() of SMO did not find some logins that exist, which ones
                                     # depending on where the old name sorted, and the copy below tried to create them again.
@@ -982,21 +1042,23 @@ function Copy-DbaLogin {
                         }
                         Copy-Login @splatCopyLogin
                     } finally {
-                        Restore-DatabaseContext -Server $destServer -Database $destCallerDatabase
+                        try {
+                            Restore-DatabaseContext -Server $destServer -Database $destCallerDatabase
+                        } finally {
+                            # A session kept open for the rename of sa on a connection of this command is closed after the
+                            # login it was renamed for, and not in end: end does not run when the pipeline stops early
+                            # (Select-Object -First) or a command before this one fails. The later logins connect under the
+                            # new name of sa. A server that was passed in keeps its session: under the name it connects
+                            # with, it could not open another one.
+                            if ($saSessions.ContainsKey($saSyncKey) -and $saSessions[$saSyncKey].IsNewConnection) {
+                                Close-SaSession -SaSession $saSessions[$saSyncKey]
+                                $saSessions.Remove($saSyncKey)
+                            }
+                        }
                     }
                 }
             } finally {
                 Restore-DatabaseContext -Server $sourceServer -Database $sourceCallerDatabase
-            }
-        }
-    }
-
-    end {
-        # The sessions kept open for a renamed sa are closed when this command opened them. A server that was passed in
-        # keeps its session: under the name it connects with, it could not open another one.
-        foreach ($saSession in $saSessions.Values) {
-            if ($saSession.IsNewConnection) {
-                $saSession.Server.ConnectionContext.Disconnect()
             }
         }
     }
