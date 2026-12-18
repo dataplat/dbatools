@@ -1737,4 +1737,56 @@ Describe "Partner controller spending check" -Tag UnitTests {
             }
         }
     }
+
+    It "stops estimate-only requests when the deadline passes during <Phase>" -ForEach @(
+        @{ Phase = "empty fleet confirmation"; Nominal = 1; ExpectedRequests = 0 }
+        @{ Phase = "ARM retry backoff"; Nominal = 0; ExpectedRequests = 1 }
+    ) {
+        InModuleScope FleetCore -Parameters @{ Nominal = $Nominal; ExpectedRequests = $ExpectedRequests } {
+            $saved = $script:Fleet
+            try {
+                $script:Fleet = @{
+                    RunnerLabel    = "dbatools-modern-partner"
+                    ResourceGroup  = "fixture"
+                    SubscriptionId = "sub"
+                    Vmss           = "dbatools-runners"
+                }
+                $script:estimateCutoffTestNow = [datetimeoffset]"2026-12-19T19:59:59Z"
+                $snapshot = @{
+                    Path              = "/fixture"
+                    Nominal           = $Nominal
+                    State             = @{ Vms = @(); Runners = @() }
+                    ProvisioningState = "Succeeded"
+                }
+                Mock Get-FleetUtcNow { $script:estimateCutoffTestNow }
+                Mock Get-ArmToken { "fixture" }
+                Mock Test-FleetDryRun { $false }
+                Mock Read-PartnerBudget { 0d }
+                Mock Read-FleetCost { }
+                Mock Read-FleetHours {
+                    $TrialHistory.Value = $true
+                    @{ "20261217" = 0.064 }
+                }
+                Mock Get-FleetCapacitySnapshot {
+                    $script:estimateCutoffTestNow = [datetimeoffset]"2026-12-19T20:00:00Z"
+                    @{
+                        Nominal           = 1
+                        State             = @{ Vms = @(); Runners = @() }
+                        ProvisioningState = "Succeeded"
+                    }
+                }
+                Mock Invoke-WebRequest {
+                    $script:estimateCutoffTestNow = [datetimeoffset]"2026-12-19T20:00:00Z"
+                    throw "first PATCH failed"
+                }
+                Mock Start-Sleep { }
+
+                Set-FleetCapacity -Snapshot $snapshot -NewCapacity 2
+                Should -Invoke Invoke-WebRequest -Times $ExpectedRequests -Exactly -ParameterFilter { $Method -eq "Patch" }
+            } finally {
+                $script:Fleet = $saved
+                Remove-Variable -Name estimateCutoffTestNow -Scope Script
+            }
+        }
+    }
 }

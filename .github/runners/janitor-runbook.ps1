@@ -29,7 +29,7 @@
         UNREACHABLE apply instead of the 1-hour stale cap.
 
     Always, regardless of mode:
-      - ps3smoke-* VMs older than 2 hours are deleted (nightly job caps at 55m).
+      - ps3smoke-* VMs older than 2 hours are deleted (weekly job caps at 55m).
       - Unattached ps3smoke/instance NICs and public IPs are deleted; they
         survive workflows that died mid-teardown and leak money slowly.
 

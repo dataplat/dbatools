@@ -190,16 +190,11 @@ Describe "Decision inputs" -Tag UnitTests {
     It "allows the partner label for modern CI and limits PS3 smoke to the existing fleets" {
         $existing = @($script:primary, $script:secondary)
         $modern = $existing + $script:environments.partner.runnerLabel
-        $expected = @{
-            "ci-azure"  = $modern
-            "ps3-smoke" = $existing
-        }
-        $workflowRoot = "$PSScriptRoot/../../workflows"
-        foreach ($workflow in $expected.Keys) {
-            $source = Get-Content "$workflowRoot/$workflow.yml" -Raw
-            $source -match "(?m)^\s+([a-z0-9|-]+)\) return 0 ;;" | Should -BeTrue
-            ($Matches[1] -split "\|") | Should -Be $expected[$workflow]
-        }
+        $source = Get-Content "$PSScriptRoot/../../workflows/ci-azure-fleet.yml" -Raw
+        $source -match "(?m)^\s+([a-z0-9|-]+)\) ttl=4500 ;;" | Should -BeTrue
+        ($Matches[1] -split "\|") | Should -Be $existing
+        $source -match "(?m)^\s+([a-z0-9-]+)\) ttl=2100 ;;" | Should -BeTrue
+        $Matches[1] | Should -Be $script:environments.partner.runnerLabel
         $labels = Get-Content "$PSScriptRoot/../../actionlint.yaml" | Where-Object { $PSItem -match "^    - dbatools-modern" }
         ($labels -replace "^    - ", "") | Should -Be $modern
     }
@@ -378,7 +373,94 @@ Describe "Partner routing" -Tag UnitTests {
     }
 }
 
-Describe "Scheduled fleet decision" -Tag UnitTests {
+Describe "Temporary partner VM estimates" -Tag UnitTests {
+    BeforeEach {
+        $script:trialNow = [datetimeoffset]"2026-12-18T12:00Z"
+        $script:splatTrial = @{
+            Subscription  = "sub"
+            ResourceGroup = "fixture"
+            Additional    = 5
+        }
+        $script:events = @(
+            @{ id = "smoke"; change = "Create"; ts = "2026-12-17T22:03:46.256Z" }
+            @{ id = "smoke"; change = "Delete"; ts = "2026-12-17T22:07:38.319Z" }
+        )
+        Mock Get-FleetUtcNow { $script:trialNow }
+        Mock Read-PartnerBudget { 0d }
+        Mock Read-FleetArm {
+            if ($Body.type -eq "ActualCost") {
+                return @{ properties = @{
+                    columns = @("Cost", "UsageDate", "ResourceGroupName", "Currency") | ForEach-Object { @{ name = $PSItem } }
+                    rows    = @()
+                } }
+            }
+            $data = @()
+            if ($Body.query -like "resourcechanges*") {
+                $data = $script:events
+            }
+            @{ resultTruncated = "false"; count = $data.Count; data = $data }
+        }
+    }
+
+    It "allows scale-out with a successful empty bill only while the original VM history is visible" {
+        Test-PartnerSpend @script:splatTrial | Should -BeTrue
+        $script:events = @()
+        Test-PartnerSpend @script:splatTrial | Should -BeFalse
+    }
+
+    It "refuses to infer zero from an incomplete VM lifetime or a failed cost query" {
+        $script:events = @($script:events[0])
+        { Test-PartnerSpend @script:splatTrial } | Should -Throw "*Unconfirmed*"
+        Mock Read-FleetArm { throw "cost unavailable" } -ParameterFilter { $Body.type -eq "ActualCost" }
+        { Test-PartnerSpend @script:splatTrial } | Should -Throw "*cost unavailable*"
+    }
+
+    It "stops scale-out at the UTC deadline even with the complete original history" {
+        $script:trialNow = [datetimeoffset]"2026-12-19T19:59:59Z"
+        $expires = $null
+        Test-PartnerSpend @script:splatTrial -EstimateExpiresAt ([ref]$expires) | Should -BeTrue
+        $expires | Should -Be ([datetimeoffset]"2026-12-19T20:00:00Z")
+        $script:trialNow = [datetimeoffset]"2026-12-19T20:00:00Z"
+        Test-PartnerSpend @script:splatTrial | Should -BeFalse
+    }
+
+    It "refuses an estimate when the VM history read crosses the scale-out deadline" {
+        $script:trialNow = [datetimeoffset]"2026-12-19T19:59:59Z"
+        Mock Read-FleetHours {
+            $script:trialNow = [datetimeoffset]"2026-12-19T20:00:00Z"
+            $TrialHistory.Value = $true
+            @{ "20261217" = 0.064 }
+        }
+        Test-PartnerSpend @script:splatTrial | Should -BeFalse
+    }
+
+    It "allows billed scale-out after the estimate deadline without an expiry" {
+        $script:trialNow = [datetimeoffset]"2026-12-19T20:00:00Z"
+        Mock Read-FleetCost { @{ Cost = 5; Day = "20261219"; Group = "fixture"; Currency = "USD" } }
+        $expires = $null
+        Test-PartnerSpend @script:splatTrial -EstimateExpiresAt ([ref]$expires) | Should -BeTrue
+        $expires | Should -BeNullOrEmpty
+    }
+
+    It "holds the full pool and overhead below 140 and covers larger live inventory" {
+        Mock Read-FleetHours {
+            $TrialHistory.Value = $true
+            @{ "20261217" = 1; "20261218" = 262 }
+        }
+        # 263 hours * $0.45 + $10 + 5 * $2.25 = $139.60.
+        Test-PartnerSpend @script:splatTrial | Should -BeTrue
+        Test-PartnerSpend @script:splatTrial -MinimumExisting 1 | Should -BeFalse
+        Mock Read-FleetHours {
+            $TrialHistory.Value = $true
+            @{ "20261217" = 1; "20261218" = 263 }
+        }
+        # A request for just one VM must still reserve the full pool.
+        $script:splatTrial.Additional = 1
+        Test-PartnerSpend @script:splatTrial | Should -BeFalse
+    }
+}
+
+Describe "Azure fleet decision" -Tag UnitTests {
     BeforeEach {
         Copy-Item "$PSScriptRoot/../Get-AzureEnvironmentChoice.ps1" $TestDrive
         Copy-Item "$PSScriptRoot/../fleet-environment.ps1" $TestDrive
@@ -453,6 +535,48 @@ Describe "Scheduled fleet decision" -Tag UnitTests {
         Get-Content $env:GITHUB_OUTPUT | Should -Be "label=dbatools-modern-partner"
         Should -Invoke Connect-FleetReader -Times 1 -Exactly
         Should -Invoke Connect-FleetReader -Times 1 -Exactly -ParameterFilter { $Tenant -eq $env:AZURE_TENANT_ID_PARTNER }
+    }
+
+    It "routes an empty bill with verified history only during the trial, with <_>" -ForEach @(
+        "valid estimate", "failed cost request", "no VM history", "unknown spend", "positive spend", "drain hour", "read crosses deadline", "later month"
+    ) {
+        $scenario = $PSItem
+        $env:CI_AZURE_PARTNER_FIRST_UNTIL = "2027-01-02T00:00:00Z"
+        $script:msdnCost = 25
+        $script:partnerCost = $null
+        $script:trialNow = [datetimeoffset]"2026-12-19T18:59:59Z"
+        Mock Get-FleetUtcNow { $script:trialNow }
+        Mock Read-PartnerBudget { 0d }
+        Mock Read-FleetHours {
+            $TrialHistory.Value = $true
+            @{ "20261217" = 0.064 }
+        } -ParameterFilter { $ResourceGroup -eq "fixture" }
+        switch ($scenario) {
+            "failed cost request" { Mock Read-FleetCost { throw "forbidden" } -ParameterFilter { $ResourceGroup -eq "fixture" } }
+            "no VM history" { Mock Read-FleetHours { @{} } -ParameterFilter { $ResourceGroup -eq "fixture" } }
+            "unknown spend" { Mock Read-PartnerBudget { } }
+            "positive spend" { Mock Read-PartnerBudget { 1d } }
+            "drain hour" { $script:trialNow = [datetimeoffset]"2026-12-19T19:00Z" }
+            "read crosses deadline" {
+                Mock Read-FleetHours {
+                    $script:trialNow = [datetimeoffset]"2026-12-19T19:00Z"
+                    $TrialHistory.Value = $true
+                    @{ "20261217" = 0.064 }
+                } -ParameterFilter { $ResourceGroup -eq "fixture" }
+            }
+            "later month" { $script:trialNow = [datetimeoffset]"2027-01-01T00:00Z" }
+        }
+        Invoke-FleetDecision
+        if ($scenario -eq "valid estimate") {
+            Get-Content $env:GITHUB_OUTPUT | Should -Be @(
+                "label=dbatools-modern-partner"
+                "estimate-expires-at=2026-12-19T19:00:00Z"
+            )
+            Get-Content $env:GITHUB_STEP_SUMMARY -Raw | Should -Match "Temporary VM estimate"
+            Get-Content $env:GITHUB_STEP_SUMMARY -Raw | Should -Not -Match "fixture|0.064"
+        } else {
+            Get-Content $env:GITHUB_OUTPUT | Should -Be "label=dbatools-modern-msdn"
+        }
     }
 
     It "retains MSDN priority for <_> preferences" -ForEach @("expired", "invalid", "disabled", "pinned") {

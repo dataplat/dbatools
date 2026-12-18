@@ -32,9 +32,28 @@ which must be separate from both permanent groups. The hourly MSDN janitor
 expires even active runners older than four hours. The sponsorship retains its
 six-hour schedule and no hard cap.
 
-### Routing after the workflow rollout
+### On-demand runner selection
 
-Every 30 minutes the environment workflow normally checks MSDN first. Its subscription
+CI checks the fleet once per build after test planning and cache lookup.
+Skipped builds, empty matrices and cache hits never request a spending
+check. The weekly PS3 smoke test (Sunday at 03:00 UTC or manual dispatch)
+uses the same lookup. An explicit MSDN or
+sponsorship dispatch uses that fleet immediately.
+
+The shared `ci-azure-fleet.yml` job reuses a successful decision for up to
+35 minutes for the partner and 75 minutes for MSDN or sponsorship. When
+a fresh decision is needed, it requests `ci-azure-environment.yml` on
+`development`. There is no timer for that workflow. Nearby builds queue
+their lookups and can reuse the result. A running check is allowed about
+four minutes to finish. Failed lookups and timeouts use sponsorship.
+
+Only the separate chooser uses Azure credentials for the spending check.
+The hosted lookup job can dispatch it without checking out PR code. Fork
+PRs can read a fresh decision and use sponsorship when one is unavailable.
+The self-hosted test jobs keep read-only access. The Azure controller's
+five-minute safety timer and hourly cleanup still run independently.
+
+The spending check normally evaluates MSDN first. Its subscription
 period starts on the 21st UTC. At $125 projected spend it tries the partner
 group if enabled, otherwise it selects sponsorship. It returns to MSDN below
 $110. The partner uses UTC calendar months and switches to sponsorship at
@@ -52,19 +71,20 @@ fail or the spending limit is reached. The controller still checks costs
 before scaling. A missing, invalid or expired timestamp restores the normal
 order on the next decision. Existing jobs keep their selected fleet.
 
-After merging the workflow into `development`, dispatch the chooser and
+To verify a change before a test build, dispatch the chooser and
 confirm a successful `route dbatools-modern-partner` before merging a test PR.
 Merging the chooser itself does not publish a new route. To end the trial
 early, delete the timestamp and dispatch the chooser again.
 
-### Partner rollout is blocked pending spending protection
+### Partner spending protection
 
 **Leave `CI_AZURE_PARTNER_ENABLED` unset while a guaranteed $150 ceiling is required.**
 Azure [spending limits](https://learn.microsoft.com/azure/cost-management-billing/manage/spending-limit)
 follow eligible subscription credits. A [resource group budget](https://learn.microsoft.com/azure/cost-management-billing/costs/tutorial-acm-create-budgets)
 only sends alerts. The partner Azure Function independently refuses VMSS growth
 at $140 projected spend, if the projection plus five hours per live and requested VM would
-reach $150, or when it cannot read a complete USD bill. The nightly PS3 smoke
+reach $150, or when the cost request fails or returns invalid data.
+The weekly PS3 smoke
 VM uses the MSDN or sponsorship fleet. Partner decisions expire after 35
 minutes, so delayed checks can temporarily send jobs to sponsorship. A refused
 scale-out can strand queued work. Withdraw the route and re-run all jobs if needed.
@@ -74,6 +94,23 @@ The $10 margin cannot guarantee a cap. The partner projection adds recent VM
 time at $0.45 per VM-hour to all reported group charges. This can temporarily
 count posted compute twice while protecting the estimate from other group
 charges arriving before compute. Validate the rate against North Europe pricing.
+
+During the initial trial, a successful cost query with zero rows can use
+VM time alone. Both the chooser and controller verify the active USD budget,
+all four alert thresholds, zero budget spend and the first smoke VM's creation
+and deletion in Resource Graph. The history window covers the entire trial.
+The projection includes $10 for supporting services and five hours for at
+least five VMs ($11.25 for five at $0.45 per VM-hour). The total must stay below $140.
+The chooser stops publishing estimates at 19:00 UTC on December 19, 2026.
+The controller stops accepting them at 20:00 UTC so cached choices can drain.
+Changing the priority date cannot extend this exception. A current bill
+restores the normal calculation. A failed or malformed query blocks the fleet.
+
+Microsoft [lists Azure Sponsorship as unsupported for Cost Management](https://learn.microsoft.com/azure/cost-management-billing/costs/understand-cost-mgt-data).
+Even with an active budget and Cost Management Reader access, check that
+charges actually appear before relying on alerts. The chooser reports the
+read status and whether it used a temporary VM estimate without printing
+group names or costs.
 
 Before considering activation, verify all of the following with the subscription owner.
 
@@ -113,10 +150,10 @@ Before considering activation, verify all of the following with the subscription
    unsupported. To withdraw, remove the switch and publish a fresh decision.
    Check already queued jobs and let cleanup finish before retiring the fleet.
 
-The newest completed check on development must be a successful first attempt
-from this repository, with a successful `decide` no older than 75 minutes and a
-single successful `route <label>` job. Otherwise new builds use sponsorship.
-These controls take effect once the routing workflows are merged.
+The lookup accepts only a successful first attempt on `development` in
+this repository with one successful `decide` and one successful `route <label>`
+job. Freshness is measured from the time `decide` finished. A failed or
+retried check can be replaced by a new dispatch.
 
 | Operation | Command |
 |---|---|
@@ -168,7 +205,7 @@ commits in the `fleets:` traces before treating a deprecation issue as resolved.
 |---|---|
 | Runner labels | Base `dbatools-modern` plus exactly one pool label: `dbatools-pool-potatoqualitee`, `dbatools-pool-andreasjordan`, `dbatools-pool-niphlod`, or `dbatools-pool-community` |
 | Golden image | `dbatoolsGallery/dbatools-modern-image` — Server 2022, SQL 2017/2019/2022 Developer (instances `SQL2017/SQL2019/SQL2022`, ports 14334/14335/14336, Manual start, mixed auth sa=AppVeyor convention) |
-| Legacy image | `dbatoolsGallery/dbatools-golden-image` v1.0.0 — Server 2012, PS 3.0, SQL 2008R2/2012/2014/2016/2017 (used by nightly `ps3-smoke.yml`, runnerless); v2.0.0 adds WMF 5.1 (PS 5.1) for a future legacy runner pool |
+| Legacy image | `dbatoolsGallery/dbatools-golden-image` v1.0.0 — Server 2012, PS 3.0, SQL 2008R2/2012/2014/2016/2017 (used by weekly `ps3-smoke.yml`, runnerless); v2.0.0 adds WMF 5.1 (PS 5.1) for a future legacy runner pool |
 | Runner version | `$runnerVersion` and `$runnerSha256` in `bootstrap-runner.ps1`, installed at boot because `--disableupdate` stops the runner from updating itself; `image-scripts/step1-tools.ps1` stages the same pair in the image (a test fails when they differ). GitHub refuses a version once its deprecation date passes, so the controller's daily `RunnerVersionCheck` reads that schedule and opens a "CI runner deprecation" issue with the next version and hash as soon as GitHub sets a date. Bump both files, deploy the controller, then rebuild the image |
 | Runner execution | **Windows service as LocalSystem** (`config.cmd --runasservice --windowslogonaccount "NT AUTHORITY\SYSTEM"`). BITS works because LocalSystem is always logged on; no autologon, no plaintext password in the registry, no logon task, no second boot — the service starts during bootstrap and the VM takes its job on its first boot |
 | Instance parity knobs | firewall off, `LocalAccountTokenFilterPolicy=1`, `@@SERVERNAME` repaired per job (all NSG-shielded) |
