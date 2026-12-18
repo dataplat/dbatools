@@ -54,6 +54,7 @@ function Copy-DbaLogin {
         Renames the destination sa account to match the source sa account name if they differ.
         Use this during migrations when your organization has renamed the sa account for security purposes and you need consistent naming across instances.
         The rename runs once per destination, before its logins are copied, so that the copy sees the names the logins of the destination have after it. The sa of the destination (principal 1) is never replaced by a login of the source, whatever its name.
+        When the connection to a destination authenticates as its sa, the session that renames sa stays open and copies every later login of that destination, because sa can no longer log in under the name the connection uses. A server object passed to -Destination keeps that session after the command; close it with Disconnect-DbaInstance when it is no longer needed.
 
     .PARAMETER OutFile
         Exports login creation scripts to a T-SQL file instead of copying directly to a destination instance.
@@ -247,6 +248,9 @@ function Copy-DbaLogin {
         if ($Force) { $ConfirmPreference = 'none' }
         # -SyncSaName renames the sa of a destination once, not once for every login copied to it.
         $saSyncedDestinations = @{}
+        # The destinations whose connection authenticates as the sa that -SyncSaName renames, with the server whose session
+        # stays open for every later login: after the rename, a new session under the name of the connection is refused.
+        $saSessions = @{}
         function Copy-Login {
             [CmdletBinding(SupportsShouldProcess, ConfirmImpact = "Medium")]
             Param (
@@ -889,10 +893,24 @@ function Copy-DbaLogin {
 
             try {
                 foreach ($destinstance in $Destination) {
-                    try {
-                        $destServer = Connect-DbaInstance -SqlInstance $destinstance -SqlCredential $DestinationSqlCredential -AzureUnsupported
-                    } catch {
-                        Stop-Function -Message "Failure" -Category ConnectionError -ErrorRecord $_ -Target $destinstance -Continue
+                    # Keyed by the destination as it was given. DomainInstanceName is the name the server reports, and
+                    # two containers with the same host name report the same one behind two ports.
+                    $saSyncKey = $destinstance.FullSmoName
+                    if ($saSessions.ContainsKey($saSyncKey)) {
+                        $destServer = $saSessions[$saSyncKey].Server
+                    } else {
+                        $destIsNewConnection = $false
+                        try {
+                            $splatConnectDestination = @{
+                                SqlInstance              = $destinstance
+                                SqlCredential            = $DestinationSqlCredential
+                                AzureUnsupported         = $true
+                                IsNewConnectionReference = ([ref]$destIsNewConnection)
+                            }
+                            $destServer = Connect-DbaInstance @splatConnectDestination
+                        } catch {
+                            Stop-Function -Message "Failure" -Category ConnectionError -ErrorRecord $_ -Target $destinstance -Continue
+                        }
                     }
 
                     # See the comment above - the same for the connection of the destination.
@@ -907,7 +925,9 @@ function Copy-DbaLogin {
                             Stop-Function -Message "SQL Server 7 and below are not supported." -Target $sourceServer -Continue
                         }
 
-                        if ($destserver.ConnectionContext.TrueLogin -notin $destserver.Logins.Name -and $Force) {
+                        # A connection that authenticates as sa still reports the name that sa had before -SyncSaName
+                        # renamed it, and no login has that name any more.
+                        if ($destserver.ConnectionContext.TrueLogin -notin $destserver.Logins.Name -and $Force -and -not $saSessions.ContainsKey($saSyncKey)) {
                             if ($Login -or $ExcludeLogin -or $InputObject) {
                                 Write-Message -Level Verbose -Message "Force was used and $($destserver.ConnectionContext.TrueLogin) not found in logins list but an explicit Login or ExcludeLogin was specified, so we trust you won't drop the group that allows $($destserver.ConnectionContext.TrueLogin) access. Proceeding."
                             } else {
@@ -916,12 +936,9 @@ function Copy-DbaLogin {
                             }
                         }
 
-                        # Keyed by the destination as it was given. DomainInstanceName is the name the server reports, and
-                        # two containers with the same host name report the same one behind two ports.
                         # Before the first login of the destination is copied: the copy decides by the name whether a login
                         # exists there, and the sa of the destination can have the name of a login of the source. Renamed
                         # afterwards, it made that login count as existing, and then took another name (#10927).
-                        $saSyncKey = $destinstance.FullSmoName
                         if ($SyncSaName -and -not $saSyncedDestinations[$saSyncKey]) {
                             $saSyncedDestinations[$saSyncKey] = $true
                             $sa = $sourceServer.Logins | Where-Object id -eq 1
@@ -931,6 +948,18 @@ function Copy-DbaLogin {
                                 Write-Message -Level Verbose -Message "Changing sa username to match source ($saName)."
                                 if ($Pscmdlet.ShouldProcess($destinstance, "Changing sa username to match source ($saName)")) {
                                     try {
+                                        # A connection that authenticates as sa cannot log in again under its name once sa
+                                        # has another one: SMO gives the connection back after every batch, and the next
+                                        # batch is refused, on a new session and on one from the pool alike. So its session
+                                        # is opened by the rename and kept open for the logins that follow.
+                                        $saSessionQuery = "SELECT CASE WHEN SUSER_SID(ORIGINAL_LOGIN()) = 0x01 THEN 1 ELSE 0 END"
+                                        if ($destServer.ConnectionContext.ExecuteScalar($saSessionQuery) -eq 1) {
+                                            $destServer.ConnectionContext.AutoDisconnectMode = [Microsoft.SqlServer.Management.Common.AutoDisconnectMode]::NoAutoDisconnect
+                                            $saSessions[$saSyncKey] = [PSCustomObject]@{
+                                                Server          = $destServer
+                                                IsNewConnection = $destIsNewConnection
+                                            }
+                                        }
                                         $destSa.Rename($saName)
                                         $destSa.Alter()
                                     } catch {
@@ -958,6 +987,16 @@ function Copy-DbaLogin {
                 }
             } finally {
                 Restore-DatabaseContext -Server $sourceServer -Database $sourceCallerDatabase
+            }
+        }
+    }
+
+    end {
+        # The sessions kept open for a renamed sa are closed when this command opened them. A server that was passed in
+        # keeps its session: under the name it connects with, it could not open another one.
+        foreach ($saSession in $saSessions.Values) {
+            if ($saSession.IsNewConnection) {
+                $saSession.Server.ConnectionContext.Disconnect()
             }
         }
     }
