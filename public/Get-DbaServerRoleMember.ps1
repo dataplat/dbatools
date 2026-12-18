@@ -19,14 +19,17 @@ function Get-DbaServerRoleMember {
     .PARAMETER ServerRole
         Specifies which server roles to check for membership. Accepts role names like 'sysadmin', 'dbcreator', 'securityadmin', or custom server roles.
         Use this when you need to focus your audit on specific high-privilege roles or investigate particular security concerns.
+        The names are compared as the server compares them: with case on a case sensitive server, where Ops and ops are two roles, and without case on any other.
 
     .PARAMETER ExcludeServerRole
         Excludes specified server roles from the membership report. Useful when you want to see all role memberships except certain roles.
         Commonly used to exclude low-privilege roles like 'public' when focusing on elevated permissions during security reviews.
+        The names are compared as the server compares them, as for ServerRole.
 
     .PARAMETER Login
         Filters results to show only server role memberships for specific logins. Accepts login names including Windows accounts, SQL logins, and service accounts.
         Use this when investigating permissions for particular users or troubleshooting access issues for specific accounts.
+        The names are compared as the server compares them: with case on a case sensitive server, where Ops and ops are two logins, and without case on any other.
 
     .PARAMETER ExcludeFixedRole
         Excludes built-in server roles like sysadmin, securityadmin, and dbcreator, showing only custom server roles created by your organization.
@@ -125,7 +128,25 @@ function Get-DbaServerRoleMember {
 
             $roles = $server.Roles
 
-            if (Test-Bound -ParameterName 'Login') {
+            # Logins and server roles are server principals, and their names are compared as the server compares them. On a
+            # case sensitive server dbatoolsci_CaseOps and dbatoolsci_caseops are two logins, and -in and -eq took both: a
+            # member was reported with both logins, and -Login also returned the memberships of the other one. The comparer
+            # of the server is the one SMO uses for the collections of the server. Without it no name can be matched as the
+            # server does, so the instance is skipped.
+            try {
+                $nameComparer = $server.GetStringComparer()
+            } catch {
+                Stop-Function -Message "Could not get the string comparer of $instance to match the names of the logins and roles" -ErrorRecord $_ -Target $instance -Continue
+            }
+            $matchesName = {
+                param($name, $names)
+                foreach ($candidate in $names) {
+                    if ($nameComparer.Compare([string]$name, [string]$candidate) -eq 0) { return $true }
+                }
+                return $false
+            }
+
+            if (Test-Bound -ParameterName "Login") {
                 try {
                     $logins = Get-DbaLogin -SqlInstance $server -Login $Login -EnableException
                 } catch {
@@ -137,18 +158,19 @@ function Get-DbaServerRoleMember {
                     $loginRoles += $l.ListMembers()
                 }
 
-                $loginRoles = $loginRoles | Select-Object -Unique
-                Write-Message -Level 'Verbose' -Message "Filtering by roles: $($loginRoles -join ', ')"
+                # The roles are not made unique: Select-Object -Unique compares the names by culture and can take two roles
+                # for one that a server with a binary collation tells apart. A role named twice is still found once below.
+                Write-Message -Level Verbose -Message "Filtering by roles: $($loginRoles -join ", ")"
 
-                $roles = $roles | Where-Object { $_.Name -in $loginRoles }
+                $roles = $roles | Where-Object { & $matchesName $PSItem.Name $loginRoles }
             }
 
-            if (Test-Bound -ParameterName 'ServerRole') {
-                $roles = $roles | Where-Object { $_.Name -in $ServerRole }
+            if (Test-Bound -ParameterName "ServerRole") {
+                $roles = $roles | Where-Object { & $matchesName $PSItem.Name $ServerRole }
             }
 
-            if (Test-Bound -ParameterName 'ExcludeServerRole') {
-                $roles = $roles | Where-Object { $_.Name -notin $ExcludeServerRole }
+            if (Test-Bound -ParameterName "ExcludeServerRole") {
+                $roles = $roles | Where-Object { -not (& $matchesName $PSItem.Name $ExcludeServerRole) }
             }
 
             if (Test-Bound -ParameterName 'ExcludeFixedRole') {
@@ -163,11 +185,11 @@ function Get-DbaServerRoleMember {
 
                 if (Test-Bound -ParameterName 'Login') {
                     Write-Message -Level 'Verbose' -Message "Only returning results for $($logins.Name -join ', ')"
-                    $members = $members | Where-Object { $_ -in $logins.Name }
+                    $members = $members | Where-Object { & $matchesName $PSItem $logins.Name }
                 }
 
                 foreach ($member in $members) {
-                    $loginList = $server.Logins | Where-Object { $_.Name -eq $member }
+                    $loginList = $server.Logins | Where-Object { & $matchesName $PSItem.Name $member }
 
                     if ($loginList) {
                         [PSCustomObject]@{

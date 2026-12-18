@@ -15,6 +15,7 @@ function Remove-DbaLogin {
     .PARAMETER Login
         Specifies the SQL Server login names to remove from the target instance. Accepts multiple login names as an array.
         Use this when you know the specific logins to delete, such as when cleaning up test accounts or decommissioned user logins.
+        The names are compared as the server compares them: with case on a case sensitive server, where Ops and ops are two logins, and without case on any other.
 
     .PARAMETER InputObject
         Accepts login objects piped from Get-DbaLogin or other dbatools functions that return SQL Server login objects.
@@ -103,12 +104,31 @@ function Remove-DbaLogin {
                 Stop-Function -Message "Failure" -Category ConnectionError -ErrorRecord $_ -Target $instance -Continue
             }
 
-            $foundLogins = $server.Logins | Where-Object { $_.Name -in $Login }
-            $foundLoginNames = $foundLogins.Name
+            # The names are compared as the server compares them. On a case sensitive server dbatoolsci_CaseOps and
+            # dbatoolsci_caseops are two logins, and -in dropped both. The comparer of the server is the one SMO uses for
+            # the collections of the server.
+            try {
+                $nameComparer = $server.GetStringComparer()
+            } catch {
+                Stop-Function -Message "Could not get the string comparer of $instance to match the names of the logins" -ErrorRecord $_ -Target $instance -Continue
+            }
+            $splatLoginFilter = @{
+                Property = "Name"
+                In       = $true
+                Value    = $Login
+                Comparer = $nameComparer
+            }
+            $foundLogins = $server.Logins | Compare-DbaCollationSensitiveObject @splatLoginFilter
 
             # Warn if specific logins were requested but not found
             foreach ($requestedLogin in $Login) {
-                if ($requestedLogin -notin $foundLoginNames) {
+                $requestedLoginFound = $false
+                foreach ($foundLogin in $foundLogins) {
+                    if ($nameComparer.Compare($foundLogin.Name, $requestedLogin) -eq 0) {
+                        $requestedLoginFound = $true
+                    }
+                }
+                if (-not $requestedLoginFound) {
                     Write-Message -Level Warning -Message "Login '$requestedLogin' not found on instance $instance"
                 }
             }
@@ -121,7 +141,13 @@ function Remove-DbaLogin {
                 $server = $currentlogin.Parent
                 if ($Pscmdlet.ShouldProcess("$currentlogin on $server", "KillLogin")) {
                     if ($force) {
-                        $null = Stop-DbaProcess -SqlInstance $server -Login $currentlogin.name
+                        # Only the sessions of this login. Stop-DbaProcess -Login compares the names without case, so on a
+                        # case sensitive server it also killed the sessions of dbatoolsci_caseops when dbatoolsci_CaseOps was dropped.
+                        $sessionComparer = $server.GetStringComparer()
+                        $loginSessions = Get-DbaProcess -SqlInstance $server -Login $currentlogin.name | Where-Object { $sessionComparer.Compare([string]$PSItem.Login, $currentlogin.Name) -eq 0 }
+                        if ($loginSessions) {
+                            $null = $loginSessions | Stop-DbaProcess
+                        }
                     }
 
                     $currentlogin.Drop()
