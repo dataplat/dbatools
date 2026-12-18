@@ -629,6 +629,72 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "When a piped database is not the database of the open connection of its server" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A server built from an open SqlConnection without pooling to master, and tempdb piped to the command, which then
+            # makes connections of its own for tempdb. Without pooling, a connection that nothing closed keeps its session, so
+            # the sessions of the program of that connection besides its own are counted after every query, the failing ones
+            # included, with a lean query that gives the garbage collector no reason to run.
+            $pipeProgram = "dbatoolsci_pipe_$(Get-Random)"
+            $pipeTemplate = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti1 -Database master
+            $pipeBuilder = New-Object Microsoft.Data.SqlClient.SqlConnectionStringBuilder -ArgumentList $pipeTemplate.ConnectionContext.ConnectionString
+            $pipeBuilder["Pooling"] = $false
+            $pipeBuilder["Application Name"] = $pipeProgram
+            $pipeConnection = New-Object Microsoft.Data.SqlClient.SqlConnection -ArgumentList $pipeBuilder.ConnectionString
+            $pipeConnection.Open()
+            $pipeServer = Connect-DbaInstance -SqlInstance $pipeConnection
+            $pipeSpid = $pipeServer.ConnectionContext.ExecuteScalar("SELECT @@SPID")
+            $pipeCounter = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti1
+            $pipeLeftQuery = "SELECT COUNT(*) AS sessions FROM sys.dm_exec_sessions WHERE program_name = N'$pipeProgram' AND session_id <> $pipeSpid"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $pipeDatabases = @()
+            $pipeCounts = @()
+            $pipeFailWarnings = @()
+            foreach ($pipeCycle in 1..3) {
+                $pipeDatabases += $pipeServer.Databases["tempdb"] | Invoke-DbaQuery -Query "SELECT DB_NAME() AS dbname" -As SingleValue
+                Start-Sleep -Milliseconds 300
+                $pipeCounts += $pipeCounter.Query($pipeLeftQuery).sessions
+                $null = $pipeServer.Databases["tempdb"] | Invoke-DbaQuery -Query "SELECT 1/0 AS fails" -WarningAction SilentlyContinue
+                $pipeFailWarnings += @($WarnVar)
+                Start-Sleep -Milliseconds 300
+                $pipeCounts += $pipeCounter.Query($pipeLeftQuery).sessions
+            }
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            if ($pipeConnection) {
+                $pipeConnection.Close()
+                $pipeConnection.Dispose()
+            }
+            $null = $pipeTemplate, $pipeCounter | Where-Object { $null -ne $PSItem } | Disconnect-DbaInstance
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "runs the queries in the piped database" {
+            @($pipeDatabases).Count | Should -Be 3
+            @($pipeDatabases | Where-Object { $PSItem -ne "tempdb" }).Count | Should -Be 0
+            @($pipeFailWarnings).Count | Should -Be 3
+        }
+
+        It "leaves no more sessions behind with every query, the failing ones included" {
+            # Every query has to leave the same number of sessions, not just the first and the last.
+            ($pipeCounts | Select-Object -Unique).Count | Should -Be 1
+            $pipeCounts[-1] | Should -BeLessOrEqual 1
+        }
+
+        It "leaves the connection of the caller open on its database" {
+            $pipeConnection.State | Should -Be "Open"
+            $pipeServer.ConnectionContext.ExecuteScalar("SELECT DB_NAME()") | Should -Be "master"
+        }
+    }
+
     Context "When databases differ only in case on a case sensitive instance" -Skip:(-not $hasCaseSensitive) {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true

@@ -336,6 +336,44 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "When the table does not exist for a SqlConnection of the caller" {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Connect-DbaInstance wraps a SqlConnection of the caller instead of opening a connection of its own, so the stop
+            # at the missing table must not close it. It is built from the connection string of the server of the tests.
+            $rawBuilder = New-Object Microsoft.Data.SqlClient.SqlConnectionStringBuilder -ArgumentList $server.ConnectionContext.ConnectionString
+            $rawBuilder["Initial Catalog"] = $dbName
+            $rawConnection = New-Object Microsoft.Data.SqlClient.SqlConnection -ArgumentList $rawBuilder.ConnectionString
+            $rawConnection.Open()
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatRawMissing = @{
+                SqlInstance   = $rawConnection
+                Database      = $dbName
+                Table         = "dbo.dbatoolsci_rawmissing"
+                WarningAction = "SilentlyContinue"
+            }
+            $rawResult = [PSCustomObject]@{ Id = 1 } | Write-DbaDbTableData @splatRawMissing
+            $rawWarnings = @($WarnVar)
+            $rawStateAfter = $rawConnection.State
+        }
+
+        AfterAll {
+            if ($rawConnection) {
+                $rawConnection.Dispose()
+            }
+        }
+
+        It "warns that the table does not exist and leaves the connection of the caller open" {
+            @($rawResult).Count | Should -Be 0
+            ($rawWarnings -join " ") | Should -BeLike "*Table does not exist*"
+            $rawStateAfter | Should -Be "Open"
+        }
+    }
+
     BeforeDiscovery {
         # Databases whose names differ only in case exist on a case sensitive instance only. No CI environment has such an
         # instance, so InstanceCaseSensitive comes from a lab configuration, as for the tests of Get-DbaDatabase, and these

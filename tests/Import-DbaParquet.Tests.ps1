@@ -549,7 +549,8 @@ ORDER BY c.column_id
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
             # A table that does not exist, without -AutoCreateTable, ends the import after it opened the connection and began
-            # its transaction. Three connections of the caller: closed, closed with -EnableException, and kept open.
+            # its transaction. Four connections of the caller: closed, closed with -EnableException, kept open, and without
+            # pooling disconnected by the caller, which Connect-DbaInstance opens for its checks and which then stays open.
             $missingTable = "dbatoolsci_missingtable_$(Get-Random)"
             $failedClosedCaller = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle -Database tempdb
             $failedThrowCaller = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle -Database tempdb
@@ -560,6 +561,9 @@ ORDER BY c.column_id
             }
             $failedOpenCaller = Connect-DbaInstance @splatOpenCaller
             $failedOpenCaller.ConnectionContext.Connect()
+            $failedOpenSpid = $failedOpenCaller.ConnectionContext.ExecuteScalar("SELECT @@SPID")
+            $failedNonPooledCaller = Connect-DbaInstance @splatOpenCaller
+            $failedNonPooledCaller.ConnectionContext.Disconnect()
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
 
@@ -598,12 +602,25 @@ ORDER BY c.column_id
                 WarningAction = "SilentlyContinue"
             }
             $null = Import-DbaParquet @splatFailedOpenImport
+            # Read before any query, which would open the connection again.
+            $failedOpenStateAfter = $failedOpenCaller.ConnectionContext.SqlConnectionObject.State
+
+            $failedNonPooledStateBefore = $failedNonPooledCaller.ConnectionContext.SqlConnectionObject.State
+            $splatFailedNonPooledImport = @{
+                Path          = $pathEcdc
+                SqlInstance   = $failedNonPooledCaller
+                Database      = "tempdb"
+                Table         = $missingTable
+                WarningAction = "SilentlyContinue"
+            }
+            $null = Import-DbaParquet @splatFailedNonPooledImport
+            $failedNonPooledStateAfter = $failedNonPooledCaller.ConnectionContext.SqlConnectionObject.State
         }
 
         AfterAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
-            $null = $failedClosedCaller, $failedThrowCaller, $failedOpenCaller | Where-Object { $null -ne $PSItem } | Disconnect-DbaInstance
+            $null = $failedClosedCaller, $failedThrowCaller, $failedOpenCaller, $failedNonPooledCaller | Where-Object { $null -ne $PSItem } | Disconnect-DbaInstance
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
@@ -623,9 +640,16 @@ ORDER BY c.column_id
             $failedThrowStateAfter | Should -Be "Closed"
         }
 
-        It "takes its transaction back from a connection the caller keeps open" {
+        It "takes its transaction back from a connection the caller keeps open, and leaves that session open" {
+            $failedOpenStateAfter | Should -Be "Open"
+            $failedOpenCaller.ConnectionContext.ExecuteScalar("SELECT @@SPID") | Should -Be $failedOpenSpid
             $failedOpenCaller.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT") | Should -Be 0
             $failedOpenCaller.ConnectionContext.ExecuteScalar("SELECT DB_NAME()") | Should -Be "tempdb"
+        }
+
+        It "closes again the connection of a server without pooling that the caller disconnected" {
+            $failedNonPooledStateBefore | Should -Be "Closed"
+            $failedNonPooledStateAfter | Should -Be "Closed"
         }
     }
 

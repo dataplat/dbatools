@@ -763,6 +763,7 @@ WHERE c.object_id = OBJECT_ID(@tableName)
                     # Nothing of an earlier instance is taken back or closed for this one.
                     $sqlconn = $null
                     $transaction = $null
+                    $parquetReader = $null
                     $elapsed = [System.Diagnostics.Stopwatch]::StartNew()
                     # Open Connection to SQL Server
                     # Detect if user passed an already-open connection that we should preserve
@@ -777,6 +778,9 @@ WHERE c.object_id = OBJECT_ID(@tableName)
                         # which then closed it under the caller, and on a case sensitive server a connection of the
                         # caller on appdb counted as the one for -Database AppDb, so the rows went into appdb.
                         $isNewConnection = $false
+                        # Connect-DbaInstance can open the closed connection of a server of the caller for its checks, and one
+                        # without pooling then stays open. So whether it was closed is read before.
+                        $callerConnectionWasClosed = $instance.InputObject -is [Microsoft.SqlServer.Management.Smo.Server] -and $instance.InputObject.ConnectionContext.SqlConnectionObject.State -ne "Open"
                         $splatConnection = @{
                             SqlInstance              = $instance
                             SqlCredential            = $SqlCredential
@@ -795,6 +799,9 @@ WHERE c.object_id = OBJECT_ID(@tableName)
                             # A closed connection of the caller is opened for the import only and closed again after it, so
                             # that it does not stay checked out of the pool for as long as the server object of the caller lives.
                             $openedCallerConnection = $startedWithAnOpenConnection
+                        }
+                        if ($startedWithAnOpenConnection -and $callerConnectionWasClosed) {
+                            $openedCallerConnection = $true
                         }
                     } catch {
                         Stop-Function -Message "Failure" -Category ConnectionError -ErrorRecord $_ -Target $instance -Continue
@@ -1057,6 +1064,9 @@ WHERE c.object_id = OBJECT_ID(@tableName)
                                 } catch {
                                 }
                             }
+                            # Done with the connection, so the finally of the attempt does not close it again after the output,
+                            # when a command after this one may have opened it for the caller.
+                            $sqlconn = $null
 
                             try {
                                 $bulkCopy.Close()
@@ -1125,9 +1135,16 @@ WHERE c.object_id = OBJECT_ID(@tableName)
                         }
                         $parquetReader = $null
                     }
+                    # Only a transaction that is the outermost one is rolled back: inside a transaction that the caller began
+                    # with T-SQL, a rollback would take back the work of the caller as well, so it stays as it was.
                     if ($transaction -and $transaction.Connection) {
                         try {
-                            $transaction.Rollback()
+                            $tranCountCommand = New-Object Microsoft.Data.SqlClient.SqlCommand("SELECT @@TRANCOUNT", $transaction.Connection, $transaction)
+                            if ($tranCountCommand.ExecuteScalar() -eq 1) {
+                                $transaction.Rollback()
+                            } else {
+                                Write-Message -Level Verbose -Message "The transaction of the import on $instance is inside one of the caller, so it is not rolled back"
+                            }
                         } catch {
                             Write-Message -Level Verbose -Message "Could not roll back the transaction of the import on $instance`: $PSItem"
                         }

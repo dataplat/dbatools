@@ -502,6 +502,9 @@ function Write-DbaDbTableData {
         $quotedFQTN = New-Object System.Text.StringBuilder
 
         #region Connect to server
+        # Whether the connection belongs to this command, as Connect-DbaInstance reports it. A SqlConnection of the caller
+        # has no connection context to tell from, and Connect-DbaInstance wraps it instead of opening another one.
+        $ownsConnection = $false
         try {
             if ($startedWithANonPooledConnection) {
                 if (-not $context.IsOpen) {
@@ -513,7 +516,14 @@ function Write-DbaDbTableData {
                 # master can write to a table in any database, and must still be on master afterwards.
                 $connectionDatabase = $context.CurrentDatabase
             } else {
-                $server = Connect-DbaInstance -SqlInstance $SqlInstance -SqlCredential $SqlCredential -Database $databaseName -NonPooledConnection
+                $splatConnectTarget = @{
+                    SqlInstance              = $SqlInstance
+                    SqlCredential            = $SqlCredential
+                    Database                 = $databaseName
+                    NonPooledConnection      = $true
+                    IsNewConnectionReference = [ref]$ownsConnection
+                }
+                $server = Connect-DbaInstance @splatConnectTarget
             }
         } catch {
             Stop-Function -Message "Error occurred while establishing connection to $SqlInstance" -Category ConnectionError -ErrorRecord $_ -Target $SqlInstance
@@ -529,7 +539,7 @@ function Write-DbaDbTableData {
                 $tableDatabaseDiffers = $true
             }
             if ($tableDatabaseDiffers) {
-                if (-not $startedWithANonPooledConnection) {
+                if ($ownsConnection) {
                     # The connection was opened for this command and nothing else can close it. -WhatIf:$false because
                     # this is bookkeeping of the connection, not the work the caller asked for.
                     $null = $server | Disconnect-DbaInstance -WhatIf:$false -Confirm:$false
@@ -611,7 +621,7 @@ function Write-DbaDbTableData {
         }
 
         if ((-not $tableExists) -and (-not $AutoCreateTable)) {
-            if (-not $startedWithANonPooledConnection) {
+            if ($ownsConnection) {
                 # The connection was opened for this command, and after a stop here end does not close it. -WhatIf:$false
                 # because this is bookkeeping of the connection, not the work the caller asked for.
                 $null = $server | Disconnect-DbaInstance -WhatIf:$false -Confirm:$false
@@ -747,7 +757,7 @@ function Write-DbaDbTableData {
             $steppablePipeline = $scriptCmd.GetSteppablePipeline()
             $steppablePipeline.Begin($true)
         } catch {
-            if (-not $startedWithANonPooledConnection) {
+            if ($ownsConnection) {
                 # As for a missing table above: after a stop here end does not close the connection of this command.
                 $null = $server | Disconnect-DbaInstance -WhatIf:$false -Confirm:$false
             }

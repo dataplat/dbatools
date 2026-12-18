@@ -1064,6 +1064,9 @@ WHERE c.object_id = OBJECT_ID(@tableName)
                         # which then closed it under the caller, and on a case sensitive server a connection of the
                         # caller on appdb counted as the one for -Database AppDb, so the rows went into appdb.
                         $isNewConnection = $false
+                        # Connect-DbaInstance can open the closed connection of a server of the caller for its checks, and one
+                        # without pooling then stays open. So whether it was closed is read before.
+                        $callerConnectionWasClosed = $instance.InputObject -is [Microsoft.SqlServer.Management.Smo.Server] -and $instance.InputObject.ConnectionContext.SqlConnectionObject.State -ne "Open"
                         $splatConnection = @{
                             SqlInstance              = $instance
                             SqlCredential            = $SqlCredential
@@ -1077,11 +1080,14 @@ WHERE c.object_id = OBJECT_ID(@tableName)
                             Write-Message -Level Debug -Message "User provided an open connection - will preserve it after import"
                         }
                         $sqlconn = $server.ConnectionContext.SqlConnectionObject
-                        if ($sqlconn.State -ne 'Open') {
+                        if ($sqlconn.State -ne "Open") {
                             $sqlconn.Open()
                             # A closed connection of the caller is opened for the import only and closed again after it, so
                             # that it does not stay checked out of the pool for as long as the server object of the caller lives.
                             $openedCallerConnection = $startedWithAnOpenConnection
+                        }
+                        if ($startedWithAnOpenConnection -and $callerConnectionWasClosed) {
+                            $openedCallerConnection = $true
                         }
                     } catch {
                         Stop-Function -Message "Failure" -Category ConnectionError -ErrorRecord $_ -Target $instance -Continue
@@ -1101,7 +1107,7 @@ WHERE c.object_id = OBJECT_ID(@tableName)
                     # Ensure Schema exists
                     $sql = "SELECT COUNT(*) FROM sys.schemas WHERE name = @schema"
                     $sqlcmd = New-Object Microsoft.Data.SqlClient.SqlCommand($sql, $sqlconn, $transaction)
-                    $null = $sqlcmd.Parameters.AddWithValue('schema', $schema)
+                    $null = $sqlcmd.Parameters.AddWithValue("schema", $schema)
                     # If Schema doesn't exist create it
                     # Defaulting to dbo.
                     if (($sqlcmd.ExecuteScalar()) -eq 0) {
@@ -1122,13 +1128,13 @@ WHERE c.object_id = OBJECT_ID(@tableName)
                     # Ensure table or view exists
                     $sql = "SELECT COUNT(*) FROM sys.tables WHERE name = @table AND schema_id = schema_id(@schema)"
                     $sqlcmd = New-Object Microsoft.Data.SqlClient.SqlCommand($sql, $sqlconn, $transaction)
-                    $null = $sqlcmd.Parameters.AddWithValue('schema', $schema)
-                    $null = $sqlcmd.Parameters.AddWithValue('table', $table)
+                    $null = $sqlcmd.Parameters.AddWithValue("schema", $schema)
+                    $null = $sqlcmd.Parameters.AddWithValue("table", $table)
 
                     $sql2 = "SELECT COUNT(*) FROM sys.views WHERE name = @table AND schema_id=schema_id(@schema)"
                     $sqlcmd2 = New-Object Microsoft.Data.SqlClient.SqlCommand($sql2, $sqlconn, $transaction)
-                    $null = $sqlcmd2.Parameters.AddWithValue('schema', $schema)
-                    $null = $sqlcmd2.Parameters.AddWithValue('table', $table)
+                    $null = $sqlcmd2.Parameters.AddWithValue("schema", $schema)
+                    $null = $sqlcmd2.Parameters.AddWithValue("table", $table)
 
                     # this variable enables the machinery that needs to build a precise mapping from the table definition
                     # to the type of the columns BulkCopy needs. Lumen has support for it, but since it's a tad bit expensive
@@ -1259,7 +1265,7 @@ WHERE c.object_id = OBJECT_ID(@tableName)
                             # If the first column has quotes, then we have to setup a column map
                             $quotematch = (Get-Content -Path $file -TotalCount 1 -ErrorAction Stop).ToString()
 
-                            if ((-not $KeepOrdinalOrder -and -not $AutoCreateTable) -or ($quotematch -match "'" -or $quotematch -match '"')) {
+                            if ((-not $KeepOrdinalOrder -and -not $AutoCreateTable) -or ($quotematch -match "'" -or $quotematch -match "`"")) {
                                 if ($ColumnMap) {
                                     Write-Message -Level Verbose -Message "ColumnMap was supplied. Additional auto-mapping will not be attempted."
                                 } elseif ($NoHeaderRow) {
@@ -1270,7 +1276,7 @@ WHERE c.object_id = OBJECT_ID(@tableName)
                                         $firstline = Get-Content -Path $file -TotalCount 1 -ErrorAction Stop
                                         $isFirst = $true
                                         $firstline -split "$Delimiter", 0, "SimpleMatch" | ForEach-Object {
-                                            $trimmed = $PSItem.Trim('"')
+                                            $trimmed = $PSItem.Trim("`"")
                                             # Remove UTF-8 BOM from first column if present (U+FEFF)
                                             if ($isFirst) {
                                                 $trimmed = $trimmed.TrimStart([char]0xFEFF)
@@ -1510,6 +1516,9 @@ WHERE c.object_id = OBJECT_ID(@tableName)
                                 } catch {
                                 }
                             }
+                            # Done with the connection, so the finally of the attempt does not close it again after the output,
+                            # when a command after this one may have opened it for the caller.
+                            $sqlconn = $null
 
                             try {
                                 $bulkCopy.Close()
@@ -1564,9 +1573,16 @@ WHERE c.object_id = OBJECT_ID(@tableName)
                     # connection, -WhatIf - skips the cleanup that follows the bulk copy. What it left is taken back here: an open
                     # transaction is rolled back, so that a connection of the caller does not keep it, and the connection is closed
                     # when the import opened it. After the bulk copy all of this is done already, and nothing happens.
+                    # Only a transaction that is the outermost one is rolled back: inside a transaction that the caller began
+                    # with T-SQL, a rollback would take back the work of the caller as well, so it stays as it was.
                     if ($transaction -and $transaction.Connection) {
                         try {
-                            $transaction.Rollback()
+                            $tranCountCommand = New-Object Microsoft.Data.SqlClient.SqlCommand("SELECT @@TRANCOUNT", $transaction.Connection, $transaction)
+                            if ($tranCountCommand.ExecuteScalar() -eq 1) {
+                                $transaction.Rollback()
+                            } else {
+                                Write-Message -Level Verbose -Message "The transaction of the import on $instance is inside one of the caller, so it is not rolled back"
+                            }
                         } catch {
                             Write-Message -Level Verbose -Message "Could not roll back the transaction of the import on $instance`: $PSItem"
                         }

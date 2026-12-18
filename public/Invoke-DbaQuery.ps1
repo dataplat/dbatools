@@ -460,7 +460,8 @@ function Invoke-DbaQuery {
                     # Save StatementTimeout because it might be reset on GetDatabaseConnection
                     $savedStatementTimeout = $conncontext.StatementTimeout
                     $intermediateContext = $conncontext.Copy()
-                    $databaseContext = $intermediateContext.GetDatabaseConnection($db.Name)
+                    # $false: SMO keeps no reference to the connection for the database, so it belongs to this query alone.
+                    $databaseContext = $intermediateContext.GetDatabaseConnection($db.Name, $false)
                     $conncontext = $databaseContext
                     $conncontext.StatementTimeout = $savedStatementTimeout
                 }
