@@ -658,23 +658,28 @@ Describe $CommandName -Tag IntegrationTests {
             $csPipedDatabase = $csCaller.Databases | Where-Object { $PSItem.Name -ceq $csUpperDb } | Invoke-DbaQuery -Query "SELECT DB_NAME() AS dbname" -As SingleValue
 
             # A server built from an open SqlConnection of the caller to the other database. Copy() of an open connection is an
-            # open connection of its own, so the query for a piped database must close the connections it makes. The pool may
-            # keep one of them; what must not happen is that their number grows with every query.
+            # open connection of its own, so the query for a piped database must close the connections it makes. Without
+            # pooling, a connection that nothing closed keeps its session until the garbage collector finalizes it, which a
+            # pooled one hides; the pool may still keep one session for the database. So the sessions of the program of the
+            # caller besides its own are counted after every query, with a lean query that gives the collector no reason to
+            # run, and their number must not grow.
             $csPipeProgram = "dbatoolsci_casepipe_$csRandom"
-            $splatPipeTemplate = @{
-                SqlInstance = $csInstance
-                Database    = $csLowerDb
-                ClientName  = $csPipeProgram
-            }
-            $csPipeTemplate = Connect-DbaInstance @splatPipeTemplate
-            $csPipeConnection = New-Object Microsoft.Data.SqlClient.SqlConnection -ArgumentList $csPipeTemplate.ConnectionContext.ConnectionString
+            $csPipeTemplate = Connect-DbaInstance -SqlInstance $csInstance -Database $csLowerDb
+            $csPipeBuilder = New-Object Microsoft.Data.SqlClient.SqlConnectionStringBuilder -ArgumentList $csPipeTemplate.ConnectionContext.ConnectionString
+            $csPipeBuilder["Pooling"] = $false
+            $csPipeBuilder["Application Name"] = $csPipeProgram
+            $csPipeConnection = New-Object Microsoft.Data.SqlClient.SqlConnection -ArgumentList $csPipeBuilder.ConnectionString
             $csPipeConnection.Open()
             $csPipeServer = Connect-DbaInstance -SqlInstance $csPipeConnection
+            $csPipeSpid = $csPipeServer.ConnectionContext.ExecuteScalar("SELECT @@SPID")
+            $csPipeLeftQuery = "SELECT COUNT(*) AS sessions FROM sys.dm_exec_sessions WHERE program_name = N'$csPipeProgram' AND session_id <> $csPipeSpid"
             $csPipeDatabases = @()
             $csPipeCounts = @()
             foreach ($csPipeCycle in 1..5) {
                 $csPipeDatabases += $csPipeServer.Databases | Where-Object { $PSItem.Name -ceq $csUpperDb } | Invoke-DbaQuery -Query "SELECT DB_NAME() AS dbname" -As SingleValue
-                $csPipeCounts += @(Get-DbaProcess -SqlInstance $csServer | Where-Object Program -eq $csPipeProgram).Count
+                # The session of a closed connection vanishes from the server a moment after the close.
+                Start-Sleep -Milliseconds 300
+                $csPipeCounts += $csServer.Query($csPipeLeftQuery).sessions
             }
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
@@ -717,6 +722,7 @@ Describe $CommandName -Tag IntegrationTests {
             @($csPipeDatabases | Where-Object { $PSItem -cne $csUpperDb }).Count | Should -Be 0
             # Every query has to leave the same number of sessions, not just the first and the last.
             ($csPipeCounts | Select-Object -Unique).Count | Should -Be 1
+            $csPipeCounts[-1] | Should -BeLessOrEqual 1
             $csPipeConnection.State | Should -Be "Open"
             $csPipeServer.ConnectionContext.ExecuteScalar("SELECT DB_NAME()") | Should -BeExactly $csLowerDb
         }
