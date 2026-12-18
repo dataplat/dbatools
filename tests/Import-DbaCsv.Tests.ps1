@@ -1310,6 +1310,91 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "When the import stops before the bulk copy on a connection of the caller" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A table that does not exist, without -AutoCreateTable, ends the import after it opened the connection and began
+            # its transaction. Three connections of the caller: closed, closed with -EnableException, and kept open.
+            $missingTable = "dbatoolsci_missingtable_$(Get-Random)"
+            $failedClosedCaller = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti1 -Database tempdb
+            $failedThrowCaller = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti1 -Database tempdb
+            $splatOpenCaller = @{
+                SqlInstance         = $TestConfig.InstanceMulti1
+                Database            = "tempdb"
+                NonPooledConnection = $true
+            }
+            $failedOpenCaller = Connect-DbaInstance @splatOpenCaller
+            $failedOpenCaller.ConnectionContext.Connect()
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $failedClosedStateBefore = $failedClosedCaller.ConnectionContext.SqlConnectionObject.State
+            $splatFailedClosedImport = @{
+                SqlInstance   = $failedClosedCaller
+                Database      = "tempdb"
+                Table         = $missingTable
+                Path          = $connectionCsvPath
+                WarningAction = "SilentlyContinue"
+            }
+            $failedClosedResult = Import-DbaCsv @splatFailedClosedImport
+            $failedClosedWarnings = @($WarnVar)
+            $failedClosedStateAfter = $failedClosedCaller.ConnectionContext.SqlConnectionObject.State
+
+            $splatFailedThrowImport = @{
+                SqlInstance     = $failedThrowCaller
+                Database        = "tempdb"
+                Table           = $missingTable
+                Path            = $connectionCsvPath
+                EnableException = $true
+            }
+            $failedThrowError = $null
+            try {
+                $null = Import-DbaCsv @splatFailedThrowImport
+            } catch {
+                $failedThrowError = $PSItem
+            }
+            $failedThrowStateAfter = $failedThrowCaller.ConnectionContext.SqlConnectionObject.State
+
+            $splatFailedOpenImport = @{
+                SqlInstance   = $failedOpenCaller
+                Database      = "tempdb"
+                Table         = $missingTable
+                Path          = $connectionCsvPath
+                WarningAction = "SilentlyContinue"
+            }
+            $null = Import-DbaCsv @splatFailedOpenImport
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = $failedClosedCaller, $failedThrowCaller, $failedOpenCaller | Where-Object { $null -ne $PSItem } | Disconnect-DbaInstance
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "warns that the table does not exist and imports nothing" {
+            @($failedClosedResult).Count | Should -Be 0
+            ($failedClosedWarnings -join " ") | Should -Match "does not exist and AutoCreateTable was not specified"
+        }
+
+        It "closes the connection of the caller again" {
+            $failedClosedStateBefore | Should -Be "Closed"
+            $failedClosedStateAfter | Should -Be "Closed"
+        }
+
+        It "closes the connection of the caller again when the stop throws" {
+            "$failedThrowError" | Should -Match "does not exist and AutoCreateTable was not specified"
+            $failedThrowStateAfter | Should -Be "Closed"
+        }
+
+        It "takes its transaction back from a connection the caller keeps open" {
+            $failedOpenCaller.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT") | Should -Be 0
+            $failedOpenCaller.ConnectionContext.ExecuteScalar("SELECT DB_NAME()") | Should -Be "tempdb"
+        }
+    }
+
     Context "When databases differ only in case on a case sensitive instance" -Skip:(-not $hasCaseSensitive) {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true

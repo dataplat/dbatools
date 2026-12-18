@@ -448,13 +448,22 @@ function Invoke-DbaQuery {
                 Write-Message -Level Debug -Message "The server gave no string comparer, so the database names are compared exactly: $PSItem"
                 $databaseNameComparer = [System.StringComparer]::Ordinal
             }
-            if ($databaseNameComparer.Compare($conncontext.DatabaseName, $db.Name) -ne 0) {
-                # Save StatementTimeout because it might be reset on GetDatabaseConnection
-                $savedStatementTimeout = $conncontext.StatementTimeout
-                $conncontext = $conncontext.Copy().GetDatabaseConnection($db.Name)
-                $conncontext.StatementTimeout = $savedStatementTimeout
-            }
+            # For a database other than the one of the connection of its server, the query gets connections of its own:
+            # Copy() of an open connection is an open connection on a session of its own, and GetDatabaseConnection
+            # returns yet another one for the database. Nothing but this command can close either of them, so both are
+            # closed after the query, also when it fails. Repeated queries on a server built from an open SqlConnection
+            # left one more session behind with every call.
+            $intermediateContext = $null
+            $databaseContext = $null
             try {
+                if ($databaseNameComparer.Compare($conncontext.DatabaseName, $db.Name) -ne 0) {
+                    # Save StatementTimeout because it might be reset on GetDatabaseConnection
+                    $savedStatementTimeout = $conncontext.StatementTimeout
+                    $intermediateContext = $conncontext.Copy()
+                    $databaseContext = $intermediateContext.GetDatabaseConnection($db.Name)
+                    $conncontext = $databaseContext
+                    $conncontext.StatementTimeout = $savedStatementTimeout
+                }
                 if ($File -or $SqlObject) {
                     foreach ($item in $files) {
                         if ($null -eq $item) { continue }
@@ -465,6 +474,16 @@ function Invoke-DbaQuery {
                 } else { Invoke-DbaAsync -SQLConnection $conncontext @splatInvokeDbaSqlAsync }
             } catch {
                 Stop-Function -Message "[$db] Failed during execution" -ErrorRecord $_ -Target $server -Continue
+            } finally {
+                foreach ($ownedContext in $databaseContext, $intermediateContext) {
+                    if ($ownedContext) {
+                        try {
+                            $ownedContext.Disconnect()
+                        } catch {
+                            Write-Message -Level Debug -Message "Could not close a connection of the query for [$db]: $PSItem"
+                        }
+                    }
+                }
             }
         }
         foreach ($instance in $SqlInstance) {

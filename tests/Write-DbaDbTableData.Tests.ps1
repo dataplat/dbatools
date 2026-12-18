@@ -314,6 +314,26 @@ Describe $CommandName -Tag IntegrationTests {
             $WarnVar | Should -BeNullOrEmpty
             $server.Databases[$dbName].Query("SELECT COUNT(*) AS RowTotal FROM dbo.othercase").RowTotal | Should -Be 1
         }
+
+        It "closes its connection when the table of a three-part name without -Database does not exist" {
+            # The command connects to the database of the name, finds no table and stops. The sessions are counted before and
+            # after, because the pool can keep sessions of earlier tests in the database. The session of a closed connection
+            # vanishes from the server a moment after the close. sys.sysprocesses, because sys.dm_exec_sessions has no
+            # database_id before SQL Server 2012.
+            $sessionQuery = "SELECT COUNT(*) AS sessions FROM sys.sysprocesses WHERE dbid = DB_ID(N'$dbName') AND hostprocess = $PID"
+            $sessionsBefore = $server.Query($sessionQuery).sessions
+            $splatMissingTable = @{
+                SqlInstance   = $TestConfig.InstanceSingle
+                Table         = "$dbName.dbo.dbatoolsci_missing"
+                WarningAction = "SilentlyContinue"
+            }
+            $result = [PSCustomObject]@{ Id = 1 } | Write-DbaDbTableData @splatMissingTable
+
+            @($result).Count | Should -Be 0
+            $WarnVar | Should -BeLike "*Table does not exist*"
+            Start-Sleep -Milliseconds 500
+            $server.Query($sessionQuery).sessions | Should -Be $sessionsBefore
+        }
     }
 
     BeforeDiscovery {

@@ -611,6 +611,11 @@ function Write-DbaDbTableData {
         }
 
         if ((-not $tableExists) -and (-not $AutoCreateTable)) {
+            if (-not $startedWithANonPooledConnection) {
+                # The connection was opened for this command, and after a stop here end does not close it. -WhatIf:$false
+                # because this is bookkeeping of the connection, not the work the caller asked for.
+                $null = $server | Disconnect-DbaInstance -WhatIf:$false -Confirm:$false
+            }
             Stop-Function -Message "Table does not exist and automatic creation of the table has not been selected. Specify the '-AutoCreateTable'-parameter to generate a suitable table."
             return
         }
@@ -742,6 +747,10 @@ function Write-DbaDbTableData {
             $steppablePipeline = $scriptCmd.GetSteppablePipeline()
             $steppablePipeline.Begin($true)
         } catch {
+            if (-not $startedWithANonPooledConnection) {
+                # As for a missing table above: after a stop here end does not close the connection of this command.
+                $null = $server | Disconnect-DbaInstance -WhatIf:$false -Confirm:$false
+            }
             Stop-Function -Message "Failed to initialize "
         }
         #endregion ConvertTo-DbaDataTable wrapper

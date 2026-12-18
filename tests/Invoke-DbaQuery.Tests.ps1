@@ -657,12 +657,37 @@ Describe $CommandName -Tag IntegrationTests {
             $csNamedDatabase = Invoke-DbaQuery @splatCaseQuery
             $csPipedDatabase = $csCaller.Databases | Where-Object { $PSItem.Name -ceq $csUpperDb } | Invoke-DbaQuery -Query "SELECT DB_NAME() AS dbname" -As SingleValue
 
+            # A server built from an open SqlConnection of the caller to the other database. Copy() of an open connection is an
+            # open connection of its own, so the query for a piped database must close the connections it makes. The pool may
+            # keep one of them; what must not happen is that their number grows with every query.
+            $csPipeProgram = "dbatoolsci_casepipe_$csRandom"
+            $splatPipeTemplate = @{
+                SqlInstance = $csInstance
+                Database    = $csLowerDb
+                ClientName  = $csPipeProgram
+            }
+            $csPipeTemplate = Connect-DbaInstance @splatPipeTemplate
+            $csPipeConnection = New-Object Microsoft.Data.SqlClient.SqlConnection -ArgumentList $csPipeTemplate.ConnectionContext.ConnectionString
+            $csPipeConnection.Open()
+            $csPipeServer = Connect-DbaInstance -SqlInstance $csPipeConnection
+            $csPipeDatabases = @()
+            $csPipeCounts = @()
+            foreach ($csPipeCycle in 1..5) {
+                $csPipeDatabases += $csPipeServer.Databases | Where-Object { $PSItem.Name -ceq $csUpperDb } | Invoke-DbaQuery -Query "SELECT DB_NAME() AS dbname" -As SingleValue
+                $csPipeCounts += @(Get-DbaProcess -SqlInstance $csServer | Where-Object Program -eq $csPipeProgram).Count
+            }
+
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
 
         AfterAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
+            if ($csPipeConnection) {
+                $csPipeConnection.Close()
+                $csPipeConnection.Dispose()
+            }
+            $null = $csPipeTemplate | Where-Object { $null -ne $PSItem } | Disconnect-DbaInstance
             $null = $csCaller | Where-Object { $null -ne $PSItem } | Disconnect-DbaInstance
             # Remove-DbaDatabase ends the sessions that the connection pool still keeps in the databases.
             $null = Get-DbaDatabase -SqlInstance $csServer -Database $csUpperDb, $csLowerDb, "$($csLowerDb)_tmp" | Remove-DbaDatabase
@@ -685,6 +710,15 @@ Describe $CommandName -Tag IntegrationTests {
 
         It "leaves the server object of the caller on its own database" {
             $csCaller.ConnectionContext.ExecuteScalar("SELECT DB_NAME()") | Should -BeExactly $csLowerDb
+        }
+
+        It "runs repeated queries for a piped database from an open SqlConnection without leaving sessions behind" {
+            @($csPipeDatabases).Count | Should -Be 5
+            @($csPipeDatabases | Where-Object { $PSItem -cne $csUpperDb }).Count | Should -Be 0
+            # Every query has to leave the same number of sessions, not just the first and the last.
+            ($csPipeCounts | Select-Object -Unique).Count | Should -Be 1
+            $csPipeConnection.State | Should -Be "Open"
+            $csPipeServer.ConnectionContext.ExecuteScalar("SELECT DB_NAME()") | Should -BeExactly $csLowerDb
         }
     }
 }
