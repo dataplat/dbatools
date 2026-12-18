@@ -34,6 +34,14 @@ Describe $CommandName -Tag IntegrationTests {
         $logPath = [Dataplat.Dbatools.Message.LogHost]::LoggingPath
         $logFilter = "dbatools_$($PID)_message_*.log"
 
+        # On Unix, FileShare.Read lets the append stream take another shared lock.
+        # Use an exclusive lock there so the writer really has to retry.
+        $readerShare = if ($IsLinux -or $IsMacOS) {
+            [System.IO.FileShare]::None
+        } else {
+            [System.IO.FileShare]::Read
+        }
+
         function Wait-MessageLogLine {
             param (
                 [string]$Marker
@@ -101,7 +109,7 @@ Describe $CommandName -Tag IntegrationTests {
             # A reader that shares only reading keeps every writer out of the file, like a program that reads the log while
             # the logging runspace wants to write it. Twelve seconds cover two passes of the logging runspace.
             $heldMarker = "dbatoolsci_logheld_$(Get-Random)"
-            $holder = [System.IO.File]::Open($firstMatch.Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+            $holder = [System.IO.File]::Open($firstMatch.Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $readerShare)
             try {
                 Write-Message -Level Verbose -Message $heldMarker -FunctionName $CommandName
                 Start-Sleep -Seconds 12
@@ -154,7 +162,7 @@ Describe $CommandName -Tag IntegrationTests {
             $cappedMarkers = foreach ($number in 1..20) {
                 "dbatoolsci_logcap_$($number)_$(Get-Random)"
             }
-            $holder = [System.IO.File]::Open($firstMatch.Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+            $holder = [System.IO.File]::Open($firstMatch.Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $readerShare)
             try {
                 foreach ($cappedMarker in $cappedMarkers) {
                     Write-Message -Level Verbose -Message $cappedMarker -FunctionName $CommandName
@@ -165,6 +173,7 @@ Describe $CommandName -Tag IntegrationTests {
                 $holder.Dispose()
             }
 
+            $waitingRecords | Should -BeGreaterThan 0
             $waitingRecords | Should -BeLessOrEqual 5
             # The newest messages are written once the file is free, the oldest are gone.
             Wait-MessageLogLine -Marker $cappedMarkers[-1] | Should -Not -BeNullOrEmpty
