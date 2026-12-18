@@ -116,6 +116,12 @@ try {
 } catch {
     throw "Couldn't import dbatools library | $PSItem"
 }
+
+# Import can log before configuration loads. Without a writer, queued records retain their runspaces.
+if ($env:DBATOOLS_DISABLE_LOGGING) {
+    [Dataplat.Dbatools.Message.LogHost]::MessageLogFileEnabled = $false
+    [Dataplat.Dbatools.Message.LogHost]::ErrorLogFileEnabled = $false
+}
 Write-ImportTime -Text "Imported dbatools library"
 
 Import-Command -Path "$script:PSModuleRoot/bin/typealiases.ps1"

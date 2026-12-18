@@ -213,6 +213,59 @@ if ($null -eq $asyncCacheRunspace) {
     }
 }
 
+Describe "$ModuleName disabled file logging" -Tag UnitTests {
+    BeforeAll {
+        # The queues and logging switches are shared by all runspaces in a process.
+        $probeHost = (Get-Process -Id $PID).Path
+        $manifest = Join-Path (Split-Path $PSScriptRoot -Parent) "dbatools.psd1"
+        $probe = & $probeHost -NoProfile -NonInteractive -Command {
+            param($ManifestPath)
+            $ErrorActionPreference = "Stop"
+            $env:DBATOOLS_DISABLE_LOGGING = "1"
+            Import-Module $ManifestPath
+            $log = [Dataplat.Dbatools.Message.LogHost]
+            $startupCount = $log::OutQueueLog.Count
+
+            & (Get-Module dbatools) {
+                Write-Message -Level Verbose -Message "dbatoolsci_message"
+                try {
+                    throw "dbatoolsci_error"
+                } catch {
+                    $splatMessage = @{
+                        Level       = "Verbose"
+                        Message     = "dbatoolsci_failure"
+                        ErrorRecord = $PSItem
+                    }
+                    Write-Message @splatMessage
+                }
+            }
+
+            [PSCustomObject]@{
+                StartupCount = $startupCount
+                MessageCount = $log::OutQueueLog.Count
+                ErrorCount   = $log::OutQueueError.Count
+                Messages     = $log::GetLog().Message
+                Errors       = $log::GetErrors().Message
+            }
+        } -Args $manifest
+        if ($LASTEXITCODE -ne 0) { throw "File logging probe failed" }
+    }
+
+    It "queues no messages during import" {
+        $probe.StartupCount | Should -Be 0
+    }
+
+    It "keeps messages in memory without queuing them for disk" {
+        $probe.Messages | Should -Contain "dbatoolsci_message"
+        $probe.MessageCount | Should -Be 0
+    }
+
+    It "keeps errors in memory without queuing them for disk" {
+        $probe.Errors | Should -Match "dbatoolsci_error"
+        $probe.ErrorCount | Should -Be 0
+    }
+}
+
 Describe "$ModuleName maintenance runspace" -Tag UnitTests {
     <#
     The maintenance runspace imports a second copy of dbatools a few seconds after Import-Module.
