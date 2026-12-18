@@ -1,5 +1,5 @@
 {
-    "LastUpdated": "2026-12-09T00:00:00",
+    "LastUpdated": "2026-12-14T00:00:00",
     "Data": [
         {
             "Version": "8.0.47",
@@ -2249,7 +2249,8 @@
         },
         {
             "Version": "10.0.4067",
-            "KBList": "2716434"
+            "KBList": "2716434",
+            "ReleaseDate": "2012-10-09"
         },
         {
             "CU": "CU1",
@@ -2308,7 +2309,8 @@
         },
         {
             "Version": "10.0.4371",
-            "KBList": "2716433"
+            "KBList": "2716433",
+            "ReleaseDate": "2012-10-09"
         },
         {
             "Version": "10.0.5416",
@@ -2322,7 +2324,8 @@
         },
         {
             "Version": "10.0.5512",
-            "KBList": "2716436"
+            "KBList": "2716436",
+            "ReleaseDate": "2012-10-09"
         },
         {
             "Version": "10.0.5520",
@@ -2373,7 +2376,8 @@
         },
         {
             "Version": "10.0.5826",
-            "KBList": "2716435"
+            "KBList": "2716435",
+            "ReleaseDate": "2012-10-09"
         },
         {
             "CU": "CU8",
@@ -2473,7 +2477,13 @@
         },
         {
             "Version": "10.0.6556",
-            "KBList": "4057114"
+            "KBList": "4057114",
+            "ReleaseDate": "2018-01-06"
+        },
+        {
+            "Version": "10.0.6814",
+            "KBList": "5020863",
+            "ReleaseDate": "2023-02-14"
         },
         {
             "Version": "10.50.1092",
@@ -2634,7 +2644,8 @@
         },
         {
             "Version": "10.50.2861",
-            "KBList": "2716439"
+            "KBList": "2716439",
+            "ReleaseDate": "2012-10-09"
         },
         {
             "CU": "CU9",
@@ -2793,7 +2804,13 @@
         },
         {
             "Version": "10.50.6560",
-            "KBList": "4057113"
+            "KBList": "4057113",
+            "ReleaseDate": "2018-01-06"
+        },
+        {
+            "Version": "10.50.6785",
+            "KBList": "5021112",
+            "ReleaseDate": "2023-02-14"
         },
         {
             "Version": "11.0.1103",
@@ -2819,7 +2836,8 @@
         },
         {
             "Version": "11.0.2218",
-            "KBList": "2716442"
+            "KBList": "2716442",
+            "ReleaseDate": "2012-10-09"
         },
         {
             "CU": "CU1",
@@ -2838,7 +2856,8 @@
         },
         {
             "Version": "11.0.2376",
-            "KBList": "2716441"
+            "KBList": "2716441",
+            "ReleaseDate": "2012-10-09"
         },
         {
             "CU": "CU4",
@@ -3145,7 +3164,8 @@
         },
         {
             "Version": "11.0.6260",
-            "KBList": "4057115"
+            "KBList": "4057115",
+            "ReleaseDate": "2018-01-16"
         },
         {
             "CU": "CU1",
@@ -3215,7 +3235,8 @@
         },
         {
             "Version": "11.0.7462",
-            "KBList": "4057116"
+            "KBList": "4057116",
+            "ReleaseDate": "2018-01-12"
         },
         {
             "Version": "11.0.7469",
@@ -3231,7 +3252,8 @@
         },
         {
             "Version": "11.0.7512",
-            "KBList": "5021123"
+            "KBList": "5021123",
+            "ReleaseDate": "2023-02-14"
         },
         {
             "Version": "12.0.1524",
@@ -3240,15 +3262,18 @@
         {
             "SP": "RTM",
             "Version": "12.0.2000",
-            "SupportedUntil": "2016-07-12T00:00:00"
+            "SupportedUntil": "2016-07-12T00:00:00",
+            "ReleaseDate": "2014-04-01"
         },
         {
             "Version": "12.0.2254",
-            "KBList": "2977315"
+            "KBList": "2977315",
+            "ReleaseDate": "2014-08-12"
         },
         {
             "Version": "12.0.2269",
-            "KBList": "3045324"
+            "KBList": "3045324",
+            "ReleaseDate": "2015-07-14"
         },
         {
             "Version": "12.0.2271"
@@ -3256,21 +3281,25 @@
         {
             "CU": "CU1",
             "Version": "12.0.2342",
-            "KBList": "2931693"
+            "KBList": "2931693",
+            "ReleaseDate": "2014-04-21"
         },
         {
             "CU": "CU2",
             "Version": "12.0.2370",
-            "KBList": "2967546"
+            "KBList": "2967546",
+            "ReleaseDate": "2014-06-27"
         },
         {
             "Version": "12.0.2381",
-            "KBList": "2977316"
+            "KBList": "2977316",
+            "ReleaseDate": "2014-08-12"
         },
         {
             "CU": "CU3",
             "Version": "12.0.2402",
-            "KBList": "2984923"
+            "KBList": "2984923",
+            "ReleaseDate": "2014-08-18"
         },
         {
             "Version": "12.0.2405",
@@ -3283,7 +3312,8 @@
         {
             "CU": "CU4",
             "Version": "12.0.2430",
-            "KBList": "2999197"
+            "KBList": "2999197",
+            "ReleaseDate": "2014-10-21"
         },
         {
             "Version": "12.0.2436",
@@ -3292,7 +3322,8 @@
         {
             "CU": "CU5",
             "Version": "12.0.2456",
-            "KBList": "3011055"
+            "KBList": "3011055",
+            "ReleaseDate": "2014-12-17"
         },
         {
             "Version": "12.0.2464",
@@ -3309,7 +3340,8 @@
         {
             "CU": "CU6",
             "Version": "12.0.2480",
-            "KBList": "3031047"
+            "KBList": "3031047",
+            "ReleaseDate": "2015-02-16"
         },
         {
             "Version": "12.0.2485",
@@ -3322,7 +3354,8 @@
         {
             "CU": "CU7",
             "Version": "12.0.2495",
-            "KBList": "3046038"
+            "KBList": "3046038",
+            "ReleaseDate": "2015-04-20"
         },
         {
             "Version": "12.0.2504",
@@ -3342,67 +3375,80 @@
         {
             "CU": "CU8",
             "Version": "12.0.2546",
-            "KBList": "3067836"
+            "KBList": "3067836",
+            "ReleaseDate": "2015-06-19"
         },
         {
             "Version": "12.0.2548",
-            "KBList": "3045323"
+            "KBList": "3045323",
+            "ReleaseDate": "2015-07-14"
         },
         {
             "CU": "CU9",
             "Version": "12.0.2553",
-            "KBList": "3075949"
+            "KBList": "3075949",
+            "ReleaseDate": "2015-08-17"
         },
         {
             "CU": "CU10",
             "Version": "12.0.2556",
-            "KBList": "3094220"
+            "KBList": "3094220",
+            "ReleaseDate": "2015-10-19"
         },
         {
             "CU": "CU11",
             "Version": "12.0.2560",
-            "KBList": "3106659"
+            "KBList": "3106659",
+            "ReleaseDate": "2015-12-21"
         },
         {
             "CU": "CU12",
             "Version": "12.0.2564",
-            "KBList": "3130923"
+            "KBList": "3130923",
+            "ReleaseDate": "2016-02-22"
         },
         {
             "CU": "CU13",
             "Version": "12.0.2568",
-            "KBList": "3144517"
+            "KBList": "3144517",
+            "ReleaseDate": "2016-04-18"
         },
         {
             "CU": "CU14",
             "Version": "12.0.2569",
-            "KBList": "3158271"
+            "KBList": "3158271",
+            "ReleaseDate": "2016-06-20"
         },
         {
             "SP": "SP1",
             "Version": "12.0.4100",
             "SupportedUntil": "2017-10-10T00:00:00",
-            "KBList": "3058865"
+            "KBList": "3058865",
+            "ReleaseDate": "2015-05-04"
         },
         {
             "Version": "12.0.4213",
-            "KBList": "3070446"
+            "KBList": "3070446",
+            "ReleaseDate": "2015-07-14"
         },
         {
             "Version": "12.0.4219"
         },
         {
             "Version": "12.0.4232",
-            "KBList": "3194720"
+            "KBList": "3194720",
+            "ReleaseDate": "2016-11-08"
         },
         {
             "Version": "12.0.4237",
-            "KBList": "4019091"
+            "KBList": "4019091",
+            "ReleaseDate": "2017-08-08"
         },
         {
             "CU": "CU1",
             "Version": "12.0.4416",
-            "KBList": "3067839"
+            "KBList": "3067839",
+            "ReleaseDate": "2015-06-19"
         },
         {
             "Version": "12.0.4419",
@@ -3411,12 +3457,14 @@
         {
             "CU": "CU2",
             "Version": "12.0.4422",
-            "KBList": "3075950"
+            "KBList": "3075950",
+            "ReleaseDate": "2015-08-17"
         },
         {
             "CU": "CU3",
             "Version": "12.0.4427",
-            "KBList": "3094221"
+            "KBList": "3094221",
+            "ReleaseDate": "2015-10-19"
         },
         {
             "Version": "12.0.4432",
@@ -3432,7 +3480,8 @@
         {
             "CU": "CU4",
             "Version": "12.0.4436",
-            "KBList": "3106660"
+            "KBList": "3106660",
+            "ReleaseDate": "2015-12-21"
         },
         {
             "Version": "12.0.4437",
@@ -3441,21 +3490,25 @@
         {
             "CU": "CU5",
             "Version": "12.0.4439",
-            "KBList": "3130926"
+            "KBList": "3130926",
+            "ReleaseDate": "2016-02-22"
         },
         {
             "Version": "12.0.4449",
-            "KBList": "3144524"
+            "KBList": "3144524",
+            "ReleaseDate": "2016-04-18"
         },
         {
             "CU": "CU6",
             "Version": "12.0.4457",
-            "KBList": "3167392"
+            "KBList": "3167392",
+            "ReleaseDate": "2016-05-30"
         },
         {
             "CU": "CU7",
             "Version": "12.0.4459",
-            "KBList": "3162659"
+            "KBList": "3162659",
+            "ReleaseDate": "2016-06-20"
         },
         {
             "Version": "12.0.4463",
@@ -3464,31 +3517,37 @@
         {
             "CU": "CU8",
             "Version": "12.0.4468",
-            "KBList": "917606"
+            "KBList": "3174038",
+            "ReleaseDate": "2016-08-15"
         },
         {
             "CU": "CU9",
             "Version": "12.0.4474",
-            "KBList": "3186964"
+            "KBList": "3186964",
+            "ReleaseDate": "2016-10-17"
         },
         {
             "Version": "12.0.4487",
-            "KBList": "3194722"
+            "KBList": "3194722",
+            "ReleaseDate": "2016-11-08"
         },
         {
             "CU": "CU10",
             "Version": "12.0.4491",
-            "KBList": "3204399"
+            "KBList": "3204399",
+            "ReleaseDate": "2016-12-19"
         },
         {
             "Version": "12.0.4502",
             "CU": "CU11",
-            "KBList": "4010392"
+            "KBList": "4010392",
+            "ReleaseDate": "2017-02-21"
         },
         {
             "Version": "12.0.4511",
             "CU": "CU12",
-            "KBList": "4017793"
+            "KBList": "4017793",
+            "ReleaseDate": "2017-04-17"
         },
         {
             "Version": "12.0.4522",
@@ -3496,58 +3555,70 @@
             "KBList": [
                 "4019099",
                 "4032542"
-            ]
+            ],
+            "ReleaseDate": "2017-08-08"
         },
         {
             "SP": "SP2",
             "Version": "12.0.5000",
             "SupportedUntil": "2020-01-14T00:00:00",
-            "KBList": "3171021"
+            "KBList": "3171021",
+            "ReleaseDate": "2016-07-11"
         },
         {
             "Version": "12.0.5203",
-            "KBList": "3194714"
+            "KBList": "3194714",
+            "ReleaseDate": "2016-11-08"
         },
         {
             "Version": "12.0.5207",
-            "KBList": "4019093"
+            "KBList": "4019093",
+            "ReleaseDate": "2017-08-08"
         },
         {
             "Version": "12.0.5214",
-            "KBList": "4057120"
+            "KBList": "4057120",
+            "ReleaseDate": "2018-01-16"
         },
         {
             "Version": "12.0.5223",
-            "KBList": "4505217"
+            "KBList": "4505217",
+            "ReleaseDate": "2019-07-09"
         },
         {
             "CU": "CU1",
             "Version": "12.0.5511",
-            "KBList": "3178925"
+            "KBList": "3178925",
+            "ReleaseDate": "2016-08-25"
         },
         {
             "CU": "CU2",
             "Version": "12.0.5522",
-            "KBList": "3188778"
+            "KBList": "3188778",
+            "ReleaseDate": "2016-10-17"
         },
         {
             "Version": "12.0.5532",
-            "KBList": "3194718"
+            "KBList": "3194718",
+            "ReleaseDate": "2016-11-08"
         },
         {
             "CU": "CU3",
             "Version": "12.0.5538",
-            "KBList": "3204388"
+            "KBList": "3204388",
+            "ReleaseDate": "2016-12-19"
         },
         {
             "CU": "CU4",
             "Version": "12.0.5540",
-            "KBList": "4010394"
+            "KBList": "4010394",
+            "ReleaseDate": "2017-02-21"
         },
         {
             "CU": "CU5",
             "Version": "12.0.5546",
-            "KBList": "4013098"
+            "KBList": "4013098",
+            "ReleaseDate": "2017-04-17"
         },
         {
             "Version": "12.0.5553",
@@ -3555,145 +3626,176 @@
             "KBList": [
                 "4019094",
                 "4036996"
-            ]
+            ],
+            "ReleaseDate": "2017-07-17"
         },
         {
             "CU": "CU7",
             "Version": "12.0.5556",
-            "KBList": "4032541"
+            "KBList": "4032541",
+            "ReleaseDate": "2017-08-28"
         },
         {
             "CU": "CU8",
             "Version": "12.0.5557",
-            "KBList": "4037356"
+            "KBList": "4037356",
+            "ReleaseDate": "2017-10-16"
         },
         {
             "CU": "CU9",
             "Version": "12.0.5563",
-            "KBList": "4055557"
+            "KBList": "4055557",
+            "ReleaseDate": "2017-12-18"
         },
         {
             "CU": "CU10",
             "Version": "12.0.5571",
-            "KBList": "4052725"
+            "KBList": "4052725",
+            "ReleaseDate": "2018-01-16"
         },
         {
             "CU": "CU11",
             "Version": "12.0.5579",
-            "KBList": "4077063"
+            "KBList": "4077063",
+            "ReleaseDate": "2018-03-19"
         },
         {
             "CU": "CU12",
             "Version": "12.0.5589",
-            "KBList": "4130489"
+            "KBList": "4130489",
+            "ReleaseDate": "2018-06-18"
         },
         {
             "CU": "CU13",
             "Version": "12.0.5590",
-            "KBList": "4456287"
+            "KBList": "4456287",
+            "ReleaseDate": "2018-08-27"
         },
         {
             "CU": "CU14",
             "Version": "12.0.5600",
-            "KBList": "4459860"
+            "KBList": "4459860",
+            "ReleaseDate": "2018-10-15"
         },
         {
             "CU": "CU15",
             "Version": "12.0.5605",
-            "KBList": "4469137"
+            "KBList": "4469137",
+            "ReleaseDate": "2018-12-12"
         },
         {
             "CU": "CU16",
             "Version": "12.0.5626",
-            "KBList": "4482967"
+            "KBList": "4482967",
+            "ReleaseDate": "2019-02-19"
         },
         {
             "CU": "CU17",
             "Version": "12.0.5632",
-            "KBList": "4491540"
+            "KBList": "4491540",
+            "ReleaseDate": "2019-04-16"
         },
         {
             "Version": "12.0.5659",
-            "KBList": "4505419"
+            "KBList": "4505419",
+            "ReleaseDate": "2019-07-09"
         },
         {
             "CU": "CU18",
             "Version": "12.0.5687",
-            "KBList": "4500180"
+            "KBList": "4500180",
+            "ReleaseDate": "2019-07-29"
         },
         {
             "SP": "SP3",
             "Version": "12.0.6024",
             "SupportedUntil": "2024-07-09T00:00:00",
-            "KBList": "4022619"
+            "KBList": "4022619",
+            "ReleaseDate": "2018-10-30"
         },
         {
             "Version": "12.0.6108",
-            "KBList": "4505218"
+            "KBList": "4505218",
+            "ReleaseDate": "2019-07-09"
         },
         {
             "Version": "12.0.6118",
-            "KBList": "4532095"
+            "KBList": "4532095",
+            "ReleaseDate": "2020-02-11"
         },
         {
             "Version": "12.0.6164",
-            "KBList": "4583463"
+            "KBList": "4583463",
+            "ReleaseDate": "2021-01-12"
         },
         {
             "Version": "12.0.6169",
-            "KBList": "5014165"
+            "KBList": "5014165",
+            "ReleaseDate": "2022-06-14"
         },
         {
             "Version": "12.0.6174",
-            "KBList": "5021037"
+            "KBList": "5021037",
+            "ReleaseDate": "2023-02-14"
         },
         {
             "Version": "12.0.6179",
-            "KBList": "5029184"
+            "KBList": "5029184",
+            "ReleaseDate": "2023-10-10"
         },
         {
             "CU": "CU1",
             "Version": "12.0.6205",
-            "KBList": "4470220"
+            "KBList": "4470220",
+            "ReleaseDate": "2018-12-12"
         },
         {
             "CU": "CU2",
             "Version": "12.0.6214",
-            "KBList": "4482960"
+            "KBList": "4482960",
+            "ReleaseDate": "2019-02-19"
         },
         {
             "CU": "CU3",
             "Version": "12.0.6259",
-            "KBList": "4491539"
+            "KBList": "4491539",
+            "ReleaseDate": "2019-04-16"
         },
         {
             "Version": "12.0.6293",
-            "KBList": "4505422"
+            "KBList": "4505422",
+            "ReleaseDate": "2019-07-09"
         },
         {
             "CU": "CU4",
             "Version": "12.0.6329",
-            "KBList": "4500181"
+            "KBList": "4500181",
+            "ReleaseDate": "2019-07-29"
         },
         {
             "Version": "12.0.6372",
-            "KBList": "4535288"
+            "KBList": "4535288",
+            "ReleaseDate": "2020-02-11"
         },
         {
             "Version": "12.0.6433",
-            "KBList": "4583462"
+            "KBList": "4583462",
+            "ReleaseDate": "2021-01-12"
         },
         {
             "Version": "12.0.6439",
-            "KBList": "5014164"
+            "KBList": "5014164",
+            "ReleaseDate": "2022-06-14"
         },
         {
             "Version": "12.0.6444",
-            "KBList": "5021045"
+            "KBList": "5021045",
+            "ReleaseDate": "2023-02-14"
         },
         {
             "Version": "12.0.6449",
-            "KBList": "5029185"
+            "KBList": "5029185",
+            "ReleaseDate": "2023-10-10"
         },
         {
             "Version": "13.0.200",
@@ -3749,11 +3851,13 @@
         },
         {
             "Version": "13.0.1722",
-            "KBList": "3194716"
+            "KBList": "3194716",
+            "ReleaseDate": "2016-11-08"
         },
         {
             "Version": "13.0.1728",
-            "KBList": "3210111"
+            "KBList": "3210111",
+            "ReleaseDate": "2016-12-16"
         },
         {
             "Version": "13.0.1742",
@@ -3761,17 +3865,20 @@
         },
         {
             "Version": "13.0.1745",
-            "KBList": "4058560"
+            "KBList": "4058560",
+            "ReleaseDate": "2018-01-06"
         },
         {
             "CU": "CU1",
             "Version": "13.0.2149",
-            "KBList": "3164674"
+            "KBList": "3164674",
+            "ReleaseDate": "2016-07-25"
         },
         {
             "CU": "CU2",
             "Version": "13.0.2164",
-            "KBList": "3182270"
+            "KBList": "3182270",
+            "ReleaseDate": "2016-09-22"
         },
         {
             "Version": "13.0.2169",
@@ -3787,7 +3894,8 @@
             "KBList": [
                 "3205413",
                 "3194717"
-            ]
+            ],
+            "ReleaseDate": "2016-11-16"
         },
         {
             "Version": "13.0.2190",
@@ -3796,17 +3904,20 @@
         {
             "CU": "CU4",
             "Version": "13.0.2193",
-            "KBList": "3205052"
+            "KBList": "3205052",
+            "ReleaseDate": "2017-01-18"
         },
         {
             "CU": "CU5",
             "Version": "13.0.2197",
-            "KBList": "4013105"
+            "KBList": "4013105",
+            "ReleaseDate": "2017-03-20"
         },
         {
             "CU": "CU6",
             "Version": "13.0.2204",
-            "KBList": "4019914"
+            "KBList": "4019914",
+            "ReleaseDate": "2017-05-15"
         },
         {
             "Version": "13.0.2210",
@@ -3814,27 +3925,32 @@
             "KBList": [
                 "4024304",
                 "4019086"
-            ]
+            ],
+            "ReleaseDate": "2017-08-08"
         },
         {
             "CU": "CU8",
             "Version": "13.0.2213",
-            "KBList": "4040713"
+            "KBList": "4040713",
+            "ReleaseDate": "2017-09-18"
         },
         {
             "CU": "CU9",
             "Version": "13.0.2216",
-            "KBList": "4037357"
+            "KBList": "4037357",
+            "ReleaseDate": "2017-11-20"
         },
         {
             "Version": "13.0.2218",
-            "KBList": "4058559"
+            "KBList": "4058559",
+            "ReleaseDate": "2018-01-06"
         },
         {
             "SP": "SP1",
             "Version": "13.0.4001",
             "SupportedUntil": "2019-07-09T00:00:00",
-            "KBList": "3182545"
+            "KBList": "3182545",
+            "ReleaseDate": "2016-11-16"
         },
         {
             "Version": "13.0.4199",
@@ -3842,38 +3958,46 @@
         },
         {
             "Version": "13.0.4202",
-            "KBList": "3210089"
+            "KBList": "3210089",
+            "ReleaseDate": "2016-12-16"
         },
         {
             "Version": "13.0.4206",
-            "KBList": "4019089"
+            "KBList": "4019089",
+            "ReleaseDate": "2017-08-08"
         },
         {
             "Version": "13.0.4210",
-            "KBList": "4057118"
+            "KBList": "4057118",
+            "ReleaseDate": "2018-01-03"
         },
         {
             "Version": "13.0.4224",
-            "KBList": "4458842"
+            "KBList": "4458842",
+            "ReleaseDate": "2018-08-22"
         },
         {
             "Version": "13.0.4259",
-            "KBList": "4505219"
+            "KBList": "4505219",
+            "ReleaseDate": "2019-07-09"
         },
         {
             "CU": "CU1",
             "Version": "13.0.4411",
-            "KBList": "3208177"
+            "KBList": "3208177",
+            "ReleaseDate": "2017-01-18"
         },
         {
             "CU": "CU2",
             "Version": "13.0.4422",
-            "KBList": "4013106"
+            "KBList": "4013106",
+            "ReleaseDate": "2017-03-20"
         },
         {
             "CU": "CU3",
             "Version": "13.0.4435",
-            "KBList": "4019916"
+            "KBList": "4019916",
+            "ReleaseDate": "2017-05-15"
         },
         {
             "Version": "13.0.4446",
@@ -3881,66 +4005,79 @@
             "KBList": [
                 "4024305",
                 "4019095"
-            ]
+            ],
+            "ReleaseDate": "2017-08-08"
         },
         {
             "CU": "CU5",
             "Version": "13.0.4451",
-            "KBList": "4040714"
+            "KBList": "4040714",
+            "ReleaseDate": "2017-09-18"
         },
         {
             "CU": "CU6",
             "Version": "13.0.4457",
-            "KBList": "4037354"
+            "KBList": "4037354",
+            "ReleaseDate": "2017-11-21"
         },
         {
             "CU": "CU7",
             "Version": "13.0.4466",
-            "KBList": "4057119"
+            "KBList": "4057119",
+            "ReleaseDate": "2018-01-04"
         },
         {
             "CU": "CU8",
             "Version": "13.0.4474",
-            "KBList": "4077064"
+            "KBList": "4077064",
+            "ReleaseDate": "2018-03-19"
         },
         {
             "CU": "CU9",
             "Version": "13.0.4502",
-            "KBList": "4100997"
+            "KBList": "4100997",
+            "ReleaseDate": "2018-05-30"
         },
         {
             "CU": "CU10",
             "Version": "13.0.4514",
-            "KBList": "4341569"
+            "KBList": "4341569",
+            "ReleaseDate": "2018-07-16"
         },
         {
             "Version": "13.0.4522",
-            "KBList": "4293808"
+            "KBList": "4293808",
+            "ReleaseDate": "2018-08-14"
         },
         {
             "CU": "CU11",
             "Version": "13.0.4528",
-            "KBList": "4459676"
+            "KBList": "4459676",
+            "ReleaseDate": "2018-09-17"
         },
         {
             "CU": "CU12",
             "Version": "13.0.4541",
-            "KBList": "4464343"
+            "KBList": "4464343",
+            "ReleaseDate": "2018-11-13"
         },
         {
             "CU": "CU13",
             "Version": "13.0.4550",
-            "KBList": "4475775"
+            "KBList": "4475775",
+            "ReleaseDate": "2019-01-23"
         },
         {
             "CU": "CU14",
             "Version": "13.0.4560",
-            "KBList": "4488535"
+            "KBList": "4488535",
+            "ReleaseDate": "2019-03-19"
         },
         {
             "CU": "CU15",
             "Version": "13.0.4574",
-            "KBList": "4495257"
+            "KBList": "4495257",
+            "ReleaseDate": "2019-05-16"
         },
         {
             "Version": "13.0.4577",
@@ -3948,43 +4085,52 @@
         },
         {
             "Version": "13.0.4604",
-            "KBList": "4505221"
+            "KBList": "4505221",
+            "ReleaseDate": "2019-07-09"
         },
         {
             "SP": "SP2",
             "Version": "13.0.5026",
             "SupportedUntil": "2026-07-14T00:00:00",
-            "KBList": "4052908"
+            "KBList": "4052908",
+            "ReleaseDate": "2018-04-24"
         },
         {
             "Version": "13.0.5081",
-            "KBList": "4293802"
+            "KBList": "4293802",
+            "ReleaseDate": "2018-08-04"
         },
         {
             "Version": "13.0.5101",
-            "KBList": "4505220"
+            "KBList": "4505220",
+            "ReleaseDate": "2019-07-09"
         },
         {
             "Version": "13.0.5102",
-            "KBList": "4532097"
+            "KBList": "4532097",
+            "ReleaseDate": "2020-02-11"
         },
         {
             "Version": "13.0.5103",
-            "KBList": "4583460"
+            "KBList": "4583460",
+            "ReleaseDate": "2021-01-12"
         },
         {
             "Version": "13.0.5108",
-            "KBList": "5014365"
+            "KBList": "5014365",
+            "ReleaseDate": "2022-06-14"
         },
         {
             "CU": "CU1",
             "Version": "13.0.5149",
-            "KBList": "4135048"
+            "KBList": "4135048",
+            "ReleaseDate": "2018-05-30"
         },
         {
             "CU": "CU2",
             "Version": "13.0.5153",
-            "KBList": "4340355"
+            "KBList": "4340355",
+            "ReleaseDate": "2018-07-16"
         },
         {
             "Version": "13.0.5161",
@@ -3992,22 +4138,26 @@
         },
         {
             "Version": "13.0.5201",
-            "KBList": "4458621"
+            "KBList": "4458621",
+            "ReleaseDate": "2018-08-21"
         },
         {
             "CU": "CU3",
             "Version": "13.0.5216",
-            "KBList": "4458871"
+            "KBList": "4458871",
+            "ReleaseDate": "2018-09-20"
         },
         {
             "CU": "CU4",
             "Version": "13.0.5233",
-            "KBList": "4464106"
+            "KBList": "4464106",
+            "ReleaseDate": "2018-11-13"
         },
         {
             "CU": "CU5",
             "Version": "13.0.5264",
-            "KBList": "4475776"
+            "KBList": "4475776",
+            "ReleaseDate": "2019-01-23"
         },
         {
             "Version": "13.0.5270",
@@ -4016,12 +4166,14 @@
         {
             "CU": "CU6",
             "Version": "13.0.5292",
-            "KBList": "4488536"
+            "KBList": "4488536",
+            "ReleaseDate": "2019-03-19"
         },
         {
             "CU": "CU7",
             "Version": "13.0.5337",
-            "KBList": "4495256"
+            "KBList": "4495256",
+            "ReleaseDate": "2019-05-22"
         },
         {
             "Version": "13.0.5343",
@@ -4029,7 +4181,8 @@
         },
         {
             "Version": "13.0.5366",
-            "KBList": "4505222"
+            "KBList": "4505222",
+            "ReleaseDate": "2019-07-09"
         },
         {
             "Version": "13.0.5382",
@@ -4038,7 +4191,8 @@
         {
             "CU": "CU8",
             "Version": "13.0.5426",
-            "KBList": "4505830"
+            "KBList": "4505830",
+            "ReleaseDate": "2019-07-31"
         },
         {
             "CU": "CU9",
@@ -4049,60 +4203,72 @@
         {
             "CU": "CU10",
             "Version": "13.0.5492",
-            "KBList": "4524334"
+            "KBList": "4524334",
+            "ReleaseDate": "2019-10-08"
         },
         {
             "CU": "CU11",
             "Version": "13.0.5598",
-            "KBList": "4527378"
+            "KBList": "4527378",
+            "ReleaseDate": "2019-12-09"
         },
         {
             "Version": "13.0.5622",
-            "KBList": "4535706"
+            "KBList": "4535706",
+            "ReleaseDate": "2020-02-11"
         },
         {
             "CU": "CU12",
             "Version": "13.0.5698",
-            "KBList": "4536648"
+            "KBList": "4536648",
+            "ReleaseDate": "2020-02-24"
         },
         {
             "CU": "CU13",
             "Version": "13.0.5820",
-            "KBList": "4549825"
+            "KBList": "4549825",
+            "ReleaseDate": "2020-05-28"
         },
         {
             "CU": "CU14",
             "Version": "13.0.5830",
-            "KBList": "4564903"
+            "KBList": "4564903",
+            "ReleaseDate": "2020-08-06"
         },
         {
             "CU": "CU15",
             "Version": "13.0.5850",
-            "KBList": "4577775"
+            "KBList": "4577775",
+            "ReleaseDate": "2020-09-28"
         },
         {
             "Version": "13.0.5865",
-            "KBList": "4583461"
+            "KBList": "4583461",
+            "ReleaseDate": "2021-01-12"
         },
         {
             "CU": "CU16",
             "Version": "13.0.5882",
-            "KBList": "5000645"
+            "KBList": "5000645",
+            "ReleaseDate": "2021-02-11"
         },
         {
             "CU": "CU17",
             "Version": "13.0.5888",
-            "KBList": "5001092"
+            "KBList": "5001092",
+            "ReleaseDate": "2021-03-29"
         },
         {
             "Version": "13.0.5893",
-            "KBList": "5014351"
+            "KBList": "5014351",
+            "ReleaseDate": "2022-06-14"
         },
         {
             "SP": "SP3",
             "Version": "13.0.6300",
             "SupportedUntil": "2026-07-14T00:00:00",
-            "KBList": "5003279"
+            "KBList": "5003279",
+            "ReleaseDate": "2021-09-15"
         },
         {
             "Version": "13.0.6404",
@@ -4110,51 +4276,63 @@
         },
         {
             "Version": "13.0.6419",
-            "KBList": "5014355"
+            "KBList": "5014355",
+            "ReleaseDate": "2022-06-14"
         },
         {
             "Version": "13.0.6430",
-            "KBList": "5021129"
+            "KBList": "5021129",
+            "ReleaseDate": "2023-02-14"
         },
         {
             "Version": "13.0.6435",
-            "KBList": "5029186"
+            "KBList": "5029186",
+            "ReleaseDate": "2023-10-10"
         },
         {
             "Version": "13.0.6441",
-            "KBList": "5040946"
+            "KBList": "5040946",
+            "ReleaseDate": "2024-07-09"
         },
         {
             "Version": "13.0.6445",
-            "KBList": "5042207"
+            "KBList": "5042207",
+            "ReleaseDate": "2024-09-10"
         },
         {
             "Version": "13.0.6450",
-            "KBList": "5046063"
+            "KBList": "5046063",
+            "ReleaseDate": "2024-10-08"
         },
         {
             "Version": "13.0.6455",
-            "KBList": "5046855"
+            "KBList": "5046855",
+            "ReleaseDate": "2024-11-12"
         },
         {
             "Version": "13.0.6460",
-            "KBList": "5058718"
+            "KBList": "5058718",
+            "ReleaseDate": "2025-07-08"
         },
         {
             "Version": "13.0.6465",
-            "KBList": "5063762"
+            "KBList": "5063762",
+            "ReleaseDate": "2025-08-12"
         },
         {
             "Version": "13.0.6470",
-            "KBList": "5065226"
+            "KBList": "5065226",
+            "ReleaseDate": "2025-09-09"
         },
         {
             "Version": "13.0.6475",
-            "KBList": "5068401"
+            "KBList": "5068401",
+            "ReleaseDate": "2025-11-11"
         },
         {
             "Version": "13.0.6480",
-            "KBList": "5077474"
+            "KBList": "5077474",
+            "ReleaseDate": "2026-03-10"
         },
         {
             "Version": "13.0.6485",
@@ -4173,55 +4351,68 @@
         },
         {
             "Version": "13.0.7000",
-            "KBList": "5014242"
+            "KBList": "5014242",
+            "ReleaseDate": "2022-05-19"
         },
         {
             "Version": "13.0.7016",
-            "KBList": "5015371"
+            "KBList": "5015371",
+            "ReleaseDate": "2022-06-14"
         },
         {
             "Version": "13.0.7024",
-            "KBList": "5021128"
+            "KBList": "5021128",
+            "ReleaseDate": "2023-02-14"
         },
         {
             "Version": "13.0.7029",
-            "KBList": "5029187"
+            "KBList": "5029187",
+            "ReleaseDate": "2023-10-10"
         },
         {
             "Version": "13.0.7037",
-            "KBList": "5040944"
+            "KBList": "5040944",
+            "ReleaseDate": "2024-07-09"
         },
         {
             "Version": "13.0.7040",
-            "KBList": "5042209"
+            "KBList": "5042209",
+            "ReleaseDate": "2024-09-10"
         },
         {
             "Version": "13.0.7045",
-            "KBList": "5046062"
+            "KBList": "5046062",
+            "ReleaseDate": "2024-10-08"
         },
         {
             "Version": "13.0.7050",
-            "KBList": "5046856"
+            "KBList": "5046856",
+            "ReleaseDate": "2024-11-12"
         },
         {
             "Version": "13.0.7055",
-            "KBList": "5058717"
+            "KBList": "5058717",
+            "ReleaseDate": "2025-07-08"
         },
         {
             "Version": "13.0.7060",
-            "KBList": "5063761"
+            "KBList": "5063761",
+            "ReleaseDate": "2025-08-12"
         },
         {
             "Version": "13.0.7065",
-            "KBList": "5065227"
+            "KBList": "5065227",
+            "ReleaseDate": "2025-09-09"
         },
         {
             "Version": "13.0.7070",
-            "KBList": "5068400"
+            "KBList": "5068400",
+            "ReleaseDate": "2025-11-11"
         },
         {
             "Version": "13.0.7075",
-            "KBList": "5077473"
+            "KBList": "5077473",
+            "ReleaseDate": "2026-03-10"
         },
         {
             "Version": "13.0.7080",
