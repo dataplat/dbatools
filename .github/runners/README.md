@@ -43,13 +43,15 @@ sponsorship dispatch uses that fleet immediately.
 The shared `ci-azure-fleet.yml` job reuses a successful decision for up to
 35 minutes for the partner and 75 minutes for MSDN or sponsorship. When
 a fresh decision is needed, it requests `ci-azure-environment.yml` on
-`development`. There is no timer for that workflow. Nearby builds queue
-their lookups and can reuse the result. A running check is allowed about
-four minutes to finish. Failed lookups and timeouts use sponsorship.
+`development`. A timer also runs that workflow at 7 and 37 minutes past
+each hour. Nearby builds queue their lookups and can reuse the result. A
+running check is allowed about four minutes to finish. Failed lookups and
+timeouts use sponsorship.
 
 Only the separate chooser uses Azure credentials for the spending check.
 The hosted lookup job can dispatch it without checking out PR code. Fork
-PRs can read a fresh decision and use sponsorship when one is unavailable.
+PRs cannot request a check. They read the timer's decision and use
+sponsorship only when none is fresh.
 The self-hosted test jobs keep read-only access. The Azure controller's
 five-minute safety timer and hourly cleanup still run independently.
 
