@@ -1,5 +1,8 @@
 name: Choose the Azure runner fleet
 on:
+  # Fork PRs cannot request a check, so keep a recent decision for them.
+  schedule:
+    - cron: "7,37 * * * *"
   workflow_dispatch:
 
 permissions:

@@ -12,7 +12,8 @@ def workflow(name):
     return yaml.safe_load(Path(".github/workflows", name + ".yml").read_text())
 
 chooser = workflow("ci-azure-environment")
-assert set(chooser[True]) == {"workflow_dispatch"}
+assert set(chooser[True]) == {"schedule", "workflow_dispatch"}
+assert chooser[True]["schedule"] == [{"cron": "7,37 * * * *"}]
 decide = chooser["jobs"]["decide"]
 assert decide["outputs"]["estimate-expires-at"] == "${{ steps.choose.outputs.estimate-expires-at }}"
 [publish] = chooser["jobs"]["publish"]["steps"]
