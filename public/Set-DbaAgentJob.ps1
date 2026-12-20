@@ -446,9 +446,23 @@ function Set-DbaAgentJob {
 
             if ($OwnerLogin) {
                 # Check if the login name is present on the instance
-                if ($server.Logins.Name -contains $OwnerLogin) {
+                # As the server compares the names: on a case sensitive server dbatoolsci_Ops and dbatoolsci_ops are two
+                # logins, and -contains let a name in another case pass, so that Alter failed with an error of the server.
+                try {
+                    $loginComparer = $server.GetStringComparer()
+                } catch {
+                    Stop-Function -Message "Could not get the string comparer of $($server.DomainInstanceName) to match the name of the login" -ErrorRecord $_ -Target $currentjob -Continue
+                }
+                $splatOwnerLogin = @{
+                    Property = "Name"
+                    Eq       = $true
+                    Value    = $OwnerLogin
+                    Comparer = $loginComparer
+                }
+                $ownerLoginObject = $server.Logins | Compare-DbaCollationSensitiveObject @splatOwnerLogin
+                if ($ownerLoginObject) {
                     Write-Message -Message "Setting job owner login name to $OwnerLogin" -Level Verbose
-                    $currentjob.OwnerLoginName = $OwnerLogin
+                    $currentjob.OwnerLoginName = $ownerLoginObject.Name
                 } else {
                     Stop-Function -Message "The given owner log in name $OwnerLogin does not exist on instance $instance" -Target $instance -Continue
                 }
