@@ -20,9 +20,11 @@ function Stop-DbaProcess {
 
     .PARAMETER Spid
         Targets specific session IDs (SPIDs) for termination. Use this when you know the exact process ID causing problems, typically identified from blocking reports or activity monitors. You can specify multiple SPIDs to kill several problem sessions at once.
+        The sessions that these SPIDs block are not killed, unless another filter selects them. Get-DbaProcess -Spid lists them as well.
 
     .PARAMETER Login
         Terminates all active sessions for specified login names. Use this to disconnect all connections from a specific user account, such as when removing user access or troubleshooting login-specific issues. Supports multiple logins and accepts both Windows (DOMAIN\user) and SQL logins.
+        The names are compared as the server compares them, so on a case sensitive server only the sessions of the login of the exact name are killed.
 
     .PARAMETER Hostname
         Kills all sessions originating from specified client computer names. Useful when a problematic application server or workstation is creating excessive connections or when you need to force disconnect all sessions from a specific machine. Accepts multiple hostnames including both short names and FQDNs.
@@ -32,12 +34,15 @@ function Stop-DbaProcess {
 
     .PARAMETER Database
         Kills all active sessions connected to specified databases. Useful when you need to perform exclusive database operations like restores, schema changes, or when preparing for database maintenance. This will disconnect all users currently connected to the targeted databases.
+        The names are compared as the server compares them, so on a case sensitive server only the sessions in the database of the exact name are killed.
 
     .PARAMETER ExcludeSpid
-        Protects specific session IDs from termination even if they match other filter criteria. Use this to preserve important connections like monitoring tools or critical application sessions when killing processes by login, hostname, or database. This exclusion is applied last, overriding all other matching filters.
+        Protects specific session IDs from termination even if they match other filter criteria. Use this to preserve important connections like monitoring tools or critical application sessions when killing processes by login, hostname, or database. This exclusion is applied last, overriding all other matching filters, and it also protects the sessions passed through the pipeline.
+        Given without another filter, every other user session is killed, as without any filter. Given empty and without another filter, no session is killed.
 
     .PARAMETER InputObject
         Accepts process objects from Get-DbaProcess through the pipeline. Use this approach to first identify and review problematic sessions before terminating them, providing better control and verification of which processes will be killed.
+        -Spid, -Login, -Hostname, -Program and -Database cannot filter these sessions, and no session is killed when one of them is given. -ExcludeSpid protects them.
 
     .PARAMETER WhatIf
         If this switch is enabled, no actions are performed but informational messages will be displayed that explain what would happen if the command were to run.
@@ -127,11 +132,47 @@ function Stop-DbaProcess {
     process {
         if (Test-FunctionInterrupt) { return }
 
+        # These filters select the sessions of -SqlInstance. For sessions passed through the pipeline they were ignored, so
+        # every piped session was killed, whatever they named. Stop-Function sets the interrupt flag, so the check above
+        # ends the command for the sessions that follow, with one warning.
+        if ($InputObject -and (Test-Bound -ParameterName "Spid", "Login", "Hostname", "Program", "Database")) {
+            Stop-Function -Message "-Spid, -Login, -Hostname, -Program and -Database select the sessions of -SqlInstance and cannot filter the sessions passed through the pipeline, so no session is killed. Filter the sessions before the pipeline instead, with Get-DbaProcess or Where-Object." -Target $InputObject
+            return
+        }
+
         if (-not $InputObject) {
+            # -ExcludeSpid alone kills every other user session. Empty, as from a lookup of the sessions to protect that found
+            # none, it would kill every user session.
+            $excludesNoSession = $null -eq $ExcludeSpid -or $ExcludeSpid.Count -eq 0
+            if ((Test-Bound -ParameterName "ExcludeSpid") -and $excludesNoSession -and (Test-Bound -Not -ParameterName "Spid", "Login", "Hostname", "Program", "Database")) {
+                Stop-Function -Message "-ExcludeSpid names no session, and without another filter every user session would be killed, so no session is killed." -Target $SqlInstance
+                return
+            }
+
             $bound = $PSBoundParameters
             $null = $bound.Remove("WhatIf")
             $null = $bound.Remove("Confirm")
             $InputObject = Get-DbaProcess @bound
+
+            # Get-DbaProcess -Spid also returns the sessions that the named ones block. Killing them does not resolve
+            # the blocking, it ends the work they were waiting to do. So of the sessions -Spid adds, only the named ones
+            # are killed, and a blocked session only when one of the other filters selects it as well. Every session is
+            # taken from the enumeration that selected it, so none is matched by a spid that another session may have
+            # taken over between the two.
+            if ($Spid) {
+                $namedSessions = @($InputObject | Where-Object Spid -in $Spid)
+                $sessionsOfOtherFilters = @()
+                if (Test-Bound -ParameterName "Login", "Hostname", "Program", "Database") {
+                    $boundWithoutSpid = @{ }
+                    foreach ($boundName in $bound.Keys) {
+                        if ($boundName -ne "Spid") {
+                            $boundWithoutSpid[$boundName] = $bound[$boundName]
+                        }
+                    }
+                    $sessionsOfOtherFilters = @(Get-DbaProcess @boundWithoutSpid | Where-Object Spid -notin $Spid)
+                }
+                $InputObject = $namedSessions + $sessionsOfOtherFilters
+            }
         }
 
         foreach ($session in $InputObject) {
@@ -143,6 +184,12 @@ function Stop-DbaProcess {
             }
 
             $currentspid = $session.spid
+
+            # Get-DbaProcess has removed these already, but a session passed through the pipeline has not been filtered.
+            if ($currentspid -in $ExcludeSpid) {
+                Write-Message -Level Verbose -Message "Skipping spid $currentspid because -ExcludeSpid protects it."
+                continue
+            }
 
             if ($sourceserver.ConnectionContext.ProcessID -eq $currentspid) {
                 Write-Message -Level Warning -Message "Skipping spid $currentspid because you cannot use KILL to kill your own process." -Target $session

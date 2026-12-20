@@ -29,6 +29,7 @@ function Get-DbaProcess {
     .PARAMETER Login
         Filters results to sessions connected with specific SQL Server login names or Windows authentication accounts.
         Use this to monitor connections from specific applications, service accounts, or users when investigating security concerns or connection patterns.
+        The names are compared as the server compares them, so on a case sensitive server only the login of the exact name matches.
 
     .PARAMETER Hostname
         Filters results to sessions originating from specific client machines or server names.
@@ -41,13 +42,15 @@ function Get-DbaProcess {
     .PARAMETER Database
         Filters results to sessions currently connected to specific databases.
         Use this when monitoring activity on particular databases, investigating database-specific performance issues, or auditing access to sensitive databases.
+        The names are compared as the server compares them, so on a case sensitive server only the database of the exact name matches.
 
     .PARAMETER ExcludeSpid
         Excludes specific process IDs (SPIDs) from the results, even if they match other filter criteria.
         Use this to remove known processes like monitoring tools, maintenance jobs, or your own session from the output. This filter is applied last, overriding all other inclusion filters.
+        Given without another filter, it returns every session except the excluded ones.
 
     .PARAMETER ExcludeSystemSpids
-        Excludes system processes (SPIDs 1-50) from the results to focus only on user connections and application processes.
+        Excludes system processes from the results to focus only on user connections and application processes: the SPIDs 1-50 and every other session that SQL Server marks as a system session.
         Use this when you want to see only actual user sessions and application connections, filtering out SQL Server internal processes like checkpoints, log writers, and system tasks.
 
     .PARAMETER Intersect
@@ -70,7 +73,7 @@ function Get-DbaProcess {
         https://dbatools.io/Get-DbaProcess
 
     .OUTPUTS
-        Microsoft.SqlServer.Management.Smo.Agent.Job (SMO Process object)
+        System.Data.DataRow (a row of the processes that SMO enumerates)
 
         Returns one object per active SQL Server process/session matching the specified filter criteria.
 
@@ -185,11 +188,36 @@ function Get-DbaProcess {
 
             $processes = $server.EnumProcesses()
 
+            # -Login and -Database take the names as the server compares them. On a case sensitive server
+            # dbatoolsci_CaseOps and dbatoolsci_caseops are two logins, and AppDb and appdb two databases, and -in and
+            # -contains took the sessions of both - which Stop-DbaProcess then killed. The comparer of the server is the one
+            # SMO uses for the collections of the server. Without it no name can be matched as the server does, so the
+            # instance is skipped rather than returning sessions that were not asked for.
+            if ($Login -or $Database) {
+                try {
+                    $nameComparer = $server.GetStringComparer()
+                } catch {
+                    Stop-Function -Message "Could not get the string comparer of $instance to match the names of the logins and databases" -ErrorRecord $_ -Target $instance -Continue
+                }
+                $splatLoginFilter = @{
+                    Property = "Login"
+                    In       = $true
+                    Value    = $Login
+                    Comparer = $nameComparer
+                }
+                $splatDatabaseFilter = @{
+                    Property = "Database"
+                    In       = $true
+                    Value    = $Database
+                    Comparer = $nameComparer
+                }
+            }
+
             if ($Intersect -eq $true) {
                 $allSessions = $processes
 
                 if ($Login) {
-                    $allSessions = $allSessions | Where-Object { $_.Login -in $Login }
+                    $allSessions = $allSessions | Compare-DbaCollationSensitiveObject @splatLoginFilter
                 }
 
                 if ($Spid) {
@@ -205,11 +233,11 @@ function Get-DbaProcess {
                 }
 
                 if ($Database) {
-                    $allSessions = $allSessions | Where-Object { $Database -contains $_.Database }
+                    $allSessions = $allSessions | Compare-DbaCollationSensitiveObject @splatDatabaseFilter
                 }
             } else {
                 if ($Login) {
-                    $allSessions += $processes | Where-Object { $_.Login -in $Login -and $_.Spid -notin $allSessions.Spid }
+                    $allSessions += $processes | Compare-DbaCollationSensitiveObject @splatLoginFilter | Where-Object { $_.Spid -notin $allSessions.Spid }
                 }
 
                 if ($Spid) {
@@ -225,20 +253,24 @@ function Get-DbaProcess {
                 }
 
                 if ($Database) {
-                    $allSessions += $processes | Where-Object { $Database -contains $_.Database -and $_.Spid -notin $allSessions.Spid }
+                    $allSessions += $processes | Compare-DbaCollationSensitiveObject @splatDatabaseFilter | Where-Object { $_.Spid -notin $allSessions.Spid }
                 }
             }
 
-            if (Test-Bound -not 'Login', 'Spid', 'ExcludeSpid', 'Hostname', 'Program', 'Database') {
+            # -ExcludeSpid selects no session, it only removes some. Given alone it leaves every other session.
+            if (Test-Bound -not "Login", "Spid", "Hostname", "Program", "Database") {
                 $allSessions = $processes
             }
 
             if ($ExcludeSystemSpids -eq $true) {
-                $allSessions = $allSessions | Where-Object { $_.Spid -gt 50 }
+                # Not only the spids up to 50: SQL Server runs system sessions above that as well, such as TASK MANAGER,
+                # BRKR TASK and CHECKPOINT, from SQL Server 2019 to 2025. IsSystem marks every one of them.
+                $allSessions = $allSessions | Where-Object { $_.Spid -gt 50 -and -not $_.IsSystem }
             }
 
-            if ($Exclude) {
-                $allSessions = $allSessions | Where-Object { $Exclude -notcontains $_.SPID -and $_.Spid -notin $allSessions.Spid }
+            # Last, as the help promises, so that no other filter brings an excluded session back.
+            if ($ExcludeSpid) {
+                $allSessions = $allSessions | Where-Object Spid -notin $ExcludeSpid
             }
 
             foreach ($session in $allSessions) {
