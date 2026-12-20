@@ -19,10 +19,12 @@ function Get-DbaServerRole {
     .PARAMETER ServerRole
         Specifies one or more server-level roles to include in the results. Accepts role names like 'sysadmin', 'dbcreator', or custom role names.
         Use this when you need to audit specific roles rather than retrieving all server roles from the instance.
+        The names are compared as the server compares them, so on a case sensitive server only the role of the exact name matches.
 
     .PARAMETER ExcludeServerRole
         Specifies one or more server-level roles to exclude from the results. Useful for filtering out roles you don't need to audit.
         Commonly used to exclude built-in roles like 'public' when focusing on administrative roles with elevated permissions.
+        The names are compared as the server compares them, so on a case sensitive server only the role of the exact name is excluded.
 
     .PARAMETER ExcludeFixedRole
         Excludes built-in fixed server roles from the results, showing only custom user-defined server roles.
@@ -100,11 +102,35 @@ function Get-DbaServerRole {
 
             $serverroles = $server.Roles
 
+            # -ServerRole and -ExcludeServerRole take the names as the server compares them. On a case sensitive server
+            # dbatoolsci_Ops and dbatoolsci_ops are two server roles, and -In and -NotIn took both, so that
+            # Remove-DbaServerRole dropped both. The comparer of the server is the one SMO uses for the collections of the
+            # server. Without it no name can be matched as the server does, so the instance is skipped rather than
+            # returning roles that were not asked for.
+            if ($ServerRole -or $ExcludeServerRole) {
+                try {
+                    $nameComparer = $server.GetStringComparer()
+                } catch {
+                    Stop-Function -Message "Could not get the string comparer of $instance to match the names of the server roles" -ErrorRecord $_ -Target $instance -Continue
+                }
+            }
             if ($ServerRole) {
-                $serverRoles = $serverRoles | Where-Object Name -In $ServerRole
+                $splatRoleFilter = @{
+                    Property = "Name"
+                    In       = $true
+                    Value    = $ServerRole
+                    Comparer = $nameComparer
+                }
+                $serverRoles = $serverRoles | Compare-DbaCollationSensitiveObject @splatRoleFilter
             }
             if ($ExcludeServerRole) {
-                $serverRoles = $serverRoles | Where-Object Name -NotIn $ExcludeServerRole
+                $splatExcludeRoleFilter = @{
+                    Property = "Name"
+                    NotIn    = $true
+                    Value    = $ExcludeServerRole
+                    Comparer = $nameComparer
+                }
+                $serverRoles = $serverRoles | Compare-DbaCollationSensitiveObject @splatExcludeRoleFilter
             }
             if ($ExcludeFixedRole) {
                 $serverRoles = $serverRoles | Where-Object IsFixedRole -eq $false

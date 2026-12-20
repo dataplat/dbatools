@@ -25,6 +25,13 @@ Describe $CommandName -Tag UnitTests {
 }
 
 Describe $CommandName -Tag IntegrationTests {
+    BeforeDiscovery {
+        # Server roles whose names differ only in case exist on a case sensitive instance only. No CI environment has such an
+        # instance, so InstanceCaseSensitive comes from a lab configuration, as for the tests of Get-DbaLogin, and these
+        # tests skip themselves everywhere else. The value decides a Skip, so it has to exist at discovery time.
+        $hasCaseSensitive = -not [string]::IsNullOrWhiteSpace($TestConfig.InstanceCaseSensitive)
+    }
+
     BeforeAll {
         # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
         $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
@@ -109,6 +116,72 @@ Describe $CommandName -Tag IntegrationTests {
 
             $roleAfter = Get-DbaServerRole -SqlInstance $server -ServerRole $fixedServerRoles[0]
             $roleAfter.EnumMemberNames() | Should -Contain $login2
+        }
+    }
+
+    Context "When server roles differ only in case on a case sensitive instance" -Skip:(-not $hasCaseSensitive) {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $csRandom = Get-Random
+            $csInstance = $TestConfig.InstanceCaseSensitive
+            $csUpperRole = "dbatoolsci_MemberCase_$csRandom"
+            $csLowerRole = $csUpperRole.ToLowerInvariant()
+            $csLogin = "dbatoolsci_casemember_$csRandom"
+
+            $csServer = Connect-DbaInstance -SqlInstance $csInstance
+            # In master, whose collation is the collation of the server, whatever the default database of the login is.
+            $csBehaviour = $csServer.Query("SELECT CASE WHEN N'A' = N'a' THEN 0 ELSE 1 END AS IsCaseSensitive", "master")
+            foreach ($csRole in $csUpperRole, $csLowerRole) {
+                $null = $csServer.Query("CREATE SERVER ROLE [$csRole]", "master")
+            }
+            $splatCsLogin = @{
+                SqlInstance = $csServer
+                Login       = $csLogin
+                Password    = ("Password1234!" | ConvertTo-SecureString -AsPlainText -Force)
+            }
+            $null = New-DbaLogin @splatCsLogin
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The login first, so that the roles have no member left when they are dropped.
+            $null = $csServer.Query("IF SUSER_ID(N'$csLogin') IS NOT NULL DROP LOGIN [$csLogin]", "master")
+            foreach ($csRole in $csUpperRole, $csLowerRole) {
+                $null = $csServer.Query("IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'$csRole' AND type = 'R') DROP SERVER ROLE [$csRole]", "master")
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "runs on an instance that compares names with case" {
+            # On any other instance the test below would pass without proving anything.
+            $csBehaviour.IsCaseSensitive | Should -Be 1
+        }
+
+        It "adds the login only to the role of the name given" {
+            $splatAddCaseRole = @{
+                SqlInstance = $csInstance
+                ServerRole  = $csUpperRole
+                Login       = $csLogin
+            }
+            Add-DbaServerRoleMember @splatAddCaseRole
+            $WarnVar | Should -BeNullOrEmpty
+            $membershipQuery = @"
+SELECT r.name AS RoleName
+FROM sys.server_role_members AS m
+JOIN sys.server_principals AS r ON r.principal_id = m.role_principal_id
+JOIN sys.server_principals AS l ON l.principal_id = m.member_principal_id
+WHERE l.name = N'$csLogin'
+"@
+            $memberOf = @($csServer.Query($membershipQuery, "master").RoleName)
+            $memberOf -ccontains $csUpperRole | Should -BeTrue
+            $memberOf -ccontains $csLowerRole | Should -BeFalse
         }
     }
 }

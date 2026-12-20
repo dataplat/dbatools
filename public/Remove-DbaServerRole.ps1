@@ -96,7 +96,9 @@ function Remove-DbaServerRole {
                         Status       = "Success"
                     }
                 } catch {
-                    Stop-Function -Message "Failed to drop server-role named $($srvrole.Name) on $($srvrole.Name)." -Target $srvrole -ErrorRecord $_ -Continue
+                    # The warning first, then the row of the failure. With -Continue the loop went on to the next role before
+                    # the row, so it was never written. Under -EnableException the call throws and there is no row.
+                    Stop-Function -Message "Failed to drop server-role named $($srvrole.Name) on $($srvrole.Parent.DomainInstanceName)." -Target $srvrole -ErrorRecord $_
 
                     [PSCustomObject]@{
                         ComputerName = $srvrole.ComputerName

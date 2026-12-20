@@ -134,13 +134,30 @@ function Set-DbaDbOwner {
                 $TargetLogin = ($server.logins | Where-Object { $_.id -eq 1 }).Name
             }
 
+            # The login is looked up as the server compares the names. On a case sensitive server dbatoolsci_Ops and
+            # dbatoolsci_ops are two logins: -notcontains let a name in another case pass, so that SetOwner failed with an
+            # error of the server instead of the message below, and -eq could find both logins.
+            try {
+                $loginComparer = $server.GetStringComparer()
+            } catch {
+                Stop-Function -Message "Could not get the string comparer of $instance to match the name of the login" -ErrorRecord $_ -Target $instance -Continue
+            }
+            $splatTargetLogin = @{
+                Property = "Name"
+                Eq       = $true
+                Value    = $TargetLogin
+                Comparer = $loginComparer
+            }
+            $TargetLoginObject = $server.Logins | Compare-DbaCollationSensitiveObject @splatTargetLogin | Select-Object -Property Name, LoginType
+
             #Validate login
-            if (($server.Logins.Name) -notcontains $TargetLogin) {
+            if (-not $TargetLoginObject) {
                 Stop-Function -Message "$TargetLogin is not a valid login on $instance. Moving on." -Continue -EnableException $EnableException
             }
+            # The name as the server spells it, which a server that ignores case also takes in another case.
+            $targetLoginName = $TargetLoginObject.Name
 
             #Owner cannot be a group
-            $TargetLoginObject = $server.Logins | Where-Object { $PSItem.Name -eq $TargetLogin } | Select-Object -property  Name, LoginType
             if ($TargetLoginObject.LoginType -eq 'WindowsGroup') {
                 Stop-Function -Message "$TargetLogin is a group, therefore can't be set as owner. Moving on." -Continue -EnableException $EnableException
             }
@@ -160,12 +177,15 @@ function Set-DbaDbOwner {
                         Write-Message -Level Warning -Message "$dbName on $instance is not in an updateable state and can not be altered. It will be skipped."
                     }
                     #Is the login mapped as a user? Logins already mapped in the database can not be the owner
-                    elseif ($db.Users.name -contains $TargetLogin) {
+                    # By the login of the user, not by its name: a user can have another name than its login, which passed
+                    # and then failed in SetOwner, and a user named like the login can belong to another login, which was
+                    # refused. dbo, ID 1, is the owner itself.
+                    elseif ($db.Users | Where-Object { $PSItem.ID -ne 1 -and $loginComparer.Compare([string]$PSItem.Login, $targetLoginName) -eq 0 }) {
                         Write-Message -Level Warning -Message "$dbName on $instance has $TargetLogin as a mapped user. Mapped users can not be database owners."
                     } else {
                         # Make sure the Owner property in the SMO is filled befor the change. See #8528 for details.
                         $null = $db.Owner
-                        $db.SetOwner($TargetLogin)
+                        $db.SetOwner($targetLoginName)
                         # The used version of the SMO does not update the .Owner property, so we have to force this:
                         $db.Alter()
                         [PSCustomObject]@{
@@ -173,7 +193,7 @@ function Set-DbaDbOwner {
                             InstanceName = $server.ServiceName
                             SqlInstance  = $server.DomainInstanceName
                             Database     = $dbName
-                            Owner        = $TargetLogin
+                            Owner        = $targetLoginName
                         }
                     }
                 } catch {

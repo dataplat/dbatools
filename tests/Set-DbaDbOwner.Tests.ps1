@@ -25,6 +25,13 @@ Describe $CommandName -Tag UnitTests {
 }
 
 Describe $CommandName -Tag IntegrationTests {
+    BeforeDiscovery {
+        # Logins whose names differ only in case exist on a case sensitive instance only. No CI environment has such an
+        # instance, so InstanceCaseSensitive comes from a lab configuration, as for the tests of Get-DbaLogin, and these
+        # tests skip themselves everywhere else. The value decides a Skip, so it has to exist at discovery time.
+        $hasCaseSensitive = -not [string]::IsNullOrWhiteSpace($TestConfig.InstanceCaseSensitive)
+    }
+
     BeforeAll {
         # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
         $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
@@ -118,6 +125,164 @@ Describe $CommandName -Tag IntegrationTests {
         }
         It "Updates at least one database" {
             @($results).Count | Should -BeGreaterOrEqual 1
+        }
+    }
+
+    Context "When the target login is a user in the database" {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $mapRandom = Get-Random
+            $mapLogin = "dbatoolsci_ownermap_$mapRandom"
+            $otherLogin = "dbatoolsci_ownerother_$mapRandom"
+            $mappedDb = "dbatoolsci_ownermapped_$mapRandom"
+            $namedDb = "dbatoolsci_ownernamed_$mapRandom"
+            foreach ($mapLoginName in $mapLogin, $otherLogin) {
+                $splatMapLogin = @{
+                    SqlInstance = $TestConfig.InstanceSingle
+                    Login       = $mapLoginName
+                    Password    = ("Password1234!" | ConvertTo-SecureString -AsPlainText -Force)
+                }
+                $null = New-DbaLogin @splatMapLogin
+            }
+            $splatMapDatabases = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Name        = $mappedDb, $namedDb
+                Owner       = "sa"
+            }
+            $null = New-DbaDatabase @splatMapDatabases
+
+            # In the first database the login is a user under another name.
+            $splatMappedUser = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $mappedDb
+                Login       = $mapLogin
+                User        = "dbatoolsci_mappeduser_$mapRandom"
+            }
+            $null = New-DbaDbUser @splatMappedUser
+            # In the second database a user of the other login has the name of the login.
+            $splatNamedUser = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $namedDb
+                Login       = $otherLogin
+                User        = $mapLogin
+            }
+            $null = New-DbaDbUser @splatNamedUser
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $mappedDb, $namedDb
+            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $mapLogin, $otherLogin
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "refuses a login that is a user under another name" {
+            $splatMappedOwner = @{
+                SqlInstance   = $TestConfig.InstanceSingle
+                Database      = $mappedDb
+                TargetLogin   = $mapLogin
+                WarningAction = "SilentlyContinue"
+            }
+            $results = Set-DbaDbOwner @splatMappedOwner
+            $results | Should -BeNullOrEmpty
+            ($WarnVar -join " ") | Should -BeLike "*has $mapLogin as a mapped user*"
+            (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $mappedDb).Owner | Should -Be "sa"
+        }
+
+        It "sets a login whose name a user of another login has" {
+            $splatNamedOwner = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $namedDb
+                TargetLogin = $mapLogin
+            }
+            $results = Set-DbaDbOwner @splatNamedOwner
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Owner | Should -Be $mapLogin
+            (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $namedDb).Owner | Should -Be $mapLogin
+        }
+
+        It "sets a login given in another case under the name of the server" {
+            $splatOtherCaseOwner = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $mappedDb
+                TargetLogin = $otherLogin.ToUpperInvariant()
+            }
+            $results = Set-DbaDbOwner @splatOtherCaseOwner
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Owner | Should -BeExactly $otherLogin
+            (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $mappedDb).Owner | Should -Be $otherLogin
+        }
+    }
+
+    Context "When a login name differs only in case on a case sensitive instance" -Skip:(-not $hasCaseSensitive) {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $csRandom = Get-Random
+            $csInstance = $TestConfig.InstanceCaseSensitive
+            $csLogin = "dbatoolsci_OwnerCase_$csRandom"
+            $csOtherCase = $csLogin.ToLowerInvariant()
+            $csDb = "dbatoolsci_ownercasedb_$csRandom"
+
+            $csServer = Connect-DbaInstance -SqlInstance $csInstance
+            # In master, whose collation is the collation of the server, whatever the default database of the login is.
+            $csBehaviour = $csServer.Query("SELECT CASE WHEN N'A' = N'a' THEN 0 ELSE 1 END AS IsCaseSensitive", "master")
+            $splatCsLogin = @{
+                SqlInstance = $csServer
+                Login       = $csLogin
+                Password    = ("Password1234!" | ConvertTo-SecureString -AsPlainText -Force)
+            }
+            $null = New-DbaLogin @splatCsLogin
+            $null = New-DbaDatabase -SqlInstance $csServer -Name $csDb
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The database first, because the login can own it.
+            $null = Get-DbaDatabase -SqlInstance $csInstance -Database $csDb | Remove-DbaDatabase
+            $null = $csServer.Query("IF SUSER_ID(N'$csLogin') IS NOT NULL DROP LOGIN [$csLogin]", "master")
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "runs on an instance that compares names with case" {
+            # On any other instance the tests below would pass without proving anything.
+            $csBehaviour.IsCaseSensitive | Should -Be 1
+        }
+
+        It "refuses a name in another case as no valid login" {
+            $splatOtherCaseOwner = @{
+                SqlInstance   = $csInstance
+                Database      = $csDb
+                TargetLogin   = $csOtherCase
+                WarningAction = "SilentlyContinue"
+            }
+            $results = Set-DbaDbOwner @splatOtherCaseOwner
+            $results | Should -BeNullOrEmpty
+            ($WarnVar -join " ") | Should -BeLike "*$csOtherCase is not a valid login*"
+        }
+
+        It "sets the login of the name given" {
+            $splatExactOwner = @{
+                SqlInstance = $csInstance
+                Database    = $csDb
+                TargetLogin = $csLogin
+            }
+            $results = Set-DbaDbOwner @splatExactOwner
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Owner | Should -BeExactly $csLogin
         }
     }
 }

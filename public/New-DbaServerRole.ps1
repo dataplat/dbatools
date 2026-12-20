@@ -101,8 +101,22 @@ function New-DbaServerRole {
 
             $serverRoles = $server.Roles
 
+            # The names are compared as the server compares them. On a case sensitive server dbatoolsci_Ops and
+            # dbatoolsci_ops are two server roles, and -eq refused to create the one beside the other.
+            try {
+                $nameComparer = $server.GetStringComparer()
+            } catch {
+                Stop-Function -Message "Could not get the string comparer of $instance to match the names of the server roles" -ErrorRecord $_ -Target $instance -Continue
+            }
+
             foreach ($role in $ServerRole) {
-                if ($serverRoles | Where-Object Name -eq $role) {
+                $splatExistingRole = @{
+                    Property = "Name"
+                    Eq       = $true
+                    Value    = $role
+                    Comparer = $nameComparer
+                }
+                if ($serverRoles | Compare-DbaCollationSensitiveObject @splatExistingRole) {
                     Stop-Function -Message "The server-level role $role already exists on instance $server." -Target $instance -Continue
                 }
 
