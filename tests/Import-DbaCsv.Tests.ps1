@@ -1200,3 +1200,284 @@ all,filled,here
         }
     }
 }
+
+Describe $CommandName -Tag IntegrationTests {
+    BeforeDiscovery {
+        # Databases whose names differ only in case exist on a case sensitive instance only. No CI environment has such an
+        # instance, so InstanceCaseSensitive comes from a lab configuration, as for the tests of Get-DbaDatabase, and these
+        # tests skip themselves everywhere else. The value decides a Skip, so it has to exist at discovery time.
+        $hasCaseSensitive = -not [string]::IsNullOrWhiteSpace($TestConfig.InstanceCaseSensitive)
+    }
+
+    BeforeAll {
+        $connectionCsvPath = "$TestDrive\connection.csv"
+        Set-Content -Path $connectionCsvPath -Value "Id,Name", "1,one", "2,two"
+    }
+
+    Context "When the caller opened the connection and moved it to the database with USE" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The connection knows the database it is on only from the USE, not from the connection string, which has none.
+            $useTable = "dbatoolsci_usecaller_$(Get-Random)"
+            $useCaller = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti1
+            $useCaller.ConnectionContext.Connect()
+            $null = $useCaller.ConnectionContext.ExecuteNonQuery("USE [tempdb]")
+            $splatUseImport = @{
+                SqlInstance     = $useCaller
+                Database        = "tempdb"
+                Table           = $useTable
+                Path            = $connectionCsvPath
+                AutoCreateTable = $true
+            }
+            $useResult = Import-DbaCsv @splatUseImport
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $splatUseTable = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Database    = "tempdb"
+                Table       = $useTable
+                ErrorAction = "SilentlyContinue"
+            }
+            Get-DbaDbTable @splatUseTable | Remove-DbaDbTable -ErrorAction SilentlyContinue
+            $useCaller.ConnectionContext.Disconnect()
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "imports the rows" {
+            $useResult.RowsCopied | Should -Be 2
+        }
+
+        It "leaves the connection of the caller open and on its database" {
+            $useCaller.ConnectionContext.ExecuteScalar("SELECT DB_NAME()") | Should -Be "tempdb"
+        }
+    }
+
+    Context "When the connection of the caller is closed" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A pooled server object goes back to the pool after every batch, so its connection is closed between them. The
+            # import opens it and has to close it again, or it stays checked out of the pool for as long as the object lives.
+            $closedTable = "dbatoolsci_closedcaller_$(Get-Random)"
+            $closedCaller = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti1 -Database tempdb
+            $closedStateBefore = $closedCaller.ConnectionContext.SqlConnectionObject.State
+            $splatClosedImport = @{
+                SqlInstance     = $closedCaller
+                Database        = "tempdb"
+                Table           = $closedTable
+                Path            = $connectionCsvPath
+                AutoCreateTable = $true
+            }
+            $closedResult = Import-DbaCsv @splatClosedImport
+            $closedStateAfter = $closedCaller.ConnectionContext.SqlConnectionObject.State
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $splatClosedTable = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Database    = "tempdb"
+                Table       = $closedTable
+                ErrorAction = "SilentlyContinue"
+            }
+            Get-DbaDbTable @splatClosedTable | Remove-DbaDbTable -ErrorAction SilentlyContinue
+            $null = $closedCaller | Disconnect-DbaInstance
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "imports the rows" {
+            $closedResult.RowsCopied | Should -Be 2
+        }
+
+        It "closes the connection of the caller again" {
+            $closedStateBefore | Should -Be "Closed"
+            $closedStateAfter | Should -Be "Closed"
+        }
+
+        It "leaves the server object of the caller usable" {
+            $closedCaller.ConnectionContext.ExecuteScalar("SELECT DB_NAME()") | Should -Be "tempdb"
+        }
+    }
+
+    Context "When the import stops before the bulk copy on a connection of the caller" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A table that does not exist, without -AutoCreateTable, ends the import after it opened the connection and began
+            # its transaction. Four connections of the caller: closed, closed with -EnableException, kept open, and without
+            # pooling disconnected by the caller, which Connect-DbaInstance opens for its checks and which then stays open.
+            $missingTable = "dbatoolsci_missingtable_$(Get-Random)"
+            $failedClosedCaller = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti1 -Database tempdb
+            $failedThrowCaller = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti1 -Database tempdb
+            $splatOpenCaller = @{
+                SqlInstance         = $TestConfig.InstanceMulti1
+                Database            = "tempdb"
+                NonPooledConnection = $true
+            }
+            $failedOpenCaller = Connect-DbaInstance @splatOpenCaller
+            $failedOpenCaller.ConnectionContext.Connect()
+            $failedOpenSpid = $failedOpenCaller.ConnectionContext.ExecuteScalar("SELECT @@SPID")
+            $failedNonPooledCaller = Connect-DbaInstance @splatOpenCaller
+            $failedNonPooledCaller.ConnectionContext.Disconnect()
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $failedClosedStateBefore = $failedClosedCaller.ConnectionContext.SqlConnectionObject.State
+            $splatFailedClosedImport = @{
+                SqlInstance   = $failedClosedCaller
+                Database      = "tempdb"
+                Table         = $missingTable
+                Path          = $connectionCsvPath
+                WarningAction = "SilentlyContinue"
+            }
+            $failedClosedResult = Import-DbaCsv @splatFailedClosedImport
+            $failedClosedWarnings = @($WarnVar)
+            $failedClosedStateAfter = $failedClosedCaller.ConnectionContext.SqlConnectionObject.State
+
+            $splatFailedThrowImport = @{
+                SqlInstance     = $failedThrowCaller
+                Database        = "tempdb"
+                Table           = $missingTable
+                Path            = $connectionCsvPath
+                EnableException = $true
+            }
+            $failedThrowError = $null
+            try {
+                $null = Import-DbaCsv @splatFailedThrowImport
+            } catch {
+                $failedThrowError = $PSItem
+            }
+            $failedThrowStateAfter = $failedThrowCaller.ConnectionContext.SqlConnectionObject.State
+
+            $splatFailedOpenImport = @{
+                SqlInstance   = $failedOpenCaller
+                Database      = "tempdb"
+                Table         = $missingTable
+                Path          = $connectionCsvPath
+                WarningAction = "SilentlyContinue"
+            }
+            $null = Import-DbaCsv @splatFailedOpenImport
+            # Read before any query, which would open the connection again.
+            $failedOpenStateAfter = $failedOpenCaller.ConnectionContext.SqlConnectionObject.State
+
+            $failedNonPooledStateBefore = $failedNonPooledCaller.ConnectionContext.SqlConnectionObject.State
+            $splatFailedNonPooledImport = @{
+                SqlInstance   = $failedNonPooledCaller
+                Database      = "tempdb"
+                Table         = $missingTable
+                Path          = $connectionCsvPath
+                WarningAction = "SilentlyContinue"
+            }
+            $null = Import-DbaCsv @splatFailedNonPooledImport
+            $failedNonPooledStateAfter = $failedNonPooledCaller.ConnectionContext.SqlConnectionObject.State
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = $failedClosedCaller, $failedThrowCaller, $failedOpenCaller, $failedNonPooledCaller | Where-Object { $null -ne $PSItem } | Disconnect-DbaInstance
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "warns that the table does not exist and imports nothing" {
+            @($failedClosedResult).Count | Should -Be 0
+            ($failedClosedWarnings -join " ") | Should -Match "does not exist and AutoCreateTable was not specified"
+        }
+
+        It "closes the connection of the caller again" {
+            $failedClosedStateBefore | Should -Be "Closed"
+            $failedClosedStateAfter | Should -Be "Closed"
+        }
+
+        It "closes the connection of the caller again when the stop throws" {
+            "$failedThrowError" | Should -Match "does not exist and AutoCreateTable was not specified"
+            $failedThrowStateAfter | Should -Be "Closed"
+        }
+
+        It "takes its transaction back from a connection the caller keeps open, and leaves that session open" {
+            $failedOpenStateAfter | Should -Be "Open"
+            $failedOpenCaller.ConnectionContext.ExecuteScalar("SELECT @@SPID") | Should -Be $failedOpenSpid
+            $failedOpenCaller.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT") | Should -Be 0
+            $failedOpenCaller.ConnectionContext.ExecuteScalar("SELECT DB_NAME()") | Should -Be "tempdb"
+        }
+
+        It "closes again the connection of a server without pooling that the caller disconnected" {
+            $failedNonPooledStateBefore | Should -Be "Closed"
+            $failedNonPooledStateAfter | Should -Be "Closed"
+        }
+    }
+
+    Context "When databases differ only in case on a case sensitive instance" -Skip:(-not $hasCaseSensitive) {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $csRandom = Get-Random
+            $csInstance = $TestConfig.InstanceCaseSensitive
+            $csUpperDb = "dbatoolsci_CaseCsv_$csRandom"
+            $csLowerDb = $csUpperDb.ToLowerInvariant()
+            $csTable = "dbatoolsci_casecsv"
+
+            $csServer = Connect-DbaInstance -SqlInstance $csInstance
+            $csBehaviour = $csServer.Query("SELECT CASE WHEN N'A' = N'a' THEN 0 ELSE 1 END AS IsCaseSensitive")
+
+            # The file names follow the database name, and the file system ignores case. So the second database gets a name
+            # of its own first and is then renamed.
+            $null = New-DbaDatabase -SqlInstance $csServer -Name $csUpperDb
+            $null = New-DbaDatabase -SqlInstance $csServer -Name "$($csLowerDb)_tmp"
+            $null = $csServer.Query("ALTER DATABASE [$($csLowerDb)_tmp] MODIFY NAME = [$csLowerDb]")
+
+            $csCaller = Connect-DbaInstance -SqlInstance $csInstance -Database $csLowerDb
+            $splatCaseImport = @{
+                SqlInstance     = $csCaller
+                Database        = $csUpperDb
+                Table           = $csTable
+                Path            = $connectionCsvPath
+                AutoCreateTable = $true
+            }
+            $csResult = Import-DbaCsv @splatCaseImport
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = $csCaller | Where-Object { $null -ne $PSItem } | Disconnect-DbaInstance
+            # Remove-DbaDatabase ends the sessions that the connection pool still keeps in the databases.
+            $null = Get-DbaDatabase -SqlInstance $csServer -Database $csUpperDb, $csLowerDb, "$($csLowerDb)_tmp" | Remove-DbaDatabase
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "runs on an instance that compares names with case" {
+            # On any other instance the tests below would pass without proving anything.
+            $csBehaviour.IsCaseSensitive | Should -Be 1
+        }
+
+        It "imports into the database of the name given" {
+            $csResult.RowsCopied | Should -Be 2
+            $csResult.Database | Should -BeExactly $csUpperDb
+            $csServer.Query("SELECT name FROM [$csUpperDb].sys.tables").name -ccontains $csTable | Should -BeTrue
+        }
+
+        It "leaves the database whose name differs only in case alone" {
+            $csServer.Query("SELECT name FROM [$csLowerDb].sys.tables").name -ccontains $csTable | Should -BeFalse
+        }
+
+        It "leaves the server object of the caller on its own database" {
+            $csCaller.ConnectionContext.ExecuteScalar("SELECT DB_NAME()") | Should -BeExactly $csLowerDb
+        }
+    }
+}
