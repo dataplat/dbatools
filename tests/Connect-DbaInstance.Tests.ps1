@@ -1559,6 +1559,41 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "When -Database and a connection string spell a database with other characters" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A composed é and an e with a combining accent are one name for -ceq and for the collations of CI, and two
+            # databases on a binary collation. So -Database has to replace the database of the string, as for a name in
+            # another case. The database exists with the spelling of -Database only.
+            $accentRandom = Get-Random
+            $composedDb = "dbatoolsci_Caf$([char]0x00E9)_$accentRandom"
+            $decomposedDb = "dbatoolsci_Cafe$([char]0x0301)_$accentRandom"
+            $accentServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti1
+            $null = New-DbaDatabase -SqlInstance $accentServer -Name $decomposedDb
+            $accentFromString = Connect-DbaInstance -SqlInstance "Data Source=$($TestConfig.InstanceMulti1);Initial Catalog=$composedDb;Integrated Security=True" -Database $decomposedDb
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = $accentFromString | Where-Object { $null -ne $PSItem } | Disconnect-DbaInstance
+            # Remove-DbaDatabase ends the sessions that the connection pool still keeps in the database.
+            $null = Get-DbaDatabase -SqlInstance $accentServer -Database $decomposedDb | Remove-DbaDatabase
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "opens the connection with the spelling of -Database" {
+            # DB_NAME() gives the stored name, whatever spelling found the database, and Should -BeExactly compares by
+            # culture. The database the connection was opened with is the one later commands read from it.
+            $spelledAsDatabase = [string]::Equals($accentFromString.ConnectionContext.DatabaseName, $decomposedDb, [System.StringComparison]::Ordinal)
+            $spelledAsDatabase | Should -BeTrue -Because "the connection was opened with $($accentFromString.ConnectionContext.DatabaseName)"
+        }
+    }
+
     Context "When databases differ only in case on a case sensitive instance" -Skip:(-not $hasCaseSensitive) {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true

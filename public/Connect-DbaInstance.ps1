@@ -1080,7 +1080,9 @@ function Connect-DbaInstance {
                 # Compared with case: on a case sensitive server a connection string on appdb and -Database AppDb name
                 # two databases, and -ne took them for one. On any other server -Database then only spells the same
                 # database in another way, and using it changes nothing.
-                if ($Database -and $Database -cne $specifiedDatabase) {
+                # Ordinal, because -cne compares by culture and takes a composed é and an e with a combining accent for the
+                # same name, which are two databases on a binary collation.
+                if ($Database -and [string]::CompareOrdinal($Database, $specifiedDatabase) -ne 0) {
                     Write-Message -Level Debug -Message "Database specified in connection string '$specifiedDatabase' does not match Database parameter '$Database'. Database parameter will be used."
                     # clear both, in order to not be overridden later by setting all AddtionalParameters
                     if ($csb.ShouldSerialize('Database')) {

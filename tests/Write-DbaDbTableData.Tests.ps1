@@ -374,6 +374,120 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "When the table cannot be created or written on the connection of the command" {
+        BeforeDiscovery {
+            # A stop after the connection skips the disconnect at the end, and under EnableException end does not run at
+            # all. A DataTable, a DataSet and piped objects are written at three different places, and a table that does not
+            # exist fails at its creation, one that exists at the bulk copy. Without EnableException a failed creation only
+            # warns, and the bulk copy into the missing table fails.
+            $failCases = @(
+                @{ Shape = "DataTable"; TableName = "failmissing"; UseEnableException = $true }
+                @{ Shape = "DataTable"; TableName = "failmissing"; UseEnableException = $false }
+                @{ Shape = "DataSet"; TableName = "failmissing"; UseEnableException = $true }
+                @{ Shape = "DataSet"; TableName = "failexisting"; UseEnableException = $true }
+                @{ Shape = "Piped"; TableName = "failmissing"; UseEnableException = $true }
+                @{ Shape = "Piped"; TableName = "failexisting"; UseEnableException = $true }
+            )
+        }
+
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A login that may read in the database, but neither create a table nor insert. The login has master as its
+            # default database, so the command connects to the database of the three-part name with a connection of its own.
+            $failRandom = Get-Random
+            $failLogin = "dbatoolsci_writefail_$failRandom"
+            $failPassword = ConvertTo-SecureString -String "Write$($failRandom)!dbatools" -AsPlainText -Force
+            $failCred = New-Object -TypeName System.Management.Automation.PSCredential -ArgumentList $failLogin, $failPassword
+            $splatFailLogin = @{
+                SqlInstance    = $server
+                Login          = $failLogin
+                SecurePassword = $failPassword
+            }
+            $null = New-DbaLogin @splatFailLogin
+            $splatFailUser = @{
+                SqlInstance = $server
+                Database    = $dbName
+                Login       = $failLogin
+            }
+            $null = New-DbaDbUser @splatFailUser
+            $splatFailRole = @{
+                SqlInstance = $server
+                Database    = $dbName
+                Role        = "db_datareader"
+                Member      = $failLogin
+            }
+            $null = Add-DbaDbRoleMember @splatFailRole
+            $null = $server.Databases[$dbName].Query("CREATE TABLE dbo.failexisting (Id INT)")
+
+            # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # -Force ends the sessions that the connection pool keeps for the login.
+            $splatRemoveFailLogin = @{
+                SqlInstance = $server
+                Login       = $failLogin
+                Force       = $true
+            }
+            $null = Remove-DbaLogin @splatRemoveFailLogin
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "closes its connection after a failed write: <Shape>, table <TableName>, EnableException <UseEnableException>" -ForEach $failCases {
+            # Only sessions that logged in from here on count, because the pool keeps earlier ones of the login, in master.
+            # sys.sysprocesses, because sys.dm_exec_sessions has no database_id before SQL Server 2012.
+            $caseStart = $server.Query("SELECT CONVERT(varchar(27), SYSDATETIME(), 121) AS now").now
+            $sessionQuery = "SELECT COUNT(*) AS sessions FROM sys.sysprocesses WHERE dbid = DB_ID(N'$dbName') AND loginame = N'$failLogin' AND login_time > CONVERT(datetime2, N'$caseStart', 121)"
+            $splatFailingWrite = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                SqlCredential   = $failCred
+                Table           = "$dbName.dbo.$TableName"
+                AutoCreateTable = $true
+                EnableException = $UseEnableException
+                WarningAction   = "SilentlyContinue"
+            }
+            $failTable = New-Object -TypeName System.Data.DataTable
+            $null = $failTable.Columns.Add("Id", [int])
+            $null = $failTable.Rows.Add(1)
+
+            $result = @()
+            $threw = $false
+            try {
+                if ($Shape -eq "DataTable") {
+                    $result = Write-DbaDbTableData @splatFailingWrite -InputObject $failTable
+                } elseif ($Shape -eq "DataSet") {
+                    $failSet = New-Object -TypeName System.Data.DataSet
+                    $failSet.Tables.Add($failTable)
+                    $result = Write-DbaDbTableData @splatFailingWrite -InputObject $failSet
+                } else {
+                    $result = [PSCustomObject]@{ Id = 1 } | Write-DbaDbTableData @splatFailingWrite
+                }
+            } catch {
+                $threw = $true
+            }
+
+            @($result).Count | Should -Be 0
+            $threw | Should -Be $UseEnableException
+            ($WarnVar -join " ") | Should -BeLike "*Failed to*"
+            # The session of a closed connection can stay on the server for a moment, one that was left open stays.
+            $sessions = $server.Query($sessionQuery).sessions
+            $waitedSeconds = 0
+            while ($sessions -gt 0 -and $waitedSeconds -lt 10) {
+                Start-Sleep -Seconds 1
+                $waitedSeconds++
+                $sessions = $server.Query($sessionQuery).sessions
+            }
+            $sessions | Should -Be 0
+        }
+    }
+
     BeforeDiscovery {
         # Databases whose names differ only in case exist on a case sensitive instance only. No CI environment has such an
         # instance, so InstanceCaseSensitive comes from a lab configuration, as for the tests of Get-DbaDatabase, and these
@@ -500,6 +614,13 @@ Describe $CommandName -Tag IntegrationTests {
             }
             $azureTable = "dbatoolsci_azurewrite_$(Get-Random)"
 
+            # A SqlConnection of the caller on the user database, where a table of the name exists. Connect-DbaInstance
+            # wraps it as it is, and a table in another database would be written into this one.
+            $azureRawTable = "dbatoolsci_azureraw_$(Get-Random)"
+            $null = $azureServer.ConnectionContext.ExecuteNonQuery("CREATE TABLE dbo.[$azureRawTable] (Id INT)")
+            $azureRawConnection = New-Object -TypeName Microsoft.Data.SqlClient.SqlConnection -ArgumentList $azureServer.ConnectionContext.ConnectionString
+            $azureRawConnection.Open()
+
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
 
@@ -509,7 +630,11 @@ Describe $CommandName -Tag IntegrationTests {
             # The BeforeAll can fail before the connection exists, and the table exists only if the refusal failed.
             if ($azureServer) {
                 $null = $azureServer.ConnectionContext.ExecuteNonQuery("IF OBJECT_ID(N'dbo.$azureTable') IS NOT NULL DROP TABLE dbo.[$azureTable]")
+                $null = $azureServer.ConnectionContext.ExecuteNonQuery("IF OBJECT_ID(N'dbo.$azureRawTable') IS NOT NULL DROP TABLE dbo.[$azureRawTable]")
                 $null = $azureServer | Disconnect-DbaInstance
+            }
+            if ($azureRawConnection) {
+                $azureRawConnection.Dispose()
             }
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
@@ -530,6 +655,27 @@ Describe $CommandName -Tag IntegrationTests {
 
             $WarnVar | Should -BeLike "*Azure SQL Database cannot write*"
             $azureServer.Query("SELECT name FROM sys.tables").name -ccontains $azureTable | Should -BeFalse
+        }
+
+        It "refuses a table in another database for a SqlConnection of the caller and leaves the connection open" {
+            $splatAzureRawOtherDatabase = @{
+                SqlInstance = $azureRawConnection
+                Table       = "master.dbo.$azureRawTable"
+            }
+            $null = [PSCustomObject]@{ Id = 1 } | Write-DbaDbTableData @splatAzureRawOtherDatabase
+
+            $WarnVar | Should -BeLike "*Azure SQL Database cannot write*"
+            $azureServer.ConnectionContext.ExecuteScalar("SELECT COUNT(*) FROM dbo.[$azureRawTable]") | Should -Be 0
+            $azureRawConnection.State | Should -Be "Open"
+        }
+
+        It "writes to the database of a SqlConnection of the caller when the table is in that database" {
+            # The refusal above must not stop the usual case. After a write the end block closes the SqlConnection of the
+            # caller, so this test comes last.
+            $null = [PSCustomObject]@{ Id = 1 } | Write-DbaDbTableData -SqlInstance $azureRawConnection -Table "dbo.$azureRawTable"
+
+            $WarnVar | Should -BeNullOrEmpty
+            $azureServer.ConnectionContext.ExecuteScalar("SELECT COUNT(*) FROM dbo.[$azureRawTable]") | Should -Be 1
         }
     }
 }

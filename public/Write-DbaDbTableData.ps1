@@ -444,6 +444,44 @@ function Write-DbaDbTableData {
             }
         }
 
+        function Close-OwnedConnection {
+            <#
+            .SYNOPSIS
+                Closes the connection of this command before a stop.
+
+            .DESCRIPTION
+                After a stop the end block does not close the connection: its interrupt check skips the disconnect, and a
+                stop under EnableException throws, so end does not run at all. Only a connection that Connect-DbaInstance
+                opened for this command is closed, never one of the caller.
+                A global temp table that exists stays: it lives as long as the session that created it, and the end of the
+                command keeps the connection open for it as well.
+
+            .PARAMETER OwnsConnection
+                Automatically inherits from parent.
+
+            .PARAMETER Server
+                Automatically inherits from parent.
+
+            .PARAMETER UsingGlobalTempTable
+                Automatically inherits from parent.
+
+            .PARAMETER TableExists
+                Automatically inherits from parent.
+            #>
+            [CmdletBinding()]
+            param (
+                $OwnsConnection = $ownsConnection,
+                $Server = $server,
+                $UsingGlobalTempTable = $usingGlobalTempTable,
+                $TableExists = $tableExists
+            )
+
+            if ($OwnsConnection -and -not ($UsingGlobalTempTable -and $TableExists)) {
+                # -WhatIf:$false because this is bookkeeping of the connection, not the work the caller asked for.
+                $null = $Server | Disconnect-DbaInstance -WhatIf:$false -Confirm:$false
+            }
+        }
+
         #endregion Utility Functions
 
         #region Prepare type for bulk copy
@@ -472,7 +510,9 @@ function Write-DbaDbTableData {
             # Both name a database, and they have to name the same one. Only the server can say whether two spellings
             # do: on a case sensitive server appdb and AppDb are two databases, on an accent insensitive one Cafe and
             # Café are one. -eq knows neither, so the comparer of the server decides once the connection is open.
-            $compareTableDatabase = $fqtnObj.Database -cne $Database
+            # Only the same string can skip it: -cne compares by culture and takes a composed é and an e with a combining
+            # accent for the same name, which they are not on a binary collation.
+            $compareTableDatabase = [string]::CompareOrdinal($fqtnObj.Database, "$Database") -ne 0
         } else {
             $databaseName = $fqtnObj.Database
         }
@@ -505,6 +545,8 @@ function Write-DbaDbTableData {
         # Whether the connection belongs to this command, as Connect-DbaInstance reports it. A SqlConnection of the caller
         # has no connection context to tell from, and Connect-DbaInstance wraps it instead of opening another one.
         $ownsConnection = $false
+        # Set below once the connection is open. Until then Close-OwnedConnection must not find a variable of the caller.
+        $tableExists = $false
         try {
             if ($startedWithANonPooledConnection) {
                 if (-not $context.IsOpen) {
@@ -539,28 +581,27 @@ function Write-DbaDbTableData {
                 $tableDatabaseDiffers = $true
             }
             if ($tableDatabaseDiffers) {
-                if ($ownsConnection) {
-                    # The connection was opened for this command and nothing else can close it. -WhatIf:$false because
-                    # this is bookkeeping of the connection, not the work the caller asked for.
-                    $null = $server | Disconnect-DbaInstance -WhatIf:$false -Confirm:$false
-                }
+                Close-OwnedConnection
                 Stop-Function -Message "The database parameter $($Database) differs from value from the fully qualified table name $($fqtnObj.Database)."
                 return
             }
         }
 
-        if ($startedWithANonPooledConnection -and $server.ServerType -eq "SqlAzureDatabase" -and -not $tableName.StartsWith("#")) {
+        if (-not $ownsConnection -and $server.ServerType -eq "SqlAzureDatabase" -and -not $tableName.StartsWith("#")) {
             # Azure SQL Database takes neither a three-part name nor a USE, so the rows go to the database of the
             # connection, whatever database the table name or -Database gives. A connection of the caller on another
             # database would get them.
+            # A SqlConnection of the caller counts as well: Connect-DbaInstance wraps it as it is, on its own database.
+            # So the connection itself is asked for its database. A connection of this command was opened on the target.
+            $databaseOfConnection = $server.ConnectionContext.CurrentDatabase
             try {
-                $connectionIsOnTarget = $server.GetStringComparer().Compare($connectionDatabase, $databaseName) -eq 0
+                $connectionIsOnTarget = $server.GetStringComparer().Compare($databaseOfConnection, $databaseName) -eq 0
             } catch {
                 Write-Message -Level Debug -Message "The server gave no string comparer, so the database names are compared exactly: $PSItem"
-                $connectionIsOnTarget = $connectionDatabase -ceq $databaseName
+                $connectionIsOnTarget = [string]::CompareOrdinal($databaseOfConnection, $databaseName) -eq 0
             }
             if (-not $connectionIsOnTarget) {
-                Stop-Function -Message "The connection is on the database $connectionDatabase, and Azure SQL Database cannot write from there to a table in $databaseName. Pass a connection to $databaseName instead."
+                Stop-Function -Message "The connection is on the database $databaseOfConnection, and Azure SQL Database cannot write from there to a table in $databaseName. Pass a connection to $databaseName instead."
                 return
             }
         }
@@ -621,11 +662,7 @@ function Write-DbaDbTableData {
         }
 
         if ((-not $tableExists) -and (-not $AutoCreateTable)) {
-            if ($ownsConnection) {
-                # The connection was opened for this command, and after a stop here end does not close it. -WhatIf:$false
-                # because this is bookkeeping of the connection, not the work the caller asked for.
-                $null = $server | Disconnect-DbaInstance -WhatIf:$false -Confirm:$false
-            }
+            Close-OwnedConnection
             Stop-Function -Message "Table does not exist and automatic creation of the table has not been selected. Specify the '-AutoCreateTable'-parameter to generate a suitable table."
             return
         }
@@ -757,10 +794,7 @@ function Write-DbaDbTableData {
             $steppablePipeline = $scriptCmd.GetSteppablePipeline()
             $steppablePipeline.Begin($true)
         } catch {
-            if ($ownsConnection) {
-                # As for a missing table above: after a stop here end does not close the connection of this command.
-                $null = $server | Disconnect-DbaInstance -WhatIf:$false -Confirm:$false
-            }
+            Close-OwnedConnection
             Stop-Function -Message "Failed to initialize "
         }
         #endregion ConvertTo-DbaDataTable wrapper
@@ -785,6 +819,7 @@ function Write-DbaDbTableData {
                     New-Table -DataTable $InputObject -EnableException:$EnableException
                     $tableExists = $true
                 } catch {
+                    Close-OwnedConnection
                     Stop-Function -Message "Failed to create table $fqtn" -ErrorRecord $_ -Target $SqlInstance -EnableException:$EnableException
                     return
                 }
@@ -792,6 +827,8 @@ function Write-DbaDbTableData {
 
             try { Invoke-BulkCopy -DataTable $InputObject }
             catch {
+                # Without EnableException a failed creation of the table only warns, and the bulk copy fails here.
+                Close-OwnedConnection
                 Stop-Function -Message "Failed to bulk import to $fqtn" -ErrorRecord $_ -Target $SqlInstance -EnableException:$EnableException
             }
             return
@@ -806,6 +843,7 @@ function Write-DbaDbTableData {
                         New-Table -DataTable $object -EnableException:$EnableException
                         $tableExists = $true
                     } catch {
+                        Close-OwnedConnection
                         Stop-Function -Message "Failed to create table $fqtn" -ErrorRecord $_ -Target $SqlInstance -EnableException:$EnableException
                         return
                     }
@@ -813,6 +851,10 @@ function Write-DbaDbTableData {
 
                 try { Invoke-BulkCopy -DataTable $object }
                 catch {
+                    # Without EnableException the next table follows and end closes the connection. With it the stop throws.
+                    if ($EnableException) {
+                        Close-OwnedConnection
+                    }
                     Stop-Function -Message "Failed to bulk import to $fqtn" -ErrorRecord $_ -Target $SqlInstance -EnableException:$EnableException -Continue
                 }
                 continue
@@ -848,6 +890,7 @@ function Write-DbaDbTableData {
                     New-Table -DataTable $tableToUse -EnableException:$EnableException
                     $tableExists = $true
                 } catch {
+                    Close-OwnedConnection
                     Stop-Function -Message "Failed to create table $fqtn" -ErrorRecord $_ -Target $SqlInstance -EnableException:$EnableException
                     return
                 }
@@ -855,6 +898,10 @@ function Write-DbaDbTableData {
 
             try { Invoke-BulkCopy -DataTable $tableToUse }
             catch {
+                # Without EnableException the disconnect below follows. With it the stop throws.
+                if ($EnableException) {
+                    Close-OwnedConnection
+                }
                 Stop-Function -Message "Failed to bulk import to $fqtn" -ErrorRecord $_ -Target $SqlInstance -EnableException:$EnableException
             }
         }
@@ -868,13 +915,14 @@ function Write-DbaDbTableData {
         if (-not ($startedWithANonPooledConnection -or $usingGlobalTempTable) ) {
             # Close non-pooled connection as this is not done automatically. If it is a reused Server SMO, connection will be opened again automatically on next request.
             $null = $server | Disconnect-DbaInstance
-        } elseif ($startedWithANonPooledConnection -and $context.CurrentDatabase -cne $connectionDatabase) {
+        } elseif ($startedWithANonPooledConnection -and [string]::CompareOrdinal($context.CurrentDatabase, $connectionDatabase) -ne 0) {
             # if a temptable was created, it sets the open connection's database to tempdb indefinitely. We want to get back to the original database context at the start of this command.
             # Only the connection of the caller can need this. With a global temp table on any other input the
             # command worked on a connection of its own, which stays open for the table, and $context is then
             # the untouched connection of the caller or $null for an instance name.
             # ExecuteNonQuery returns the row count, -1 for USE, so its value must not reach the output (#10870).
             # The comparison is case sensitive, so a database that differs only in case is put back as well.
+            # It is ordinal, because -cne compares by culture and takes a composed é and an e with a combining accent for one.
             Write-Message -Level Verbose -Message "The current database has changed from the original database. switching back to the original database."
             $null = $context.ExecuteNonQuery("USE [$($connectionDatabase.Replace("]", "]]"))]")
         }
