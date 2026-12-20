@@ -587,12 +587,13 @@ function Write-DbaDbTableData {
             }
         }
 
-        if (-not $ownsConnection -and $server.ServerType -eq "SqlAzureDatabase" -and -not $tableName.StartsWith("#")) {
+        if ($server.ServerType -eq "SqlAzureDatabase" -and -not $tableName.StartsWith("#")) {
             # Azure SQL Database takes neither a three-part name nor a USE, so the rows go to the database of the
             # connection, whatever database the table name or -Database gives. A connection of the caller on another
             # database would get them.
             # A SqlConnection of the caller counts as well: Connect-DbaInstance wraps it as it is, on its own database.
-            # So the connection itself is asked for its database. A connection of this command was opened on the target.
+            # So the connection itself is asked for its database, whatever the input was. A connection of this command
+            # is opened on the target, but Connect-DbaInstance only warns when a change of the database did not work.
             $databaseOfConnection = $server.ConnectionContext.CurrentDatabase
             try {
                 $connectionIsOnTarget = $server.GetStringComparer().Compare($databaseOfConnection, $databaseName) -eq 0
@@ -601,6 +602,7 @@ function Write-DbaDbTableData {
                 $connectionIsOnTarget = [string]::CompareOrdinal($databaseOfConnection, $databaseName) -eq 0
             }
             if (-not $connectionIsOnTarget) {
+                Close-OwnedConnection
                 Stop-Function -Message "The connection is on the database $databaseOfConnection, and Azure SQL Database cannot write from there to a table in $databaseName. Pass a connection to $databaseName instead."
                 return
             }

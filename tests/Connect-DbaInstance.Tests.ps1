@@ -1588,9 +1588,10 @@ Describe $CommandName -Tag IntegrationTests {
 
         It "opens the connection with the spelling of -Database" {
             # DB_NAME() gives the stored name, whatever spelling found the database, and Should -BeExactly compares by
-            # culture. The database the connection was opened with is the one later commands read from it.
-            $spelledAsDatabase = [string]::Equals($accentFromString.ConnectionContext.DatabaseName, $decomposedDb, [System.StringComparison]::Ordinal)
-            $spelledAsDatabase | Should -BeTrue -Because "the connection was opened with $($accentFromString.ConnectionContext.DatabaseName)"
+            # culture. So the test reads the database that the SqlConnection was opened with, from its connection string.
+            $openedBuilder = New-Object -TypeName Microsoft.Data.SqlClient.SqlConnectionStringBuilder -ArgumentList $accentFromString.ConnectionContext.SqlConnectionObject.ConnectionString
+            $spelledAsDatabase = [string]::Equals($openedBuilder.InitialCatalog, $decomposedDb, [System.StringComparison]::Ordinal)
+            $spelledAsDatabase | Should -BeTrue -Because "the connection was opened with the catalog $($openedBuilder.InitialCatalog)"
         }
     }
 
