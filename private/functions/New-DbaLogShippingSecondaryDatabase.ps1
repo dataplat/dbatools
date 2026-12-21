@@ -203,12 +203,19 @@ function New-DbaLogShippingSecondaryDatabase {
         }
     }
 
+    # Everything below that is part of a string literal in the T-SQL
+    $escapedSecondaryServer = "$SqlInstance".Replace("'", "''")
+    $escapedSecondaryDatabase = "$SecondaryDatabase".Replace("'", "''")
+    $escapedPrimaryServer = "$PrimaryServer".Replace("'", "''")
+    $escapedPrimaryDatabase = "$PrimaryDatabase".Replace("'", "''")
+    $escapedMonitorServer = "$MonitorServer".Replace("'", "''")
+
     # Set up the query
     $Query = "DECLARE @SP_Add_RetCode INT;
     EXEC @SP_Add_RetCode = master.sys.sp_add_log_shipping_secondary_database
-        @secondary_database = '$SecondaryDatabase'
-        ,@primary_server = '$PrimaryServer'
-        ,@primary_database = '$PrimaryDatabase'
+        @secondary_database = N'$escapedSecondaryDatabase'
+        ,@primary_server = N'$escapedPrimaryServer'
+        ,@primary_database = N'$escapedPrimaryDatabase'
         ,@restore_delay = $RestoreDelay
         ,@restore_all = $RestoreAll
         ,@restore_mode = $RestoreMode
@@ -276,28 +283,23 @@ function New-DbaLogShippingSecondaryDatabase {
             # The next section makes sure the settings are being synchronized with earlier versions
             if ($MonitorServer -and ($ServerSecondary.Version.Major -lt 12)) {
                 # Get the details of the primary database
-                $query = "SELECT * FROM msdb.dbo.log_shipping_monitor_secondary WHERE primary_database = '$PrimaryDatabase' AND primary_server = '$PrimaryServer'"
+                $query = "SELECT * FROM msdb.dbo.log_shipping_monitor_secondary WHERE primary_database = N'$escapedPrimaryDatabase' AND primary_server = N'$escapedPrimaryServer'"
                 $lsDetails = $ServerSecondary.Query($query)
 
                 # Setup the procedure script for adding the monitor for the primary
-                $query = "EXEC msdb.dbo.sp_processlogshippingmonitorsecondary @mode = $MonitorServerSecurityMode
-                    ,@secondary_server = '$SqlInstance'
-                    ,@secondary_database = '$SecondaryDatabase'
+                # The procedure runs on the monitor server and takes no login. The credential is used to connect.
+                $query = "EXEC msdb.dbo.sp_processlogshippingmonitorsecondary @mode = 1
+                    ,@secondary_server = N'$escapedSecondaryServer'
+                    ,@secondary_database = N'$escapedSecondaryDatabase'
                     ,@secondary_id = '$($lsDetails.secondary_id)'
                     ,@primary_server = '$($lsDetails.primary_server)'
-                    ,@primary_database = '$($lsDetails.primary_database)'
+                    ,@primary_database = N'$escapedPrimaryDatabase'
                     ,@restore_threshold = $RestoreThreshold
                     ,@threshold_alert = $([int]$lsDetails.threshold_alert)
                     ,@threshold_alert_enabled = $([int]$lsDetails.threshold_alert_enabled)
                     ,@history_retention_period = $([int]$lsDetails.history_retention_period)
-                    ,@monitor_server = '$MonitorServer'
+                    ,@monitor_server = N'$escapedMonitorServer'
                     ,@monitor_server_security_mode = $MonitorServerSecurityMode "
-
-                # Check the MonitorServerSecurityMode if it's SQL Server authentication
-                if ($MonitorServer -and $MonitorServerSecurityMode -eq 0 ) {
-                    $query += ",@monitor_server_login = N'$MonitorLogin'
-                        ,@monitor_server_password = N'$MonitorPassword' "
-                }
 
                 Write-Message -Message "Configuring monitor server for secondary database $SecondaryDatabase." -Level Verbose
                 Write-Message -Message "Executing query:`n$query" -Level Verbose
@@ -305,7 +307,7 @@ function New-DbaLogShippingSecondaryDatabase {
 
                 $query = "
                 UPDATE msdb.dbo.log_shipping_secondary
-                SET monitor_server = '$MonitorServer', user_specified_monitor = 1
+                SET monitor_server = N'$escapedMonitorServer', user_specified_monitor = 1
                 WHERE secondary_id = '$($lsDetails.secondary_id)'
                 "
 

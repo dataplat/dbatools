@@ -256,4 +256,205 @@ Describe $CommandName -Tag IntegrationTests {
             $setupResults.PrimaryDatabase | Should -Be $setupDatabase
         }
     }
+
+    Context "When the monitor server is accessed with a SQL Server login" {
+        BeforeDiscovery {
+            $monitorSides = @(
+                @{ MonitorSide = "Primary" }
+                @{ MonitorSide = "Secondary" }
+            )
+        }
+
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $monitorDatabase = "dbatoolsci_lsmonitor_$(Get-Random)"
+            $monitorLogin = "dbatoolsci_o'monitor$(Get-Random)"
+            $passwordMarker = "secret$(Get-Random)"
+            $monitorPath = Join-Path -Path $TestConfig.Temp -ChildPath "dbatoolsci_lsmonitor_$(Get-Random)"
+            $monitorCopyFolder = Join-Path -Path $monitorPath -ChildPath "copy"
+            # The folders of the database are created here and not by the command, because SQL Server does
+            # not see a new folder on a share for some seconds when the command looked for it before.
+            $null = New-Item -Path "$monitorPath\$monitorDatabase", "$monitorCopyFolder\$monitorDatabase" -ItemType Directory
+
+            $splatMonitorDatabase = @{
+                SqlInstance   = $TestConfig.InstanceHadr
+                Name          = $monitorDatabase
+                RecoveryModel = "Full"
+            }
+            $null = New-DbaDatabase @splatMonitorDatabase
+            $splatMonitorBackup = @{
+                SqlInstance = $TestConfig.InstanceHadr
+                Database    = $monitorDatabase
+                Path        = $monitorPath
+                Type        = "Full"
+            }
+            $null = Backup-DbaDatabase @splatMonitorBackup
+
+            # SQL Server takes itself for a remote monitor server when the name is not its own one. Then it
+            # creates a linked server and has to log in. Since SQL Server 2025 this connection is encrypted
+            # and needs a trusted certificate, so there the instance is its own monitor server.
+            $monitorServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceHadr
+            $loginLiteral = "N'" + $monitorLogin.Replace("'", "''") + "'"
+            $linkQuery = @"
+SELECT s.name
+FROM sys.servers AS s INNER JOIN sys.linked_logins AS l ON l.server_id = s.server_id
+WHERE s.name LIKE N'LOGSHIPLINK%' AND l.remote_name = $loginLiteral
+"@
+            $monitorNames = $monitorServer.Query("SELECT @@SERVERNAME AS ServerName, @@SERVICENAME AS ServiceName")
+            $remoteMonitorName = "localhost\$($monitorNames.ServiceName)" -replace "\\MSSQLSERVER$"
+            $usesRemoteMonitor = $monitorServer.VersionMajor -lt 17
+            $monitorName = if ($usesRemoteMonitor) { $remoteMonitorName } else { $monitorNames.ServerName }
+
+            $securePassword = ConvertTo-SecureString -String "o'$passwordMarker" -AsPlainText -Force
+            $wrongPassword = ConvertTo-SecureString -String "wrong'$passwordMarker" -AsPlainText -Force
+            $monitorCredential = New-Object -TypeName System.Management.Automation.PSCredential -ArgumentList $monitorLogin, $securePassword
+            $wrongCredential = New-Object -TypeName System.Management.Automation.PSCredential -ArgumentList $monitorLogin, $wrongPassword
+            # The login has no user in master, which the command does not need
+            $splatMonitorLogin = @{
+                SqlInstance    = $TestConfig.InstanceHadr
+                Login          = $monitorLogin
+                SecurePassword = $securePassword
+            }
+            $null = New-DbaLogin @splatMonitorLogin
+            $splatMonitorRole = @{
+                SqlInstance = $TestConfig.InstanceHadr
+                ServerRole  = "sysadmin"
+                Login       = $monitorLogin
+            }
+            $null = Add-DbaServerRoleMember @splatMonitorRole
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatMonitor = @{
+                SourceSqlInstance                  = $TestConfig.InstanceHadr
+                DestinationSqlInstance             = $TestConfig.InstanceHadr
+                Database                           = $monitorDatabase
+                SharedPath                         = $monitorPath -replace "^(.):", "\\$env:COMPUTERNAME\`$1`$"
+                IgnoreFileChecks                   = $true
+                CopyDestinationFolder              = $monitorCopyFolder
+                UseExistingFullBackup              = $true
+                BackupJob                          = "dbatoolsci_o'backup_"
+                CopyJob                            = "dbatoolsci_o'copy_"
+                RestoreJob                         = "dbatoolsci_o'restore_"
+                SecondaryDatabaseSuffix            = "_missing"
+                PrimaryMonitorServer               = $monitorName
+                PrimaryMonitorServerSecurityMode   = 0
+                PrimaryMonitorCredential           = $wrongCredential
+                SecondaryMonitorServer             = $monitorName
+                SecondaryMonitorServerSecurityMode = 0
+                SecondaryMonitorCredential         = $wrongCredential
+                WarningAction                      = "SilentlyContinue"
+            }
+
+            $missingResults = @{ }
+            $missingWarnings = @{ }
+            foreach ($side in "Primary", "Secondary") {
+                $splatMissing = $splatMonitor.Clone()
+                $splatMissing.Remove("$($side)MonitorCredential")
+                $missingResults[$side] = Invoke-DbaDbLogShipping @splatMissing
+                $missingWarnings[$side] = $WarnVar
+            }
+
+            $splatMonitor.SecondaryDatabaseSuffix = "_failed"
+            $splatMonitor.PrimaryMonitorServer = $remoteMonitorName
+            $failedResult = Invoke-DbaDbLogShipping @splatMonitor
+            $failedWarning = $WarnVar
+
+            $splatMonitor.SecondaryDatabaseSuffix = "_ls"
+            $splatMonitor.PrimaryMonitorServer = $monitorName
+            $splatMonitor.PrimaryMonitorCredential = $monitorCredential
+            $splatMonitor.SecondaryMonitorCredential = $monitorCredential
+            $monitorResult = Invoke-DbaDbLogShipping @splatMonitor
+            $monitorWarning = $WarnVar
+            $logMessages = Get-DbatoolsLog
+            $monitorLinks = $monitorServer.Query($linkQuery).name
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            try {
+                # Also after a setup that failed halfway: the primary part is configured first
+                $configuredQuery = "SELECT primary_database FROM msdb.dbo.log_shipping_primary_databases WHERE primary_database = N'$monitorDatabase'"
+                if ($monitorServer.Query($configuredQuery)) {
+                    $splatRemoveMonitor = @{
+                        PrimarySqlInstance      = $TestConfig.InstanceHadr
+                        SecondarySqlInstance    = $TestConfig.InstanceHadr
+                        Database                = $monitorDatabase
+                        RemoveSecondaryDatabase = $true
+                    }
+                    $null = Remove-DbaDbLogShipping @splatRemoveMonitor
+                }
+                $monitorDatabases = $monitorDatabase, "$($monitorDatabase)_missing", "$($monitorDatabase)_failed", "$($monitorDatabase)_ls"
+                $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceHadr -Database $monitorDatabases
+            } finally {
+                # The login is a sysadmin, so it is removed in any case. SQL Server keeps the linked server to
+                # the monitor server, with an open connection of the login.
+                foreach ($monitorLink in $monitorServer.Query($linkQuery).name) {
+                    $splatRemoveLink = @{
+                        SqlInstance  = $TestConfig.InstanceHadr
+                        LinkedServer = $monitorLink
+                        Force        = $true
+                    }
+                    $null = Remove-DbaLinkedServer @splatRemoveLink
+                }
+                $splatRemoveLogin = @{
+                    SqlInstance = $TestConfig.InstanceHadr
+                    Login       = $monitorLogin
+                    Force       = $true
+                }
+                $null = Remove-DbaLogin @splatRemoveLogin
+                Remove-Item -Path $monitorPath -Recurse -Force -ErrorAction SilentlyContinue
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Fails before the restore when the credential for the <MonitorSide> monitor server is missing" -ForEach $monitorSides {
+            @($missingResults[$MonitorSide]).Count | Should -Be 1
+            $missingResults[$MonitorSide].Result | Should -Be "Failed"
+            $missingResults[$MonitorSide].Comment | Should -Be "The $($MonitorSide)MonitorCredential cannot be empty"
+            $missingWarnings[$MonitorSide] | Should -BeLike "*The $($MonitorSide)MonitorCredential cannot be empty*"
+            Get-DbaDatabase -SqlInstance $TestConfig.InstanceHadr -Database "$($monitorDatabase)_missing" | Should -BeNullOrEmpty
+        }
+
+        It "Sets up log shipping when the login, the password and the job names contain an apostrophe" {
+            $monitorWarning | Should -BeNullOrEmpty
+            @($monitorResult).Count | Should -Be 1
+            $monitorResult.Result | Should -Be "Success"
+        }
+
+        It "Uses SQL Server authentication for the security mode 0" {
+            $securityModeQuery = @"
+SELECT monitor_server_security_mode FROM msdb.dbo.log_shipping_primary_databases WHERE primary_database = N'$monitorDatabase'
+UNION ALL
+SELECT monitor_server_security_mode FROM msdb.dbo.log_shipping_secondary WHERE primary_database = N'$monitorDatabase'
+"@
+            $securityModes = $monitorServer.Query($securityModeQuery).monitor_server_security_mode
+            $securityModes | Should -Be $false, $false
+        }
+
+        It "Connects to the monitor server with the login" {
+            if (-not $usesRemoteMonitor) {
+                Set-ItResult -Skipped -Because "the command cannot pass the connection options that SQL Server 2025 needs without a trusted certificate"
+            }
+            @($monitorLinks).Count | Should -Be 1
+            $monitorLinks | Should -BeLike "LOGSHIPLINK_LOCALHOST*"
+        }
+
+        It "Does not write the password to the log" {
+            foreach ($helperName in "New-DbaLogShippingPrimaryDatabase", "New-DbaLogShippingSecondaryPrimary") {
+                $helperMessages = ($logMessages | Where-Object FunctionName -eq $helperName).Message
+                $helperMessages | Where-Object { $PSItem -like "*@monitor_server_password = N'[*][*]*" } | Should -Not -BeNullOrEmpty -Because "$helperName logs its query"
+            }
+            @($logMessages | Where-Object { "$($PSItem.Message)" -like "*$passwordMarker*" }).Count | Should -Be 0
+        }
+
+        It "Does not show the password in the warning when the setup fails" {
+            $failedResult.Result | Should -Be "Failed"
+            @($failedWarning | Where-Object { $PSItem -like "*@monitor_server_password = N'[*][*]*" }).Count | Should -Be 1
+            @($failedWarning | Where-Object { $PSItem -like "*$passwordMarker*" }).Count | Should -Be 0
+        }
+    }
 }
