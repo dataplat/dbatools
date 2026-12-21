@@ -224,12 +224,6 @@ function New-DbaLogShippingPrimaryDatabase {
         # Get the username and password from the credential
         $MonitorLogin = $MonitorCredential.UserName
         $MonitorPassword = $MonitorCredential.GetNetworkCredential().Password
-
-        # Check if the user is in the database
-        if ($server.Databases['master'].Users.Name -notcontains $MonitorLogin) {
-            Stop-Function -Message "User $MonitorLogin for monitor login must be in the master database." -Target $SqlInstance
-            return
-        }
     }
 
     # Check if the database is present on the source sql server
@@ -247,16 +241,29 @@ function New-DbaLogShippingPrimaryDatabase {
         Write-Message -Message "Setting Threshold alert to $ThresholdAlertEnabled." -Level Verbose
     }
 
+    # Everything below that is part of a string literal in the T-SQL
+    $escapedDatabase = "$Database".Replace("'", "''")
+    $escapedBackupDirectory = $BackupDirectory.Replace("'", "''")
+    $escapedBackupShare = $BackupShare.Replace("'", "''")
+    $escapedBackupJob = $BackupJob.Replace("'", "''")
+    $escapedMonitorServer = "$MonitorServer".Replace("'", "''")
+    $escapedMonitorLogin = "$MonitorLogin".Replace("'", "''")
+    $escapedMonitorPassword = "$MonitorPassword".Replace("'", "''")
+
+    # The messages are kept in the log files, so they show the query without the password.
+    $passwordParameter = "@monitor_server_password = N'$escapedMonitorPassword'"
+    $maskedPasswordParameter = "@monitor_server_password = N'********'"
+
     # Set the log shipping primary
     $Query = "
         DECLARE @LS_BackupJobId AS UNIQUEIDENTIFIER
             ,@LS_PrimaryId AS UNIQUEIDENTIFIER
             ,@SP_Add_RetCode AS INT;
         EXEC @SP_Add_RetCode = master.dbo.sp_add_log_shipping_primary_database
-            @database = N'$Database'
-            ,@backup_directory = N'$BackupDirectory'
-            ,@backup_share = N'$BackupShare'
-            ,@backup_job_name = N'$BackupJob'
+            @database = N'$escapedDatabase'
+            ,@backup_directory = N'$escapedBackupDirectory'
+            ,@backup_share = N'$escapedBackupShare'
+            ,@backup_job_name = N'$escapedBackupJob'
             ,@backup_retention_period = $BackupRetention
             ,@backup_threshold = $BackupThreshold
             ,@history_retention_period = $HistoryRetention
@@ -268,18 +275,18 @@ function New-DbaLogShippingPrimaryDatabase {
     }
 
     if ($MonitorServer) {
-        $Query += ",@monitor_server = N'$MonitorServer'
+        $Query += ",@monitor_server = N'$escapedMonitorServer'
             ,@monitor_server_security_mode = $MonitorServerSecurityMode"
 
+        # Check the MonitorServerSecurityMode if it's SQL Server authentication
+        if ($MonitorServerSecurityMode -eq 0) {
+            $Query += "
+                    ,@monitor_server_login = N'$escapedMonitorLogin'
+                    ,$passwordParameter "
+        }
+
         #if ($MonitorServer -and ($SqlInstance.Version.Major -ge 16)) {
-        if ($server.Version.Major -ge 12) {
-            # Check the MonitorServerSecurityMode if it's SQL Server authentication
-            if ($MonitorServer -and $MonitorServerSecurityMode -eq 0 ) {
-                $Query += "
-                    ,@monitor_server_login = N'$MonitorLogin'
-                    ,@monitor_server_password = N'$MonitorPassword' "
-            }
-        } else {
+        if ($server.Version.Major -lt 12) {
             $Query += ",@ignoreremotemonitor = 1"
         }
     }
@@ -321,32 +328,24 @@ function New-DbaLogShippingPrimaryDatabase {
     if ($PSCmdlet.ShouldProcess($SqlServer, ("Configuring logshipping for primary database $Database on $SqlInstance"))) {
         try {
             Write-Message -Message "Configuring logshipping for primary database $Database." -Level Verbose
-            Write-Message -Message "Executing query:`n$Query" -Level Verbose
+            Write-Message -Message "Executing query:`n$($Query.Replace($passwordParameter, $maskedPasswordParameter))" -Level Verbose
             $null = $server.Query($Query)
 
             # For versions prior to SQL Server 2014, adding a monitor works in a different way.
             # The next section makes sure the settings are being synchronized with earlier versions
             if ($MonitorServer -and ($server.Version.Major -lt 12)) {
                 # Get the details of the primary database
-                $query = "SELECT * FROM msdb.dbo.log_shipping_monitor_primary WHERE primary_database = '$Database'"
+                $query = "SELECT * FROM msdb.dbo.log_shipping_monitor_primary WHERE primary_database = N'$escapedDatabase'"
                 $lsDetails = $server.Query($query)
 
                 # Setup the procedure script for adding the monitor for the primary
-                $query = "EXEC msdb.dbo.sp_processlogshippingmonitorprimary @mode = $MonitorServerSecurityMode
+                # The procedure runs on the monitor server and takes no login. The credential is used to connect.
+                $query = "EXEC msdb.dbo.sp_processlogshippingmonitorprimary @mode = 1
                     ,@primary_id = '$($lsDetails.primary_id)'
                     ,@primary_server = '$($lsDetails.primary_server)'
-                    ,@monitor_server = '$MonitorServer' "
-
-                # Check the MonitorServerSecurityMode if it's SQL Server authentication
-                if ($MonitorServer -and $MonitorServerSecurityMode -eq 0 ) {
-                    $query += "
-                    ,@monitor_server_login = N'$MonitorLogin'
-                    ,@monitor_server_password = N'$MonitorPassword' "
-                }
-
-                $query += "
-                    ,@monitor_server_security_mode = 1
-                    ,@primary_database = '$($lsDetails.primary_database)'
+                    ,@monitor_server = N'$escapedMonitorServer'
+                    ,@monitor_server_security_mode = $MonitorServerSecurityMode
+                    ,@primary_database = N'$escapedDatabase'
                     ,@backup_threshold = $($lsDetails.backup_threshold)
                     ,@threshold_alert = $($lsDetails.threshold_alert)
                     ,@threshold_alert_enabled = $([int]$lsDetails.threshold_alert_enabled)
@@ -359,7 +358,7 @@ function New-DbaLogShippingPrimaryDatabase {
 
                 $query = "
                     UPDATE msdb.dbo.log_shipping_primary_databases
-                    SET monitor_server = '$MonitorServer', user_specified_monitor = 1
+                    SET monitor_server = N'$escapedMonitorServer', user_specified_monitor = 1
                     WHERE primary_id = '$($lsDetails.primary_id)'
                 "
                 Write-Message -Message "Updating monitor information for the primary database $Database." -Level Verbose
@@ -370,7 +369,7 @@ function New-DbaLogShippingPrimaryDatabase {
             Write-Message -Message "$($_.Exception.InnerException.InnerException.InnerException.InnerException.Message)" -Level Warning
             # No -Continue here: no loop encloses this call, so the continue would escape into the
             # caller and bypass the catch that Invoke-DbaDbLogShipping wraps around this function.
-            Stop-Function -Message "Error executing the query.`n$($_.Exception.Message)`n$($Query)" -ErrorRecord $_ -Target $SqlInstance
+            Stop-Function -Message "Error executing the query.`n$($_.Exception.Message)`n$($Query.Replace($passwordParameter, $maskedPasswordParameter))" -ErrorRecord $_ -Target $SqlInstance
             return
         }
     }

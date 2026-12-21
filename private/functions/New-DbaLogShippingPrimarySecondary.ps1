@@ -97,7 +97,12 @@ function New-DbaLogShippingPrimarySecondary {
         return
     }
 
-    $Query = "SELECT primary_database FROM msdb.dbo.log_shipping_primary_databases WHERE primary_database = '$PrimaryDatabase'"
+    # Everything below that is part of a string literal in the T-SQL
+    $escapedPrimaryDatabase = "$PrimaryDatabase".Replace("'", "''")
+    $escapedSecondaryServer = "$SecondaryServer".Replace("'", "''")
+    $escapedSecondaryDatabase = "$SecondaryDatabase".Replace("'", "''")
+
+    $Query = "SELECT primary_database FROM msdb.dbo.log_shipping_primary_databases WHERE primary_database = N'$escapedPrimaryDatabase'"
 
     try {
         Write-Message -Message "Executing query:`n$Query" -Level Verbose
@@ -113,9 +118,9 @@ function New-DbaLogShippingPrimarySecondary {
 
     # Set the query for the log shipping primary and secondary
     $Query = "EXEC master.dbo.sp_add_log_shipping_primary_secondary
-        @primary_database = N'$PrimaryDatabase'
-        ,@secondary_server = N'$SecondaryServer'
-        ,@secondary_database = N'$SecondaryDatabase' "
+        @primary_database = N'$escapedPrimaryDatabase'
+        ,@secondary_server = N'$escapedSecondaryServer'
+        ,@secondary_database = N'$escapedSecondaryDatabase' "
 
     if ($serverPrimary.Version.Major -gt 9) {
         $Query += ",@overwrite = 1;"

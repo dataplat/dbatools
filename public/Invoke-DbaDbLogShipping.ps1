@@ -811,11 +811,11 @@ WHERE pd.primary_database = N'$escapedDatabaseName';
             $RestoreThreshold = 45
             Write-Message -Message "Restore Threshold set to $RestoreThreshold" -Level Verbose
         }
-        if (-not $PrimaryMonitorServerSecurityMode) {
+        if ($null -eq $PrimaryMonitorServerSecurityMode) {
             $PrimaryMonitorServerSecurityMode = 1
             Write-Message -Message "Primary monitor server security mode set to $PrimaryMonitorServerSecurityMode" -Level Verbose
         }
-        if (-not $SecondaryMonitorServerSecurityMode) {
+        if ($null -eq $SecondaryMonitorServerSecurityMode) {
             $SecondaryMonitorServerSecurityMode = 1
             Write-Message -Message "Secondary monitor server security mode set to $SecondaryMonitorServerSecurityMode" -Level Verbose
         }
@@ -1723,18 +1723,11 @@ WHERE pd.primary_database = N'$escapedPrimaryDatabase'
                 }
 
                 # Check the PrimaryMonitorServerSecurityMode if it's SQL Server authentication
-                if ($PrimaryMonitorServerSecurityMode -eq 0) {
-                    if ($PrimaryMonitorServerLogin) {
-                        $setupResult = "Failed"
-                        $comment = "The PrimaryMonitorServerLogin cannot be empty"
-                        Stop-Function -Message "The PrimaryMonitorServerLogin cannot be empty when using SQL Server authentication." -Target $SourceSqlInstance -Continue
-                    }
-
-                    if ($PrimaryMonitorServerPassword) {
-                        $setupResult = "Failed"
-                        $comment = "The PrimaryMonitorServerPassword cannot be empty"
-                        Stop-Function -Message "The PrimaryMonitorServerPassword cannot be empty when using SQL Server authentication." -Target $ -Continue
-                    }
+                # No -Continue here and below: it would advance the database loop past the status object.
+                if ($PrimaryMonitorServerSecurityMode -eq 0 -and -not $PrimaryMonitorCredential.UserName -and -not $AddSecondary) {
+                    $setupResult = "Failed"
+                    $comment = "The PrimaryMonitorCredential cannot be empty"
+                    Stop-Function -Message "The PrimaryMonitorCredential cannot be empty when using SQL Server authentication." -Target $SourceSqlInstance
                 }
 
                 # Check of the SecondaryMonitorServerSecurityMode value is of type string and set the integer value
@@ -1745,18 +1738,10 @@ WHERE pd.primary_database = N'$escapedPrimaryDatabase'
                 }
 
                 # Check the MonitorServerSecurityMode if it's SQL Server authentication
-                if ($SecondaryMonitorServerSecurityMode -eq 0) {
-                    if ($SecondaryMonitorServerLogin) {
-                        $setupResult = "Failed"
-                        $comment = "The SecondaryMonitorServerLogin cannot be empty"
-                        Stop-Function -Message "The SecondaryMonitorServerLogin cannot be empty when using SQL Server authentication." -Target $SourceSqlInstance -Continue
-                    }
-
-                    if ($SecondaryMonitorServerPassword) {
-                        $setupResult = "Failed"
-                        $comment = "The SecondaryMonitorServerPassword cannot be empty"
-                        Stop-Function -Message "The SecondaryMonitorServerPassword cannot be empty when using SQL Server authentication." -Target $SourceSqlInstance -Continue
-                    }
+                if ($SecondaryMonitorServerSecurityMode -eq 0 -and -not $SecondaryMonitorCredential.UserName -and $SecondaryMonitorServer) {
+                    $setupResult = "Failed"
+                    $comment = "The SecondaryMonitorCredential cannot be empty"
+                    Stop-Function -Message "The SecondaryMonitorCredential cannot be empty when using SQL Server authentication." -Target $destInstance
                 }
 
                 # Now that all the checks have been done we can start with the fun stuff !

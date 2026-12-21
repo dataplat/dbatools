@@ -252,12 +252,6 @@ function New-DbaLogShippingSecondaryPrimary {
             # Get the username and password from the credential
             $MonitorLogin = $MonitorCredential.UserName
             $MonitorPassword = $MonitorCredential.GetNetworkCredential().Password
-
-            # Check if the user is in the database
-            if ($ServerSecondary.Databases['master'].Users.Name -notcontains $MonitorLogin) {
-                Stop-Function -Message "User $MonitorLogin for monitor login must be in the master database." -Target $SqlInstance
-                return
-            }
         }
 
         # Check if the database is present on the primary sql server
@@ -267,6 +261,21 @@ function New-DbaLogShippingSecondaryPrimary {
         }
     }
 
+    # Everything below that is part of a string literal in the T-SQL
+    $escapedPrimaryServer = "$PrimaryServer".Replace("'", "''")
+    $escapedPrimaryDatabase = "$PrimaryDatabase".Replace("'", "''")
+    $escapedBackupSourceDirectory = $BackupSourceDirectory.Replace("'", "''")
+    $escapedBackupDestinationDirectory = "$BackupDestinationDirectory".Replace("'", "''")
+    $escapedCopyJob = $CopyJob.Replace("'", "''")
+    $escapedRestoreJob = $RestoreJob.Replace("'", "''")
+    $escapedMonitorServer = "$MonitorServer".Replace("'", "''")
+    $escapedMonitorLogin = "$MonitorLogin".Replace("'", "''")
+    $escapedMonitorPassword = "$MonitorPassword".Replace("'", "''")
+
+    # The messages are kept in the log files, so they show the query without the password.
+    $passwordParameter = "@monitor_server_password = N'$escapedMonitorPassword'"
+    $maskedPasswordParameter = "@monitor_server_password = N'********'"
+
     # Set up the query
     $Query = "
         DECLARE @LS_Secondary__CopyJobId AS UNIQUEIDENTIFIER;
@@ -274,26 +283,26 @@ function New-DbaLogShippingSecondaryPrimary {
         DECLARE @LS_Secondary__SecondaryId AS UNIQUEIDENTIFIER;
         DECLARE @SP_Add_RetCode AS INT;
         EXEC @SP_Add_RetCode = master.dbo.sp_add_log_shipping_secondary_primary
-                @primary_server = N'$PrimaryServer'
-                ,@primary_database = N'$PrimaryDatabase'
-                ,@backup_source_directory = N'$BackupSourceDirectory'
-                ,@backup_destination_directory = N'$BackupDestinationDirectory'
-                ,@copy_job_name = N'$CopyJob'
-                ,@restore_job_name = N'$RestoreJob'
+                @primary_server = N'$escapedPrimaryServer'
+                ,@primary_database = N'$escapedPrimaryDatabase'
+                ,@backup_source_directory = N'$escapedBackupSourceDirectory'
+                ,@backup_destination_directory = N'$escapedBackupDestinationDirectory'
+                ,@copy_job_name = N'$escapedCopyJob'
+                ,@restore_job_name = N'$escapedRestoreJob'
                 ,@file_retention_period = $FileRetentionPeriod
                 ,@copy_job_id = @LS_Secondary__CopyJobId OUTPUT
                 ,@restore_job_id = @LS_Secondary__RestoreJobId OUTPUT
                 ,@secondary_id = @LS_Secondary__SecondaryId OUTPUT "
 
     if ($MonitorServer) {
-        $Query += ",@monitor_server = N'$MonitorServer'
+        $Query += ",@monitor_server = N'$escapedMonitorServer'
                 ,@monitor_server_security_mode = $($MonitorServerSecurityMode) "
     }
 
     # Check the MonitorServerSecurityMode if it's SQL Server authentication
     if ($MonitorServerSecurityMode -eq 0 -and $MonitorServer) {
-        $Query += ",@monitor_server_login = N'$MonitorLogin'
-            ,@monitor_server_password = N'$MonitorPassword' "
+        $Query += ",@monitor_server_login = N'$escapedMonitorLogin'
+            ,$passwordParameter "
     }
 
     if ($ServerSecondary.Version.Major -gt 9) {
@@ -329,7 +338,7 @@ function New-DbaLogShippingSecondaryPrimary {
     if ($PSCmdlet.ShouldProcess($SqlServer, ("Configuring logshipping making settings for the primary database to secondary database on $SqlInstance"))) {
         try {
             Write-Message -Message "Configuring logshipping making settings for the primary database." -Level Verbose
-            Write-Message -Message "Executing query:`n$Query" -Level Verbose
+            Write-Message -Message "Executing query:`n$($Query.Replace($passwordParameter, $maskedPasswordParameter))" -Level Verbose
             $null = $ServerSecondary.Query($Query)
         } catch {
             Write-Message -Message "$($_.Exception.InnerException.InnerException.InnerException.InnerException.Message)" -Level Warning
