@@ -397,6 +397,43 @@ WHERE a.name = '$testAlertName'
             $alertCheck.AlertName | Should -Be $testAlertName
             $alertCheck.JobName | Should -Be $testJobWithAlert
         }
+
+        It "preserves alert-to-job link when copying with -Force and -NewName" {
+            $testJobRenamed = "dbatoolsci_copyjob_alert_renamed"
+            try {
+                $null = New-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $testJobRenamed
+                $splatLinkAlert = @{
+                    SqlInstance     = $TestConfig.InstanceCopy2
+                    Database        = "msdb"
+                    Query           = "EXEC dbo.sp_update_alert @name = @alertName, @job_name = @jobName"
+                    SqlParameter    = @{ alertName = $testAlertName; jobName = $testJobRenamed }
+                    EnableException = $true
+                }
+                $null = Invoke-DbaQuery @splatLinkAlert
+
+                $splatCopyRenamed = @{
+                    Source      = $TestConfig.InstanceCopy1
+                    Destination = $TestConfig.InstanceCopy2
+                    Job         = $testJobWithAlert
+                    NewName     = $testJobRenamed
+                    Force       = $true
+                }
+                $result = Copy-DbaAgentJob @splatCopyRenamed
+
+                $WarnVar | Should -BeNullOrEmpty
+                $result.Status | Should -Be "Successful"
+
+                $splatLinkedJob = @{
+                    SqlInstance  = $TestConfig.InstanceCopy2
+                    Database     = "msdb"
+                    Query        = "SELECT j.name FROM dbo.sysalerts AS a INNER JOIN dbo.sysjobs AS j ON j.job_id = a.job_id WHERE a.name = @alertName"
+                    SqlParameter = @{ alertName = $testAlertName }
+                }
+                (Invoke-DbaQuery @splatLinkedJob).name | Should -Be $testJobRenamed
+            } finally {
+                $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $testJobRenamed | Remove-DbaAgentJob
+            }
+        }
     }
 
     Context "-NewName parameter" {
@@ -452,6 +489,69 @@ WHERE a.name = '$testAlertName'
             $result.Status | Should -Be "Successful"
             $renamedJob = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job "dbatoolsci_newname_renamed"
             $renamedJob | Should -Not -BeNullOrEmpty
+        }
+    }
+
+    Context "Names with special characters" {
+        BeforeDiscovery {
+            $newNameCases = @(
+                @{ Description = "an apostrophe in the source name"; SourceName = "dbatoolsci_special_sou'rce"; TargetName = "dbatoolsci_special_target1" }
+                @{ Description = "an apostrophe in the new name"; SourceName = "dbatoolsci_special_source"; TargetName = "dbatoolsci_special_tar'get2" }
+                @{ Description = "a regular expression substitution in the new name"; SourceName = "dbatoolsci_special_source"; TargetName = "dbatoolsci_special_`$&_target3" }
+            )
+        }
+
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $specialLogin = "dbatoolsci_special_ow'ner"
+            $specialOwnerJob = "dbatoolsci_special_ownerjob"
+            $specialPassword = ConvertTo-SecureString -String "GoodPass1234!" -AsPlainText -Force
+
+            $null = New-DbaLogin -SqlInstance $TestConfig.InstanceCopy1 -Login $specialLogin -SecurePassword $specialPassword
+            $null = New-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1 -Job $specialOwnerJob -OwnerLogin $specialLogin
+            $null = New-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1 -Job "dbatoolsci_special_source"
+            $null = New-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1 -Job "dbatoolsci_special_sou'rce"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 | Where-Object Name -like "dbatoolsci_special_*" | Remove-DbaAgentJob
+            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceCopy1 -Login $specialLogin
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "sets the owner to sa with -Force when the name of the missing login has an apostrophe" {
+            $splatCopyOwner = @{
+                Source      = $TestConfig.InstanceCopy1
+                Destination = $TestConfig.InstanceCopy2
+                Job         = $specialOwnerJob
+                Force       = $true
+            }
+            $result = Copy-DbaAgentJob @splatCopyOwner
+
+            $result.Status | Should -Be "Successful"
+            $saLoginName = (Get-DbaLogin -SqlInstance $TestConfig.InstanceCopy2 | Where-Object Id -eq 1).Name
+            (Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $specialOwnerJob).OwnerLoginName | Should -Be $saLoginName
+        }
+
+        It "copies the job to the new name with <Description>" -ForEach $newNameCases {
+            $splatCopySpecial = @{
+                Source      = $TestConfig.InstanceCopy1
+                Destination = $TestConfig.InstanceCopy2
+                Job         = $SourceName
+                NewName     = $TargetName
+            }
+            $result = Copy-DbaAgentJob @splatCopySpecial
+
+            $result.Status | Should -Be "Successful"
+            $result.Name | Should -Be $TargetName
+            (Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $TargetName).Name | Should -Be $TargetName
+            Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $SourceName | Should -BeNullOrEmpty
         }
     }
 }
