@@ -3563,3 +3563,468 @@ ALTER LOGIN [$sessionSaName] ENABLE;
         }
     }
 }
+
+Describe $CommandName -Tag IntegrationTests {
+    BeforeDiscovery {
+        # Two logins whose names differ only in case exist on a case sensitive instance only. No CI environment has such an
+        # instance, so InstanceCaseSensitive comes from a lab configuration, and these tests skip themselves everywhere else.
+        $hasCaseSensitive = -not [string]::IsNullOrWhiteSpace($TestConfig.InstanceCaseSensitive)
+    }
+
+    Context "Login names in another case match where the servers ignore case" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $ignoreRandom = Get-Random
+            $ignoreLoginName = "dbatoolsci_CaseIgnore_$ignoreRandom"
+            $ignoreUpperName = $ignoreLoginName.ToUpperInvariant()
+            $ignoreNewName = "dbatoolsci_ignorenew_$ignoreRandom"
+            $ignoreOrdinalName = "dbatoolsci_ignoreordinal_$ignoreRandom"
+            $ignoreWrongName = "dbatoolsci_ignorewrong_$ignoreRandom"
+            $ignoreDbName = "dbatoolsci_ignoredb_$ignoreRandom"
+
+            # The destination has the login in upper case, and it owns a database there
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query "CREATE LOGIN [$ignoreLoginName] WITH PASSWORD = N'dbatools.IO_$ignoreRandom', CHECK_POLICY = OFF"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query "CREATE LOGIN [$ignoreUpperName] WITH PASSWORD = N'dbatools.IO_$ignoreRandom', CHECK_POLICY = OFF"
+            $splatIgnoreDb = @{
+                SqlInstance = $TestConfig.InstanceCopy2
+                Name        = $ignoreDbName
+                Owner       = $ignoreUpperName
+            }
+            $null = New-DbaDatabase @splatIgnoreDb
+            # A hashtable written as @{ } ignores the case of its keys, one created like these does not
+            $ordinalTable = New-Object -TypeName System.Collections.Hashtable -ArgumentList ([System.StringComparer]::Ordinal)
+            $ordinalTable.Add($ignoreUpperName, $ignoreOrdinalName)
+            $exactTable = New-Object -TypeName System.Collections.Hashtable -ArgumentList ([System.StringComparer]::Ordinal)
+            foreach ($otherSpelling in $ignoreUpperName, $ignoreLoginName.ToLowerInvariant(), $ignoreLoginName.Replace("Case", "cASE")) {
+                $exactTable.Add($otherSpelling, $ignoreWrongName)
+            }
+            $exactTable.Add($ignoreLoginName, $ignoreNewName)
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatIgnoreCopy = @{
+                Source      = $TestConfig.InstanceCopy1
+                Destination = $TestConfig.InstanceCopy2
+                Login       = $ignoreUpperName
+                NewSid      = $true
+            }
+            $ignoreExcludeResult = Copy-DbaLogin @splatIgnoreCopy -ExcludeLogin $ignoreUpperName
+            $ignoreExcludeWarning = $WarnVar
+            $ignoreRenameResult = Copy-DbaLogin @splatIgnoreCopy -LoginRenameHashtable @{ $ignoreUpperName = $ignoreNewName }
+            $ignoreOrdinalResult = Copy-DbaLogin @splatIgnoreCopy -LoginRenameHashtable $ordinalTable
+            # Skipped, because the login of that name exists by now
+            $ignoreExactResult = Copy-DbaLogin @splatIgnoreCopy -LoginRenameHashtable $exactTable
+            $ignoreForceResult = Copy-DbaLogin @splatIgnoreCopy -Force
+            $ignoreForceWarning = $WarnVar
+
+            $splatIgnoreState = @{
+                SqlInstance     = $TestConfig.InstanceCopy2
+                Query           = "SELECT SUSER_SNAME(owner_sid) AS OwnerName, SUSER_SNAME(0x01) AS SaName FROM sys.databases WHERE name = N'$ignoreDbName'"
+                EnableException = $true
+            }
+            $ignoreState = Invoke-DbaQuery @splatIgnoreState
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Get-DbaDatabase -SqlInstance $TestConfig.InstanceCopy2 -Database $ignoreDbName | Remove-DbaDatabase
+            $splatIgnoreLogins = @{
+                SqlInstance = $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2
+                Login       = $ignoreLoginName, $ignoreNewName, $ignoreOrdinalName, $ignoreWrongName
+            }
+            $null = Get-DbaLogin @splatIgnoreLogins | Remove-DbaLogin -Force
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Excludes the login" {
+            $ignoreExcludeResult | Should -BeNullOrEmpty
+            $ignoreExcludeWarning | Should -BeNullOrEmpty
+        }
+
+        It "Renames the login with a hashtable that ignores case and with one that does not" {
+            $ignoreRenameResult.Status | Should -Be "Successful"
+            $ignoreRenameResult.Name | Should -Be $ignoreNewName
+            $ignoreOrdinalResult.Status | Should -Be "Successful"
+            $ignoreOrdinalResult.Name | Should -Be $ignoreOrdinalName
+        }
+
+        It "Takes the key that is spelled like the login when several keys match" {
+            $ignoreExactResult.Name | Should -Be $ignoreNewName
+        }
+
+        It "Replaces the login and gives its database to sa" {
+            $ignoreForceWarning | Should -BeNullOrEmpty
+            $ignoreForceResult.Status | Should -Be "Successful"
+            $ignoreForceResult.Name | Should -BeExactly $ignoreLoginName
+            $ignoreState.OwnerName | Should -Be $ignoreState.SaName
+        }
+    }
+
+    Context "Nothing is exported for a login that does not exist" {
+        BeforeAll {
+            $missingFile = Join-Path -Path $TestConfig.Temp -ChildPath "dbatoolsci_missinglogin_$(Get-Random).sql"
+            $splatMissingExport = @{
+                Source        = $TestConfig.InstanceCopy1
+                OutFile       = $missingFile
+                Login         = "dbatoolsci_missinglogin_$(Get-Random)"
+                WarningAction = "SilentlyContinue"
+            }
+            $missingExportResult = Copy-DbaLogin @splatMissingExport
+            $missingExportWarning = $WarnVar
+        }
+
+        AfterAll {
+            Remove-Item -Path $missingFile -ErrorAction SilentlyContinue
+        }
+
+        It "Warns and does not write the other logins to the file" {
+            $missingExportResult | Should -BeNullOrEmpty
+            @($missingExportWarning).Count | Should -Be 1
+            "$missingExportWarning" | Should -BeLike "*not found on source instance*"
+            Test-Path -Path $missingFile | Should -BeFalse
+        }
+    }
+
+    Context "Logins of a case sensitive source whose names differ only in case are told apart" -Skip:(-not $hasCaseSensitive) {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $pairRandom = Get-Random
+            $pairName = "dbatoolsci_CasePair_$pairRandom"
+            $pairLowerName = $pairName.ToLowerInvariant()
+            $pairObject = "dbatoolsci_pairobject_$pairRandom"
+            $pairLowerObject = "dbatoolsci_pairlowerobject_$pairRandom"
+            $pairSource = $TestConfig.InstanceCaseSensitive
+            # Drops the logins that a copy below created, because the next copy needs their SIDs again
+            $dropPairQuery = @"
+DECLARE @dropLogins nvarchar(max) = N'';
+SELECT @dropLogins += N'DROP LOGIN ' + QUOTENAME(name) + N';'
+FROM sys.sql_logins
+WHERE name IN (N'$pairName', N'$pairLowerName', N'$($pairName)_new', N'$($pairName)_first', N'$($pairName)_second');
+EXEC (@dropLogins);
+"@
+            $splatDropPair = @{
+                SqlInstance     = $TestConfig.InstanceCopy2
+                Query           = $dropPairQuery
+                EnableException = $true
+            }
+            $splatPairLogins = @{
+                SqlInstance     = $TestConfig.InstanceCopy2
+                Query           = "SELECT name FROM sys.sql_logins WHERE name IN (N'$pairName', N'$($pairName)_new', N'$($pairName)_first', N'$($pairName)_second') ORDER BY name"
+                EnableException = $true
+            }
+            $pairOwnerQuery = @"
+SELECT N'database ' + name AS ObjectName, SUSER_SNAME(owner_sid) AS OwnerName FROM sys.databases WHERE name = N'$pairLowerObject'
+UNION ALL
+SELECT N'job ' + name, SUSER_SNAME(owner_sid) FROM msdb.dbo.sysjobs WHERE name IN (N'$pairObject', N'$pairLowerObject')
+"@
+            $splatPairOwner = @{
+                SqlInstance     = $TestConfig.InstanceCopy2
+                Query           = $pairOwnerQuery
+                EnableException = $true
+            }
+
+            # Both instances have the same database and the same two jobs. On the source each login owns one of the jobs, and
+            # the second one also owns the database, in which the first one is a user.
+            $createPairQuery = @"
+CREATE LOGIN [$pairName] WITH PASSWORD = N'dbatools.IO_$pairRandom', CHECK_POLICY = OFF;
+CREATE LOGIN [$pairLowerName] WITH PASSWORD = N'dbatools.IO_$pairRandom', CHECK_POLICY = OFF;
+"@
+            $null = Invoke-DbaQuery -SqlInstance $pairSource -Query $createPairQuery
+            $null = New-DbaDatabase -SqlInstance $pairSource, $TestConfig.InstanceCopy2 -Name $pairLowerObject
+            $createPairJobQuery = "EXEC msdb.dbo.sp_add_job @job_name = N'$pairObject'; EXEC msdb.dbo.sp_add_job @job_name = N'$pairLowerObject';"
+            $null = Invoke-DbaQuery -SqlInstance $pairSource, $TestConfig.InstanceCopy2 -Query $createPairJobQuery
+            $ownPairQuery = @"
+EXEC msdb.dbo.sp_update_job @job_name = N'$pairObject', @owner_login_name = N'$pairName';
+EXEC msdb.dbo.sp_update_job @job_name = N'$pairLowerObject', @owner_login_name = N'$pairLowerName';
+ALTER AUTHORIZATION ON DATABASE::[$pairLowerObject] TO [$pairLowerName];
+USE [$pairLowerObject];
+CREATE USER [$pairName] FOR LOGIN [$pairName];
+"@
+            $null = Invoke-DbaQuery -SqlInstance $pairSource -Query $ownPairQuery
+            $pairOwnerBefore = Invoke-DbaQuery @splatPairOwner
+
+            $pairTable = New-Object -TypeName System.Collections.Hashtable -ArgumentList ([System.StringComparer]::Ordinal)
+            $pairTable.Add($pairName, "$($pairName)_first")
+            $pairTable.Add($pairLowerName, "$($pairName)_second")
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatPairCopy = @{
+                Source                = $pairSource
+                Destination           = $TestConfig.InstanceCopy2
+                Login                 = $pairName, $pairLowerName
+                ExcludePermissionSync = $true
+            }
+            $pairRenameResult = Copy-DbaLogin @splatPairCopy -LoginRenameHashtable @{ $pairName = "$($pairName)_new" }
+            $pairRenameLogins = (Invoke-DbaQuery @splatPairLogins).name
+            $null = Invoke-DbaQuery @splatDropPair
+            $pairTableResult = Copy-DbaLogin @splatPairCopy -LoginRenameHashtable $pairTable
+            $pairTableLogins = (Invoke-DbaQuery @splatPairLogins).name
+            $null = Invoke-DbaQuery @splatDropPair
+            # The third spelling does not exist on the source
+            $splatPairMissing = $splatPairCopy.Clone()
+            $splatPairMissing.Login = $pairName, $pairName.ToUpperInvariant()
+            $pairMissingResult = Copy-DbaLogin @splatPairMissing -WarningAction SilentlyContinue
+            $pairMissingWarning = $WarnVar
+            $null = Invoke-DbaQuery @splatDropPair
+            # Last, with the permissions, because the login owns a job and has a user on the destination after it
+            $splatPairCopy.ExcludePermissionSync = $false
+            $pairExcludeResult = Copy-DbaLogin @splatPairCopy -ExcludeLogin $pairLowerName
+            $pairExcludeLogins = (Invoke-DbaQuery @splatPairLogins).name
+            $pairOwnerAfter = Invoke-DbaQuery @splatPairOwner
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $dropPairJobQuery = @"
+IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs WHERE name = N'$pairObject') EXEC msdb.dbo.sp_delete_job @job_name = N'$pairObject';
+IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs WHERE name = N'$pairLowerObject') EXEC msdb.dbo.sp_delete_job @job_name = N'$pairLowerObject';
+"@
+            $null = Invoke-DbaQuery -SqlInstance $pairSource, $TestConfig.InstanceCopy2 -Query $dropPairJobQuery
+            $null = Get-DbaDatabase -SqlInstance $pairSource, $TestConfig.InstanceCopy2 -Database $pairLowerObject | Remove-DbaDatabase
+            $null = Invoke-DbaQuery -SqlInstance $pairSource, $TestConfig.InstanceCopy2 -Query $dropPairQuery
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Excludes only the login of the exact name" {
+            @($pairExcludeResult).Count | Should -Be 1
+            $pairExcludeResult.Status | Should -Be "Successful"
+            $pairExcludeResult.SourceLogin | Should -BeExactly $pairName
+            $pairExcludeLogins | Should -BeExactly $pairName
+        }
+
+        It "Gives the copied login its own job, but not the job and the database of the other login" {
+            ($pairOwnerAfter | Where-Object ObjectName -eq "job $pairObject").OwnerName | Should -BeExactly $pairName
+            foreach ($otherObject in "job $pairLowerObject", "database $pairLowerObject") {
+                $ownerBefore = ($pairOwnerBefore | Where-Object ObjectName -eq $otherObject).OwnerName
+                $ownerBefore | Should -Not -BeNullOrEmpty
+                ($pairOwnerAfter | Where-Object ObjectName -eq $otherObject).OwnerName | Should -BeExactly $ownerBefore
+            }
+        }
+
+        It "Renames only the login of the exact name" {
+            @($pairRenameResult).Count | Should -Be 2
+            $pairRenameResult.Status | Should -Be "Successful", "Successful"
+            ($pairRenameResult | Where-Object SourceLogin -ceq $pairName).Name | Should -BeExactly "$($pairName)_new"
+            $pairRenameLogins | Should -BeExactly $pairLowerName, "$($pairName)_new"
+        }
+
+        It "Renames both logins with a hashtable that tells their names apart" {
+            @($pairTableResult).Count | Should -Be 2
+            $pairTableResult.Status | Should -Be "Successful", "Successful"
+            ($pairTableResult | Where-Object SourceLogin -ceq $pairName).Name | Should -BeExactly "$($pairName)_first"
+            ($pairTableResult | Where-Object SourceLogin -ceq $pairLowerName).Name | Should -BeExactly "$($pairName)_second"
+            $pairTableLogins | Should -BeExactly "$($pairName)_first", "$($pairName)_second"
+        }
+
+        It "Warns about a name that the source has only in another case" {
+            @($pairMissingResult).Count | Should -Be 1
+            @($pairMissingWarning).Count | Should -Be 1
+            "$pairMissingWarning" | Should -BeLikeExactly "*'$($pairName.ToUpperInvariant())' not found on source instance*"
+        }
+    }
+
+    Context "Only the login of the exact name is replaced on a case sensitive destination" -Skip:(-not $hasCaseSensitive) {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $exactRandom = Get-Random
+            $exactDestination = $TestConfig.InstanceCaseSensitive
+            $exactName = "dbatoolsci_CaseExact_$exactRandom"
+            $exactLowerName = $exactName.ToLowerInvariant()
+            $exactObject = "dbatoolsci_exact_$exactRandom"
+            $exactLowerObject = "dbatoolsci_exactlower_$exactRandom"
+            $exactJob = "dbatoolsci_CaseJob_$exactRandom"
+            $exactLowerJob = $exactJob.ToLowerInvariant()
+            $exactDefaultName = "dbatoolsci_exactdefault_$exactRandom"
+            $exactDefaultDb = "dbatoolsci_CaseDefault_$exactRandom"
+            $exactPassword = "dbatools.IO_$([guid]::NewGuid())"
+            # sa is principal 1 of both instances, whatever its name is. The cleanup gives it the name it had.
+            $exactSaNameQuery = "SELECT name FROM sys.server_principals WHERE principal_id = 1"
+            $exactSaName = (Invoke-DbaQuery -SqlInstance $exactDestination -Query $exactSaNameQuery).name
+            $exactSourceSaName = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query $exactSaNameQuery).name
+            $exactOtherSaName = $exactSourceSaName.ToUpperInvariant()
+            if ($exactOtherSaName -ceq $exactSourceSaName) {
+                $exactOtherSaName = $exactSourceSaName.ToLowerInvariant()
+            }
+            $renameExactSaQuery = @"
+DECLARE @renameSa nvarchar(max) = N'ALTER LOGIN ' + QUOTENAME((SELECT name FROM sys.server_principals WHERE principal_id = 1)) + N' WITH NAME = ' + QUOTENAME(@NewName);
+IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE principal_id = 1 AND name = @NewName) EXEC (@renameSa);
+"@
+            $splatRenameExactSa = @{
+                SqlInstance     = $exactDestination
+                Query           = $renameExactSaQuery
+                SqlParameter    = @{ NewName = $exactOtherSaName }
+                EnableException = $true
+            }
+            $splatRestoreExactSa = @{
+                SqlInstance     = $exactDestination
+                Query           = $renameExactSaQuery
+                SqlParameter    = @{ NewName = $exactSaName }
+                EnableException = $true
+            }
+
+            # The source has the first login only, which owns a job, and a login whose default database the destination has
+            # only in lower case
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceCopy1 -Name $exactDefaultDb
+            $exactSourceQuery = @"
+CREATE LOGIN [$exactName] WITH PASSWORD = N'$exactPassword', CHECK_POLICY = OFF;
+CREATE LOGIN [$exactDefaultName] WITH PASSWORD = N'$exactPassword', CHECK_POLICY = OFF, DEFAULT_DATABASE = [$exactDefaultDb];
+EXEC msdb.dbo.sp_add_job @job_name = N'$exactJob', @owner_login_name = N'$exactName';
+"@
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query $exactSourceQuery
+
+            # Both logins of the destination own a database and a job, and both are connected. The job that the login owns on
+            # the source has a counterpart whose name differs only in case.
+            $null = New-DbaDatabase -SqlInstance $exactDestination -Name $exactObject, $exactLowerObject, $exactDefaultDb.ToLowerInvariant()
+            $exactDestQuery = @"
+CREATE LOGIN [$exactName] WITH PASSWORD = N'$exactPassword', CHECK_POLICY = OFF;
+CREATE LOGIN [$exactLowerName] WITH PASSWORD = N'$exactPassword', CHECK_POLICY = OFF;
+ALTER SERVER ROLE sysadmin ADD MEMBER [$exactLowerName];
+ALTER AUTHORIZATION ON DATABASE::[$exactObject] TO [$exactName];
+ALTER AUTHORIZATION ON DATABASE::[$exactLowerObject] TO [$exactLowerName];
+EXEC msdb.dbo.sp_add_job @job_name = N'$exactObject', @owner_login_name = N'$exactName';
+EXEC msdb.dbo.sp_add_job @job_name = N'$exactLowerObject', @owner_login_name = N'$exactLowerName';
+EXEC msdb.dbo.sp_add_job @job_name = N'$exactJob', @owner_login_name = N'$exactLowerName';
+EXEC msdb.dbo.sp_add_job @job_name = N'$exactLowerJob', @owner_login_name = N'$exactLowerName';
+"@
+            $null = Invoke-DbaQuery -SqlInstance $exactDestination -Query $exactDestQuery
+            $exactConnections = foreach ($sessionLogin in $exactName, $exactLowerName) {
+                $connectionString = New-Object -TypeName Microsoft.Data.SqlClient.SqlConnectionStringBuilder
+                $connectionString["Data Source"] = $exactDestination
+                $connectionString["User ID"] = $sessionLogin
+                $connectionString["Password"] = $exactPassword
+                $connectionString["Pooling"] = $false
+                $connectionString["TrustServerCertificate"] = $true
+                $sessionConnection = New-Object -TypeName Microsoft.Data.SqlClient.SqlConnection -ArgumentList $connectionString.ConnectionString
+                $sessionConnection.Open()
+                $sessionConnection
+            }
+            $exactStateQuery = @"
+SELECT N'database ' + name AS ObjectName, SUSER_SNAME(owner_sid) AS OwnerName FROM sys.databases WHERE name IN (N'$exactObject', N'$exactLowerObject')
+UNION ALL
+SELECT N'job ' + name, SUSER_SNAME(owner_sid) FROM msdb.dbo.sysjobs WHERE name IN (N'$exactObject', N'$exactLowerObject', N'$exactJob', N'$exactLowerJob')
+UNION ALL
+SELECT N'session', login_name FROM sys.dm_exec_sessions WHERE login_name IN (N'$exactName', N'$exactLowerName')
+"@
+            $splatExactState = @{
+                SqlInstance     = $exactDestination
+                Query           = $exactStateQuery
+                EnableException = $true
+            }
+            $splatExactDefaultDb = @{
+                SqlInstance     = $exactDestination
+                Query           = "SELECT default_database_name FROM sys.sql_logins WHERE name = N'$exactDefaultName'"
+                EnableException = $true
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatExactCopy = @{
+                Source               = $TestConfig.InstanceCopy1
+                Destination          = $exactDestination
+                Login                = $exactName
+                Force                = $true
+                KillActiveConnection = $true
+            }
+            $exactResult = Copy-DbaLogin @splatExactCopy
+            $exactWarning = $WarnVar
+            $exactState = Invoke-DbaQuery @splatExactState
+
+            # Connected as the other login, which is not the one that is replaced
+            $exactSecurePassword = ConvertTo-SecureString -String $exactPassword -AsPlainText -Force
+            $exactCredential = New-Object -TypeName System.Management.Automation.PSCredential -ArgumentList $exactLowerName, $exactSecurePassword
+            $exactConnectedResult = Copy-DbaLogin @splatExactCopy -DestinationSqlCredential $exactCredential
+
+            $splatExactDefault = @{
+                Source        = $TestConfig.InstanceCopy1
+                Destination   = $exactDestination
+                Login         = $exactDefaultName
+                WarningAction = "SilentlyContinue"
+            }
+            $exactDefaultResult = Copy-DbaLogin @splatExactDefault
+            $exactDefaultWarning = $WarnVar
+
+            $exactDefaultDbAfter = (Invoke-DbaQuery @splatExactDefaultDb).default_database_name
+
+            $null = Invoke-DbaQuery @splatRenameExactSa
+            $exactSyncResult = Copy-DbaLogin @splatExactDefault -SyncSaName
+            $exactSyncedSaName = (Invoke-DbaQuery -SqlInstance $exactDestination -Query $exactSaNameQuery).name
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            foreach ($exactConnection in $exactConnections) {
+                $exactConnection.Dispose()
+            }
+            try {
+                $null = Invoke-DbaQuery @splatRestoreExactSa
+                $exactDropJobQuery = @"
+DECLARE @dropJobs nvarchar(max) = N'';
+SELECT @dropJobs += N'EXEC msdb.dbo.sp_delete_job @job_id = ''' + CONVERT(nvarchar(36), job_id) + N''';'
+FROM msdb.dbo.sysjobs
+WHERE name IN (N'$exactObject', N'$exactLowerObject', N'$exactJob', N'$exactLowerJob');
+EXEC (@dropJobs);
+"@
+                $null = Invoke-DbaQuery -SqlInstance $exactDestination, $TestConfig.InstanceCopy1 -Query $exactDropJobQuery
+                $exactDatabases = $exactObject, $exactLowerObject, $exactDefaultDb.ToLowerInvariant()
+                $null = Get-DbaDatabase -SqlInstance $exactDestination -Database $exactDatabases | Remove-DbaDatabase
+                $null = Get-DbaDatabase -SqlInstance $TestConfig.InstanceCopy1 -Database $exactDefaultDb | Remove-DbaDatabase
+            } finally {
+                # One of them is a sysadmin, so they are dropped in any case
+                $splatExactRemove = @{
+                    SqlInstance = $exactDestination, $TestConfig.InstanceCopy1
+                    Login       = $exactName, $exactLowerName, $exactDefaultName
+                }
+                $null = Get-DbaLogin @splatExactRemove | Remove-DbaLogin -Force
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Replaces the login and gives its database and its job to sa" {
+            $exactWarning | Should -BeNullOrEmpty
+            @($exactResult).Count | Should -Be 1
+            $exactResult.Status | Should -Be "Successful"
+            ($exactState | Where-Object ObjectName -eq "database $exactObject").OwnerName | Should -BeExactly $exactSaName
+            ($exactState | Where-Object ObjectName -eq "job $exactObject").OwnerName | Should -BeExactly $exactSaName
+            $exactState | Where-Object { $PSItem.ObjectName -eq "session" -and $PSItem.OwnerName -ceq $exactName } | Should -BeNullOrEmpty
+        }
+
+        It "Leaves the database, the job and the session of the other login as they were" {
+            ($exactState | Where-Object ObjectName -eq "database $exactLowerObject").OwnerName | Should -BeExactly $exactLowerName
+            ($exactState | Where-Object ObjectName -eq "job $exactLowerObject").OwnerName | Should -BeExactly $exactLowerName
+            @($exactState | Where-Object { $PSItem.ObjectName -eq "session" -and $PSItem.OwnerName -ceq $exactLowerName }).Count | Should -Be 1
+        }
+
+        It "Gives the login only the job of the exact name that it owns on the source" {
+            ($exactState | Where-Object ObjectName -ceq "job $exactJob").OwnerName | Should -BeExactly $exactName
+            ($exactState | Where-Object ObjectName -ceq "job $exactLowerJob").OwnerName | Should -BeExactly $exactLowerName
+        }
+
+        It "Replaces the login when it is connected as the other login" {
+            $exactConnectedResult.Notes | Should -BeNullOrEmpty
+            $exactConnectedResult.Status | Should -Be "Successful"
+        }
+
+        It "Switches to master when the destination has the default database only in another case" {
+            $exactDefaultResult.Status | Should -Be "Successful"
+            "$exactDefaultWarning" | Should -BeLikeExactly "*Database $exactDefaultDb does not exist*"
+            $exactDefaultDbAfter | Should -Be "master"
+        }
+
+
+        It "Gives sa the spelling of the source with -SyncSaName" {
+            $exactSyncResult.Status | Should -Be "Skipped"
+            $exactOtherSaName | Should -Not -BeExactly $exactSourceSaName
+            $exactSyncedSaName | Should -BeExactly $exactSourceSaName
+        }
+    }
+}
