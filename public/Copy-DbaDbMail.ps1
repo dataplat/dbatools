@@ -350,19 +350,21 @@ function Copy-DbaDbMail {
                         Write-Message -Message "Copying mail server $mailServerName." -Level Verbose
                         $sql = $mailServer.Script() | Out-String
                         $sql = $sql -replace "(?<=@account_name=N'[\d\w\s']*)$sourceRegEx(?=[\d\w\s']*',)", $destinstance
+                        # This is written before the password is part of the script, because the messages are kept in the log files.
+                        Write-Message -Message $sql -Level Debug
                         if (-not $ExcludePassword) {
                             $credentialName = ($credentialAccounts | Where-Object { $_.account_id -eq $mailServer.Parent.ID }).credential_name
                             if ($credentialName) {
                                 $decryptedCred = $decryptedCredentials | Where-Object { $_.Name -eq $credentialName }
                                 if ($decryptedCred) {
                                     $password = $decryptedCred.Password.Replace("'", "''")
-                                    $sql = $sql -replace "@password=N''", "@password=N'$($password)'"
+                                    # The method Replace() takes the password literally, -replace would expand a $$ or $& in it.
+                                    $sql = $sql.Replace("@password=N''", "@password=N'$password'")
                                 } else {
                                     Write-Message -Level Warning -Message "Failed to get mail server password, it will need to be entered manually on the destination."
                                 }
                             }
                         }
-                        Write-Message -Message $sql -Level Debug
                         $destServer.Query($sql) | Out-Null
                         $copyMailServerStatus.Status = "Successful"
                         $copyMailServerStatus | Select-DefaultView -Property DateTime, SourceServer, DestinationServer, Name, Type, Status, Notes -TypeName MigrationObject

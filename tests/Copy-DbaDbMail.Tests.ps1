@@ -249,6 +249,59 @@ RAISERROR (N'dbatoolsci: the configuration cannot be changed', 16, 1);
         }
     }
 
+    Context "When the password of a mail server has special characters" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $specialRandom = Get-Random
+            $specialAccountName = "dbatoolsci_special_$(Get-Random)"
+            $specialServerName = "$specialAccountName.dbatools.io"
+            $specialPassword = "Pa`$`$w0rd'`$&-$specialRandom"
+            $splatSpecialAccount = @{
+                SqlInstance  = $TestConfig.InstanceCopy1
+                Query        = "EXEC msdb.dbo.sysmail_add_account_sp @account_name = @accountName, @email_address = N'dbatoolssci@dbatools.io', @mailserver_name = @serverName, @username = N'dbatoolsci_smtpuser', @password = @password"
+                SqlParameter = @{ accountName = $specialAccountName; serverName = $specialServerName; password = $specialPassword }
+            }
+            $null = Invoke-DbaQuery @splatSpecialAccount
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatSpecialCopy = @{
+                Source      = $TestConfig.InstanceCopy1
+                Destination = $TestConfig.InstanceCopy2
+                Type        = "Accounts", "MailServers"
+            }
+            $specialResult = Copy-DbaDbMail @splatSpecialCopy
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $dropSpecialAccount = "IF EXISTS (SELECT 1 FROM msdb.dbo.sysmail_account WHERE name = N'$specialAccountName') EXEC msdb.dbo.sysmail_delete_account_sp @account_name = N'$specialAccountName'"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Query $dropSpecialAccount
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Copies the password as it is" {
+            ($specialResult | Where-Object Name -eq $specialServerName).Status | Should -Be "Successful"
+
+            $credentialQuery = "SELECT c.name FROM msdb.dbo.sysmail_server AS s INNER JOIN sys.credentials AS c ON c.credential_id = s.credential_id WHERE s.servername = N'$specialServerName'"
+            $specialCredential = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $credentialQuery).name
+            $specialCredential | Should -Not -BeNullOrEmpty
+
+            $exportedCredentials = (Export-DbaCredential -SqlInstance $TestConfig.InstanceCopy2 -Passthru) -split "`r?`n"
+            $escapedPassword = $specialPassword.Replace("'", "''")
+            $exportedCredentials | Where-Object { $PSItem -like "*$specialCredential*" } | Should -BeLike "*SECRET = N'$escapedPassword'*"
+        }
+
+        It "Does not write the password to the log" {
+            $copyMessages = Get-DbatoolsLog | Where-Object FunctionName -like "Copy-DbaDbMail*"
+            $copyMessages | Should -Not -BeNullOrEmpty
+            $copyMessages | Where-Object { "$($PSItem.Message)" -like "*$specialRandom*" } | Should -BeNullOrEmpty
+        }
+    }
+
     Context "When the dedicated admin connection cannot be opened" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
