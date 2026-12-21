@@ -18,14 +18,15 @@ function Start-DbaAgentJob {
 
     .PARAMETER Job
         Specifies the names of specific SQL Agent jobs to start. Accepts job names as strings and supports multiple job names in an array.
-        Use this when you need to start only certain jobs instead of all jobs on the server. Job names are case-sensitive and must match exactly.
+        Use this when you need to start only certain jobs instead of all jobs on the server. With piped jobs, only those with these names are started.
+        The names are compared as SQL Server Agent compares them, so upper and lower case only make a difference on a case-sensitive server.
 
     .PARAMETER StepName
         Specifies the job step name where job execution should begin instead of starting from the first step.
         Use this to resume a failed job at a specific step or to test individual job steps without running the entire job sequence.
 
     .PARAMETER ExcludeJob
-        Specifies job names to exclude from starting when using -AllJobs or when no specific jobs are specified.
+        Specifies the names of jobs that are not started. Use it together with -AllJobs, -Job or piped jobs, because on its own it does not select any job.
         Use this to start all jobs except certain ones, such as excluding maintenance jobs during business hours or problematic jobs that need special handling.
 
     .PARAMETER AllJobs
@@ -103,9 +104,9 @@ function Start-DbaAgentJob {
         Note: When using sequential processing without -Wait, jobs start but the command returns after they begin. When using -Wait (sequential or parallel), the command waits for job completion before returning results.
 
     .EXAMPLE
-        PS C:\> Start-DbaAgentJob -SqlInstance localhost
+        PS C:\> Start-DbaAgentJob -SqlInstance localhost -AllJobs -ExcludeJob syspolicy_purge_history
 
-        Starts all running SQL Agent Jobs on the local SQL Server instance
+        Starts all SQL Agent Jobs on the local SQL Server instance that are currently idle, except the job syspolicy_purge_history
 
     .EXAMPLE
         PS C:\> Get-DbaAgentJob -SqlInstance sql2016 -Job cdc.DBWithCDC_capture | Start-DbaAgentJob
@@ -165,26 +166,69 @@ function Start-DbaAgentJob {
         [switch]$EnableException
     )
     begin {
-        [ScriptBlock]$waitBlock = {
-            param(
-                [Microsoft.SqlServer.Management.Smo.Agent.Job]$currentjob,
-                [switch]$Wait,
-                [int]$WaitPeriod
-            )
-            [string]$server = $currentjob.Parent.Parent.Name
-            [string]$currentStep = $currentjob.CurrentRunStep
-            [int]$currentStepId, [string]$currentStepName = $currentstep.Split(' ', 2)
-            $currentStepName = $currentStepName.Substring(1, $currentStepName.Length - 2)
-            [string]$currentRunStatus = $currentjob.CurrentRunStatus
-            [int]$jobStepsCount = $currentjob.JobSteps.Count
-            [int]$currentStepRetryAttempts = $currentjob.CurrentRunRetryAttempt
-            [int]$currentStepRetries = $currentjob.JobSteps[$currentStepName].RetryAttempts
-            Write-Message -Level Verbose -Message "Server: $server - $currentjob is $currentRunStatus, currently on Job Step '$currentStepName' ($currentStepId of $jobStepsCount), and has tried $currentStepRetryAttempts of $currentStepRetries retry attempts"
-            if (($Wait) -and ($WaitPeriod) ) { Start-Sleep -Seconds $WaitPeriod }
-            $currentjob.Refresh()
+        # With -Parallel, the jobs that this call started. The end block waits for them.
+        $startedJobs = @()
+
+        # Asks SQL Server Agent whether a job that this call started is still running. The job is found by its id, because its
+        # SMO object no longer works when the job deletes itself at the end or is renamed. A job that waits for the retry of a
+        # step is neither executing nor idle. When the server does not answer, the job counts as running until 100 calls in a
+        # row have failed, which are about five minutes with the default of -WaitPeriod. A failover fits into that, although
+        # the connection pool waits longer after every failed login before it tries again.
+        [ScriptBlock]$isRunning = {
+            param($startedJob)
+            if ($startedJob.IsGone -or $startedJob.Failure) { return $false }
+            $jobQuery = @"
+IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs_view WHERE job_id = '$($startedJob.JobID)')
+    EXEC msdb.dbo.sp_help_job @job_id = '$($startedJob.JobID)', @job_aspect = N'JOB';
+"@
+            try {
+                $jobInfo = $startedJob.Server.Query($jobQuery)
+                $startedJob.FailedCalls = 0
+            } catch {
+                $startedJob.FailedCalls++
+                if ($startedJob.FailedCalls -eq 1) {
+                    $splatStatusWarning = @{
+                        Level        = "Warning"
+                        Message      = "Could not read the status of job $($startedJob.Name) on $($startedJob.Server), trying again"
+                        ErrorRecord  = $_
+                        FunctionName = "Start-DbaAgentJob"
+                    }
+                    Write-Message @splatStatusWarning
+                }
+                if ($startedJob.FailedCalls -ge 100) {
+                    $startedJob.Failure = $_
+                    return $false
+                }
+                return $true
+            }
+            if ($null -eq $jobInfo) {
+                $startedJob.IsGone = $true
+                return $false
+            }
+            $startedJob.Name = $jobInfo.name
+            $runStatus = [Microsoft.SqlServer.Management.Smo.Agent.JobExecutionStatus]$jobInfo.current_execution_status
+            Write-Message -Level Verbose -Message "Server: $($startedJob.Server) - [$($startedJob.Name)] is $runStatus, currently on job step $($jobInfo.current_execution_step), and has tried $($jobInfo.current_retry_attempt) retry attempts"
+            return ($runStatus -ne "Idle")
+        }
+
+        # Returns a job that this call waited for, as Get-DbaAgentJob does. The SMO object still shows the status of the start,
+        # so it is read again. When the job was renamed, SMO finds it only after it has read the list of the jobs again.
+        # Get-DbaAgentJob does not look at the case of the name, so it can find another job as well.
+        [ScriptBlock]$getDoneJob = {
+            param($startedJob)
+            if ($startedJob.IsGone) { return }
+            if ($startedJob.Name -cne $startedJob.Job.Name) {
+                $startedJob.Server.JobServer.Jobs.Refresh()
+            } else {
+                $startedJob.Job.Refresh()
+            }
+            Get-DbaAgentJob -SqlInstance $startedJob.Server -Job $startedJob.Name | Where-Object JobID -eq $startedJob.JobID
         }
     }
     process {
+        # A wait that failed ends the command, also for the jobs that are still to be piped in.
+        if (Test-FunctionInterrupt) { return }
+
         if ((Test-Bound -not -ParameterName AllJobs) -and (Test-Bound -not -ParameterName Job) -and (Test-Bound -not -ParameterName InputObject)) {
             Stop-Function -Message "Please use one of the job parameters, either -Job or -AllJobs. Or pipe in a list of jobs."
             return
@@ -210,18 +254,50 @@ function Start-DbaAgentJob {
 
             # If a specific job needs to be added
             if (-not $AllJobs -and $Job) {
-                $InputObject += $server.JobServer.Jobs | Where-Object Name -In $Job
-            }
-
-            # If a job needs to be excluded
-            if ($ExcludeJob) {
-                $InputObject += $InputObject | Where-Object Name -NotIn $ExcludeJob
+                $InputObject += $server.JobServer.Jobs
             }
         }
 
         # Loop through each of the jobs and start them.  Optionally wait for each job to finish before continuing to the next.
         foreach ($currentjob in $InputObject) {
             $server = $currentjob.Parent.Parent
+
+            # -Job and -ExcludeJob are checked here, so that they apply to the piped jobs as well. The names of the jobs and
+            # steps are compared as SQL Server Agent compares them: on a case sensitive server dbatoolsci_CaseOps and
+            # dbatoolsci_caseops are two jobs. The comparer of the job server is the one of msdb, where the jobs are stored.
+            try {
+                $nameComparer = $currentjob.Parent.GetStringComparer()
+            } catch {
+                Stop-Function -Message "Could not get the string comparer of $server to match the names of the jobs" -ErrorRecord $_ -Target $currentjob -Continue
+            }
+
+            # An empty -Job, for example from a variable without a value, selects no job, instead of all the piped ones.
+            if (-not $AllJobs -and (Test-Bound -ParameterName Job)) {
+                $splatJobFilter = @{
+                    Property = "Name"
+                    In       = $true
+                    Value    = $Job
+                    Comparer = $nameComparer
+                }
+                if (-not ($currentjob | Compare-DbaCollationSensitiveObject @splatJobFilter)) {
+                    continue
+                }
+            }
+
+            # If a job needs to be excluded
+            if ($ExcludeJob) {
+                $splatExcludeFilter = @{
+                    Property = "Name"
+                    In       = $true
+                    Value    = $ExcludeJob
+                    Comparer = $nameComparer
+                }
+                if ($currentjob | Compare-DbaCollationSensitiveObject @splatExcludeFilter) {
+                    Write-Message -Level Verbose -Message "Job [$currentjob] on $server is excluded"
+                    continue
+                }
+            }
+
             $status = $currentjob.CurrentRunStatus
 
             if ($status -ne 'Idle') {
@@ -230,18 +306,42 @@ function Start-DbaAgentJob {
 
             If ($Pscmdlet.ShouldProcess($server, "Starting job $currentjob")) {
                 # Start the job
+                $startedJob = [PSCustomObject]@{
+                    Job         = $currentjob
+                    JobID       = $currentjob.JobID
+                    Name        = $currentjob.Name
+                    Server      = $server
+                    IsGone      = $false
+                    FailedCalls = 0
+                    Failure     = $null
+                }
+                # Start() returns nothing. When it fails, its error ends only the statement, so $hasStarted stays $false. The
+                # error is not caught here, because Invoke-DbaDbLogShipRecovery relies on it.
+                $hasStarted = $false
                 $lastrun = $currentjob.LastRunDate
                 Write-Message -Level Verbose -Message "Last run date was $lastrun"
                 if ($StepName) {
-                    if ($currentjob.JobSteps.Name -contains $StepName) {
+                    $splatStepFilter = @{
+                        Property = "Name"
+                        Eq       = $true
+                        Value    = $StepName
+                        Comparer = $nameComparer
+                    }
+                    if ($currentjob.JobSteps | Compare-DbaCollationSensitiveObject @splatStepFilter) {
                         Write-Message -Level Verbose -Message "Starting job [$currentjob] at step [$StepName]"
-                        $null = $currentjob.Start($StepName)
+                        $hasStarted = $null -eq $currentjob.Start($StepName)
                     } else {
                         Write-Message -Level Verbose -Message "Job [$currentjob] does not contain step [$StepName]"
                         continue
                     }
                 } else {
-                    $null = $currentjob.Start()
+                    $hasStarted = $null -eq $currentjob.Start()
+                }
+                if (-not $hasStarted) {
+                    continue
+                }
+                if ($Parallel) {
+                    $startedJobs += $startedJob
                 }
 
 
@@ -267,25 +367,38 @@ function Start-DbaAgentJob {
 
                 if (($Wait) -and (-not $Parallel)) {
                     # Wait for each job in a serialized fashion.
-                    while ($currentjob.CurrentRunStatus -ne 'Idle') {
-                        Invoke-Command -ScriptBlock $waitBlock -ArgumentList @($currentjob, $true, $WaitPeriod)
+                    while (& $isRunning $startedJob) {
+                        Start-Sleep -Seconds $WaitPeriod
                     }
-                    Get-DbaAgentJob -SqlInstance $server -Job $($currentjob.Name)
+                    if ($startedJob.Failure) {
+                        # The next job may only start when this one is done, so no other job is started.
+                        Stop-Function -Message "$server does not answer any more. Job $currentjob can still be running, and no other job is started" -ErrorRecord $startedJob.Failure -Target $currentjob
+                        return
+                    }
+                    & $getDoneJob $startedJob
                 } elseif (-not $Parallel) {
-                    Get-DbaAgentJob -SqlInstance $server -Job $($currentjob.Name)
+                    # Only the job that was started is returned, see above.
+                    Get-DbaAgentJob -SqlInstance $server -Job $($currentjob.Name) | Where-Object JobID -eq $currentjob.JobID
                 }
             }
         }
+    }
+    end {
+        if (Test-FunctionInterrupt) { return }
 
         # Wait for each job to be done in parallel
-        if ($Parallel) {
-            while ($InputObject.CurrentRunStatus -contains 'Executing') {
-                foreach ($currentjob in $InputObject) {
-                    Invoke-Command -ScriptBlock $waitBlock -ArgumentList @($currentjob)
-                }
+        # This is done in the end block, because piped jobs come one at a time: the process block would wait for each of them
+        # before it starts the next one.
+        if ($startedJobs) {
+            while ($startedJobs | Where-Object { & $isRunning $PSItem }) {
                 Start-Sleep -Seconds $WaitPeriod
             }
-            Get-DbaAgentJob -SqlInstance $($InputObject.Parent.Parent | Select-Object -Unique) -Job $($InputObject.Name | Select-Object -Unique);
+            foreach ($startedJob in $startedJobs) {
+                if ($startedJob.Failure) {
+                    Stop-Function -Message "$($startedJob.Server) does not answer any more. Job $($startedJob.Name) can still be running" -ErrorRecord $startedJob.Failure -Target $startedJob.Job -Continue
+                }
+                & $getDoneJob $startedJob
+            }
         }
     }
 }
