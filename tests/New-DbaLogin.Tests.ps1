@@ -414,20 +414,27 @@ Describe $CommandName -Tag IntegrationTests {
                 }
                 $azureMaster = Connect-DbaInstance @splatAzureMaster
 
-                $azureLogin = "dbatoolsci_o'login$(Get-Random)"
-                $azurePassword = ConvertTo-SecureString -String "Str0ng'Passw0rd" -AsPlainText -Force
-
                 $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+                $azureLogin = "dbatoolsci_o'login$(Get-Random)"
+                $splatAzureLogin = @{
+                    SqlInstance    = $azureMaster
+                    Login          = $azureLogin
+                    SecurePassword = ConvertTo-SecureString -String "Str0ng'Passw0rd" -AsPlainText -Force
+                }
+                $azureResult = New-DbaLogin @splatAzureLogin
+                $azureWarning = $WarnVar
             }
         }
 
         AfterAll {
-            if ($TestConfig.AzureSqlDbServer) {
+            if ($azureMaster) {
                 $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
                 $azureMaster.Logins.Refresh()
                 if ($azureMaster.Logins[$azureLogin]) {
                     $azureMaster.Logins[$azureLogin].Drop()
                 }
+                $null = $azureMaster | Disconnect-DbaInstance
                 $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
             }
         }
@@ -437,13 +444,33 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         It "creates and returns a login with an apostrophe in the name and the password" -Skip:(-not $hasAzureSqlDb) {
-            $result = New-DbaLogin -SqlInstance $azureMaster -Login $azureLogin -SecurePassword $azurePassword
+            $azureWarning | Should -BeNullOrEmpty
+            @($azureResult).Count | Should -Be 1
+            $azureResult.Name | Should -Be $azureLogin
+            $azureResult.LoginType | Should -Be "SqlLogin"
+            $azureResult.SqlInstance | Should -Be $azureMaster.DomainInstanceName
+        }
 
-            $WarnVar | Should -BeNullOrEmpty
-            @($result).Count | Should -Be 1
-            $result.Name | Should -Be $azureLogin
-            $result.LoginType | Should -Be "SqlLogin"
-            $result.SqlInstance | Should -Be $azureMaster.DomainInstanceName
+        It "keeps an existing login when -Force comes with a hashed password only" -Skip:(-not $hasAzureSqlDb) {
+            $keptLogin = "dbatoolsci_kept$(Get-Random)"
+            $null = $azureMaster.Query("CREATE LOGIN [$keptLogin] WITH PASSWORD = 'Str0ng!Passw0rd'")
+            $azureMaster.Logins.Refresh()
+            try {
+                $splatHashed = @{
+                    SqlInstance    = $azureMaster
+                    Login          = $keptLogin
+                    HashedPassword = Get-PasswordHash $securePassword 16
+                    Force          = $true
+                    WarningAction  = "SilentlyContinue"
+                }
+                $result = New-DbaLogin @splatHashed
+
+                $azureMaster.Query("SELECT name FROM sys.sql_logins WHERE name = '$keptLogin'").name | Should -Be $keptLogin
+                $result | Should -BeNullOrEmpty
+                $WarnVar | Should -BeLike "*does not accept a hashed password*"
+            } finally {
+                $null = $azureMaster.Query("IF EXISTS (SELECT 1 FROM sys.sql_logins WHERE name = '$keptLogin') DROP LOGIN [$keptLogin]")
+            }
         }
 
         It "sets the password as given" -Skip:(-not $hasAzureSqlDb) {

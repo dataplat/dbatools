@@ -415,6 +415,11 @@ function New-DbaLogin {
                     $SecurePassword = Read-Host -AsSecureString -Prompt "Enter a new password for the SQL Server login(s)"
                 }
 
+                # Azure SQL Database needs the password itself. This has to be checked before -Force drops an existing login.
+                if ($server.DatabaseEngineType -eq "SqlAzureDatabase" -and $loginType -eq "SqlLogin" -and -not $SecurePassword) {
+                    Stop-Function -Message "Azure SQL Database does not accept a hashed password. Use -SecurePassword to create login $loginName on $instance." -Target $loginName -Continue
+                }
+
                 #verify if login exists on the server
                 if (($existingLogin = $server.Logins[$loginName])) {
                     if ($force) {
@@ -626,11 +631,14 @@ function New-DbaLogin {
                         if ($server.DatabaseEngineType -eq "SqlAzureDatabase") {
                             # Get-DbaLogin does not support Azure SQL Database, so the login is returned in the same form here.
                             $newLogin = $server.Logins[$loginName]
-                            Add-Member -Force -InputObject $newLogin -MemberType NoteProperty -Name ComputerName -Value $server.ComputerName
-                            Add-Member -Force -InputObject $newLogin -MemberType NoteProperty -Name InstanceName -Value $server.ServiceName
-                            Add-Member -Force -InputObject $newLogin -MemberType NoteProperty -Name SqlInstance -Value $server.DomainInstanceName
-                            Add-Member -Force -InputObject $newLogin -MemberType NoteProperty -Name LastLogin -Value $null
-                            Add-Member -Force -InputObject $newLogin -MemberType NoteProperty -Name SidString -Value (Convert-ByteToHexString $newLogin.Sid)
+                            $azureLoginProperties = @{
+                                ComputerName = $server.ComputerName
+                                InstanceName = $server.ServiceName
+                                SqlInstance  = $server.DomainInstanceName
+                                LastLogin    = $null
+                                SidString    = Convert-ByteToHexString $newLogin.Sid
+                            }
+                            $newLogin | Add-Member -NotePropertyMembers $azureLoginProperties -Force
                             Select-DefaultView -InputObject $newLogin -Property ComputerName, InstanceName, SqlInstance, Name, LoginType, CreateDate, LastLogin, HasAccess, IsLocked, IsDisabled, MustChangePassword
                         } else {
                             Get-DbaLogin -SqlInstance $server -Login $loginName
