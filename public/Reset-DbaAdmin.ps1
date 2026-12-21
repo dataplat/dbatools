@@ -123,21 +123,6 @@ function Reset-DbaAdmin {
 
     begin {
         #region Utility functions
-        function ConvertTo-PlainText {
-            <#
-                .SYNOPSIS
-                Internal function.
-            #>
-            [CmdletBinding()]
-            param (
-                [Parameter(Mandatory)]
-                [Security.SecureString]$Password
-            )
-            $marshal = [Runtime.InteropServices.Marshal]
-            $plaintext = $marshal::PtrToStringAuto($marshal::SecureStringToBSTR($Password))
-            return $plaintext
-        }
-
         function Invoke-ResetSqlCmd {
             <#
                 .SYNOPSIS
@@ -367,9 +352,6 @@ function Reset-DbaAdmin {
                 # CREATE LOGIN and ALTER LOGIN take no parameters, so the name and the password are quoted for the T-SQL here.
                 $escapedLogin = $Login.Replace("'", "''")
                 $loginIdentifier = "[" + $Login.Replace("]", "]]") + "]"
-                if (-not $windowslogin) {
-                    $escapedPassword = (ConvertTo-PlainText $password).Replace("'", "''")
-                }
 
                 # Get login. If it doesn't exist, create it.
                 if ($pscmdlet.ShouldProcess($instance, "Adding login $Login if it doesn't exist")) {
@@ -385,6 +367,7 @@ BEGIN CREATE LOGIN $loginIdentifier FROM WINDOWS END
 
                     } elseif ($Login -ne "sa") {
                         # Create new sql user
+                        $escapedPassword = ($password | ConvertFrom-SecurePass).Replace("'", "''")
                         $sql = @"
 IF NOT EXISTS (SELECT name FROM master.sys.server_principals WHERE name = N'$escapedLogin')
 BEGIN CREATE LOGIN $loginIdentifier WITH PASSWORD = N'$escapedPassword', CHECK_POLICY = OFF, CHECK_EXPIRATION = OFF END
@@ -404,6 +387,7 @@ BEGIN CREATE LOGIN $loginIdentifier WITH PASSWORD = N'$escapedPassword', CHECK_P
                             Write-Message -Level Warning -Message "Couldn't set to Mixed Mode."
                         }
 
+                        $escapedPassword = ($password | ConvertFrom-SecurePass).Replace("'", "''")
                         $sql = @"
 ALTER LOGIN $loginIdentifier WITH CHECK_POLICY = OFF
 ALTER LOGIN $loginIdentifier WITH PASSWORD = N'$escapedPassword' UNLOCK

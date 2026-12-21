@@ -77,11 +77,13 @@ Describe $CommandName -Tag IntegrationTests -Skip:($PSVersionTable.PSVersion.Maj
             $resetShell.Runspace = $resetRunspace
             $results = $resetShell.AddCommand("Reset-DbaAdmin").AddParameters($splatReset).AddCommand("Select-Object").AddParameter("First", 1).Invoke()
             $resetRecords = @($resetShell.Streams.Progress)
+            $resetWarnings = @($resetShell.Streams.Warning)
             $resetShell.Dispose()
             $resetRunspace.Dispose()
         }
 
         It "Should add the login as sysadmin" {
+            $resetWarnings | Should -BeNullOrEmpty
             $results.Name | Should -Be $resetLogin
             $results.IsMember("sysadmin") | Should -Be $true
         }
