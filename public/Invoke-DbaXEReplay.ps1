@@ -8,6 +8,8 @@ function Invoke-DbaXEReplay {
 
         The function works by collecting SQL queries from the Extended Event stream, writing them to a temporary SQL file with proper batch separators, then executing the file using sqlcmd to ensure batches run correctly. This approach allows you to replay production workloads in test environments to validate performance changes, test capacity, or troubleshoot query behavior under realistic conditions.
 
+        While the events arrive, the queries are staged in the temp folder in files that lose their name as soon as they are created, so nobody else can open them, and nothing is left behind when the command that sends the events fails. When the last event has arrived, they are moved into the SQL file for sqlcmd, which is removed after the replay, also when the replay fails. A query that cannot be staged stops the command before anything is replayed.
+
         By default, it processes sql_batch_completed and rpc_completed events, but you can filter to specific event types. The replay maintains the original SQL structure while allowing you to redirect the workload to different databases or instances as needed.
 
     .PARAMETER SqlInstance
@@ -101,6 +103,20 @@ function Invoke-DbaXEReplay {
     begin {
         # Set before anything can stop, so that the cleanup in the end block never sees a variable of the caller.
         $filename = $null
+        $stagingStream = $null
+        $stagingStreams = New-Object -TypeName "System.Collections.Generic.Queue[System.IO.FileStream]"
+        # Defined before anything can stop as well, because the end block calls it in any case.
+        function Close-StagingStream {
+            while ($stagingStreams.Count -gt 0) {
+                try {
+                    $stagingStreams.Dequeue().Dispose()
+                } catch {
+                    # A stream that could not write its last bytes fails here again, but lets go of its file.
+                    Write-Message -Level Verbose -Message "Could not close a staging file cleanly: $_"
+                }
+            }
+        }
+
         #Variable marked as unused by PSScriptAnalyzer
         #$querycolumns = 'statement', 'batch_text'
 
@@ -151,18 +167,40 @@ function Invoke-DbaXEReplay {
             $parts -join " "
         }
 
-        # The random part keeps two replays that start in the same minute from sharing one file. Path.Combine and not a
-        # backslash: on Linux and macOS the file methods of .NET below keep a backslash as a character of the file name.
-        $timestamp = (Get-Date -Format yyyyMMddHHmm)
-        $filename = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "dbatools-replay-$timestamp-$(Get-Random).sql")
+        # PowerShell does not run the end block of a command when the command before it in the pipeline fails, so a replay
+        # file written while the events arrive stayed in the temp folder then, with the captured statements in it (#10926).
+        # A clean block would run, but Windows PowerShell cannot parse one. So the statements are staged in files that lose
+        # their name right after they are created: the open stream keeps the data, nobody else can open the file, and
+        # the operating system frees its space when the stream is closed, at the latest when the process ends. In memory,
+        # a long capture could exceed what .NET can hold.
+        function New-StagingStream {
+            # The random part keeps two replays from sharing one file. Path.Combine and not a backslash: on Linux and macOS
+            # the file methods of .NET keep a backslash as a character of the file name.
+            $stagingPath = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "dbatools-replay-$(Get-Random).staging")
 
-        # The file starts with the byte order mark of UTF-8. Without a mark every sqlcmd reads the file in an encoding
-        # of its own: the ODBC sqlcmd in the ANSI code page, the Go sqlcmd as UTF-8. Add-Content writes the ANSI code page
-        # in Windows PowerShell and UTF-8 without a mark in PowerShell 7, so one of the two would break the characters
-        # outside ASCII. With the mark the ODBC sqlcmd 17 and 18 and the Go sqlcmd all read the file as UTF-8. The Go
-        # sqlcmd does not know the -f option, so the code page cannot be passed instead.
+            # On Windows the name can be in use, for example by a virus scanner that has the new file open. DeleteOnClose lets
+            # Windows remove the file with the stream then. On Linux and macOS .NET itself removes such a file, by its name and
+            # not when the process ends, so there a name that cannot be removed stops the command.
+            $stagingOption = [System.IO.FileOptions]::DeleteOnClose
+            if ($isLinux -or $isMacOS) {
+                $stagingOption = [System.IO.FileOptions]::None
+            }
+            $newStream = New-Object System.IO.FileStream($stagingPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Delete, 16384, $stagingOption)
+            try {
+                [System.IO.File]::Delete($stagingPath)
+            } catch {
+                if ($isLinux -or $isMacOS) {
+                    $newStream.Dispose()
+                    throw
+                }
+                Write-Message -Level Verbose -Message "The staging file $stagingPath keeps its name until it is closed: $_"
+            }
+            $newStream
+        }
+        # The end block copies the staging files one by one into the replay file and closes each one after its copy, so the
+        # temp folder needs the space of the replay and of one staging file, and not of the replay twice.
+        $stagingFileSize = 64MB
         $fileEncoding = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllBytes($filename, (New-Object System.Text.UTF8Encoding($true)).GetPreamble())
     }
     process {
         if (Test-FunctionInterrupt) { return }
@@ -172,14 +210,32 @@ function Invoke-DbaXEReplay {
             return
         }
 
-        if ($InputObject.statement) {
-            if ($InputObject.statement -notmatch "ALTER EVENT SESSION") {
-                [System.IO.File]::AppendAllText($filename, "$($InputObject.statement)`r`nGO`r`n", $fileEncoding)
+        # A statement that cannot be staged stops the command. The replay would be a workload that misses this statement.
+        try {
+            if ($InputObject.statement) {
+                $statementText = "$($InputObject.statement)"
+            } else {
+                $statementText = "$($InputObject.batch_text)"
             }
-        } else {
-            if ($InputObject.batch_text -notmatch "ALTER EVENT SESSION") {
-                [System.IO.File]::AppendAllText($filename, "$($InputObject.batch_text)`r`nGO`r`n", $fileEncoding)
+            if ($statementText -match "ALTER EVENT SESSION") {
+                return
             }
+
+            if (-not $stagingStream -or $stagingStream.Position -ge $stagingFileSize) {
+                if ($stagingStream) {
+                    $stagingStream.Flush()
+                }
+                $stagingStream = New-StagingStream
+                $stagingStreams.Enqueue($stagingStream)
+            }
+            $statementBytes = $fileEncoding.GetBytes("$statementText`r`nGO`r`n")
+            $stagingStream.Write($statementBytes, 0, $statementBytes.Length)
+        } catch {
+            # Closed here, because the end block does not run when Stop-Function throws under -EnableException. The target is
+            # only the name of the event: dbatools keeps it in its error log, where the statement does not belong.
+            Close-StagingStream
+            Stop-Function -Message "Could not stage a statement in $([System.IO.Path]::GetTempPath()), so nothing is replayed." -ErrorRecord $_ -Target $InputObject.Name
+            return
         }
     }
     end {
@@ -187,6 +243,41 @@ function Invoke-DbaXEReplay {
         # early or throws under -EnableException.
         try {
             if (Test-FunctionInterrupt) { return }
+
+            # The random part keeps two replays that start in the same minute from sharing one file. Path.Combine and not a
+            # backslash: on Linux and macOS the file methods of .NET below keep a backslash as a character of the file name.
+            $timestamp = (Get-Date -Format yyyyMMddHHmm)
+            $replayPath = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "dbatools-replay-$timestamp-$(Get-Random).sql")
+
+            # The file starts with the byte order mark of UTF-8. Without a mark every sqlcmd reads the file in an encoding
+            # of its own: the ODBC sqlcmd in the ANSI code page, the Go sqlcmd as UTF-8. Add-Content writes the ANSI code page
+            # in Windows PowerShell and UTF-8 without a mark in PowerShell 7, so one of the two would break the characters
+            # outside ASCII. With the mark the ODBC sqlcmd 17 and 18 and the Go sqlcmd all read the file as UTF-8. The Go
+            # sqlcmd does not know the -f option, so the code page cannot be passed instead.
+            $byteOrderMark = (New-Object System.Text.UTF8Encoding($true)).GetPreamble()
+            Write-Message -Level Verbose -Message "Writing the replay file $replayPath from $($stagingStreams.Count) staging file(s)"
+            try {
+                $replayStream = New-Object System.IO.FileStream($replayPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+                # From here on the file is one of this command, which the finally below removes.
+                $filename = $replayPath
+                try {
+                    $replayStream.Write($byteOrderMark, 0, $byteOrderMark.Length)
+                    while ($stagingStreams.Count -gt 0) {
+                        $stagingStream = $stagingStreams.Dequeue()
+                        try {
+                            $stagingStream.Position = 0
+                            $stagingStream.CopyTo($replayStream)
+                        } finally {
+                            $stagingStream.Dispose()
+                        }
+                    }
+                } finally {
+                    $replayStream.Dispose()
+                }
+            } catch {
+                Stop-Function -Message "Could not write the replay file $replayPath, so nothing is replayed." -ErrorRecord $_ -Target $replayPath
+                return
+            }
 
             foreach ($instance in $SqlInstance) {
                 try {
@@ -328,6 +419,7 @@ function Invoke-DbaXEReplay {
                 }
             }
         } finally {
+            Close-StagingStream
             # Removed with the file methods of .NET that wrote it, so that both see the same path on every platform.
             if ($filename) {
                 try {
