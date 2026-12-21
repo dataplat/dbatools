@@ -393,6 +393,11 @@ IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs_view WHERE job_id = '$($startedJob.Job
                     }
                 } elseif (-not $Parallel) {
                     Get-DbaAgentJob -SqlInstance $server -Job $($currentjob.Name) | Where-Object JobID -eq $startedJob.JobID
+                } elseif ($currentjob.CurrentRunStatus -eq "Idle" -and $lastrun -ne $currentjob.LastRunDate -and $currentjob.JobID -eq $startedJob.JobID) {
+                    # The job is done already. The end block does not ask for it any more, because its schedule can start it
+                    # again while the other jobs are still being piped in.
+                    $startedJob.IsRunning = $false
+                    Get-DbaAgentJob -SqlInstance $server -Job $($currentjob.Name) | Where-Object JobID -eq $startedJob.JobID
                 }
             }
         }
@@ -403,7 +408,7 @@ IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs_view WHERE job_id = '$($startedJob.Job
         # Wait for each job to be done in parallel
         # This is done in the end block, because piped jobs come one at a time: the process block would wait for each of them
         # before it starts the next one. Every job is returned as soon as it is done, before somebody can rename it.
-        $runningJobs = $startedJobs
+        $runningJobs = $startedJobs | Where-Object IsRunning -eq $true
         while ($runningJobs) {
             foreach ($startedJob in $runningJobs) {
                 if (& $isRunning $startedJob) {

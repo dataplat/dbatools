@@ -392,7 +392,11 @@ Describe $CommandName -Tag IntegrationTests {
             # A job that is done at once, and a job that renames it after that.
             $doneJob = "dbatoolsci_WaitDone1_$waitRandom"
             $renamerJob = "dbatoolsci_WaitDone2_$waitRandom"
-            $waitJobs = $longJobs + $retryJob + $stopJob + $refuseJob + $renameJob + $categoryJob + $dropJob + $againJob + $restartJob + $doneJob + $renamerJob + $lostJob + $nextJob
+            # A job that is done at once and takes one minute when the test starts it again.
+            $fastJob = "dbatoolsci_WaitFast_$waitRandom"
+            # A job that takes another name while it runs, and creates and starts a new job with its old name.
+            $replaceJob = "dbatoolsci_WaitReplace_$waitRandom"
+            $waitJobs = $longJobs + $retryJob + $stopJob + $refuseJob + $renameJob + $categoryJob + $dropJob + $againJob + $restartJob + $doneJob + $renamerJob + $fastJob + $replaceJob + $lostJob + $nextJob
             # The cleanup removes the jobs by these ids, so it finds exactly the jobs that were created, also the renamed one.
             $waitIds = @()
             foreach ($waitJob in $waitJobs) {
@@ -572,6 +576,31 @@ WAITFOR DELAY '00:00:02';
                 Command     = "WAITFOR DELAY '00:00:05'; EXEC msdb.dbo.sp_update_job @job_name = N'$doneJob', @new_name = N'$($doneJob)_new'; WAITFOR DELAY '00:00:02'"
             }
             $null = New-DbaAgentJobStep @splatRenamerStep
+            $splatFastStep = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Job         = $fastJob
+                StepName    = "RunStep"
+                Subsystem   = "TransactSql"
+                Command     = "IF EXISTS (SELECT 1 FROM $waitTable WHERE Moment = N'fast') WAITFOR DELAY '00:01:00'; INSERT INTO $waitTable (Moment) VALUES (N'fast')"
+            }
+            $null = New-DbaAgentJobStep @splatFastStep
+            $replaceCommand = @"
+DECLARE @id UNIQUEIDENTIFIER;
+EXEC msdb.dbo.sp_update_job @job_name = N'$replaceJob', @new_name = N'$($replaceJob)_old';
+EXEC msdb.dbo.sp_add_job @job_name = N'$replaceJob', @job_id = @id OUTPUT;
+INSERT INTO $waitTable (Moment) VALUES (N'id ' + CAST(@id AS NVARCHAR(36)));
+EXEC msdb.dbo.sp_add_jobstep @job_id = @id, @step_name = N'RunStep', @subsystem = N'TSQL', @command = N'WAITFOR DELAY ''00:01:00''';
+EXEC msdb.dbo.sp_add_jobserver @job_id = @id;
+EXEC msdb.dbo.sp_start_job @job_id = @id;
+"@
+            $splatReplaceStep = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Job         = $replaceJob
+                StepName    = "RunStep"
+                Subsystem   = "TransactSql"
+                Command     = $replaceCommand
+            }
+            $null = New-DbaAgentJobStep @splatReplaceStep
 
             $splatParallelWait = @{
                 Wait       = $true
@@ -593,6 +622,13 @@ WAITFOR DELAY '00:00:02';
                     $null = $createdLogin | Remove-DbaLogin -Force
                 }
             } finally {
+                if ($waitTableCreated) {
+                    # The job that a job of these tests created has left its id in the table.
+                    $createdIds = $waitServer.Query("SELECT CAST(SUBSTRING(Moment, 4, 36) AS UNIQUEIDENTIFIER) AS JobId FROM $waitTable WHERE Moment LIKE N'id %'")
+                    foreach ($createdId in $createdIds) {
+                        $waitIds += $createdId.JobId
+                    }
+                }
                 $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 | Where-Object JobID -in $waitIds | Remove-DbaAgentJob
                 if ($waitTableCreated) {
                     $null = $waitServer.Query("DROP TABLE $waitTable")
@@ -686,6 +722,45 @@ WAITFOR DELAY '00:00:02';
             @($renamed).Count | Should -Be 1
             @($results).Count | Should -Be 2
             $results.JobID | Sort-Object | Should -Be ($doneIds | Sort-Object)
+        }
+
+        It "does not wait with Parallel for a new run that begins before the last job is piped in" {
+            $splatPipedJobs = @{
+                SqlInstance     = $TestConfig.InstanceMulti1
+                Job             = $fastJob, $longJobs[0]
+                EnableException = $true
+            }
+            $pipedJobs = @(Get-DbaAgentJob @splatPipedJobs | Sort-Object -Property Name)
+            # The command reads the status two seconds after the start, when the first job is done.
+            $results = & {
+                $pipedJobs[0]
+                $null = $waitServer.Query("EXEC msdb.dbo.sp_start_job @job_name = N'$fastJob'")
+                Start-Sleep -Seconds 2
+                $pipedJobs[1]
+            } | Start-DbaAgentJob -SleepPeriod 2000 @splatParallelWait
+            $fastStatus = (Get-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 -Job $fastJob).CurrentRunStatus
+
+            $pipedJobs.Name | Should -Be @($fastJob, $longJobs[0])
+            @($results).Count | Should -Be 2
+            # The second run is still going on, so the command did not wait for it.
+            $fastStatus | Should -Be "Executing"
+        }
+
+        It "does not return a new job that has taken the name of the started one" {
+            $replaceId = (Get-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 -Job $replaceJob).JobID
+            # The new job runs already when the command reads the status for the first time.
+            $splatReplaceStart = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Job         = $replaceJob
+                SleepPeriod = 4000
+            }
+            $results = Start-DbaAgentJob @splatReplaceStart
+            $newJob = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 -Job $replaceJob
+
+            @($newJob).Count | Should -Be 1
+            $newJob.JobID | Should -Not -Be $replaceId
+            $newJob.CurrentRunStatus | Should -Be "Executing"
+            @($results | Where-Object JobID -eq $newJob.JobID).Count | Should -Be 0
         }
 
         It "starts no other job when a job is deleted while the command waits for it" {
