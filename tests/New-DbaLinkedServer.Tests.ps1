@@ -53,7 +53,7 @@ Describe $CommandName -Tag IntegrationTests {
 
         # Cleanup all created linked servers.
         # Only the ones that exist: after a test failed halfway, removing a missing one throws here and the login below stays.
-        $null = Get-DbaLinkedServer -SqlInstance $InstanceSingle | Where-Object Name -like "dbatoolscli_LS?_$random" | Remove-DbaLinkedServer -Force
+        $null = Get-DbaLinkedServer -SqlInstance $InstanceSingle | Where-Object Name -like "dbatoolscli_LS*_$random" | Remove-DbaLinkedServer -Force
 
         # Cleanup test login.
         Remove-DbaLogin -SqlInstance $instance3 -Login $loginName -ErrorAction SilentlyContinue
@@ -132,6 +132,49 @@ Describe $CommandName -Tag IntegrationTests {
             @($results).Count | Should -Be 1
             $results.RemoteUser | Should -Be $loginName
             $results.Impersonate | Should -Be $false
+        }
+    }
+
+    Context "Names and a password with an apostrophe" {
+        BeforeDiscovery {
+            $securityContextCases = @(
+                @{ ContextName = "NoConnection" }
+                @{ ContextName = "WithoutSecurityContext" }
+                @{ ContextName = "CurrentSecurityContext" }
+            )
+        }
+
+        It "Creates a linked server with an apostrophe in the name and -SecurityContext <ContextName>" -ForEach $securityContextCases {
+            $splatQuotedName = @{
+                SqlInstance     = $InstanceSingle
+                LinkedServer    = "dbatoolscli_LS'$($ContextName)_$random"
+                ServerProduct   = "mssql"
+                Provider        = "sqlncli"
+                DataSource      = $instance3
+                SecurityContext = $ContextName
+            }
+            $results = New-DbaLinkedServer @splatQuotedName
+
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Name | Should -Be $splatQuotedName.LinkedServer
+        }
+
+        It "Creates a linked server with an apostrophe in the name, the remote user and the password" {
+            $splatQuotedLogin = @{
+                SqlInstance                       = $InstanceSingle
+                LinkedServer                      = "dbatoolscli_LS'Specified_$random"
+                ServerProduct                     = "mssql"
+                Provider                          = "sqlncli"
+                DataSource                        = $instance3
+                SecurityContext                   = "SpecifiedSecurityContext"
+                SecurityContextRemoteUser         = "dbatoolscli_o'remote"
+                SecurityContextRemoteUserPassword = ConvertTo-SecureString -String "secure'Password!" -AsPlainText -Force
+            }
+            $results = New-DbaLinkedServer @splatQuotedLogin
+
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Name | Should -Be $splatQuotedLogin.LinkedServer
+            $results.RemoteUser | Should -Be "dbatoolscli_o'remote"
         }
     }
 }
