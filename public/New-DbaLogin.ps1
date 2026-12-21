@@ -537,7 +537,8 @@ function New-DbaLogin {
                                 elseif ($loginType -eq 'Certificate') { $sql = "CREATE LOGIN [$loginName] FROM CERTIFICATE [$currentCertificate]" }
                                 elseif ($loginType -eq 'SqlLogin' -and $server.DatabaseEngineType -eq 'SqlAzureDatabase') {
                                     # Azure SQL doesn't support HASHED so we have to dump out the plain text password :(
-                                    $sql = "CREATE LOGIN [$loginName] WITH PASSWORD = '$($SecurePassword | ConvertFrom-SecurePass)'"
+                                    $escapedPassword = ($SecurePassword | ConvertFrom-SecurePass) -replace "'", "''"
+                                    $sql = "CREATE LOGIN [$loginName] WITH PASSWORD = N'$escapedPassword'"
                                 } elseif ($loginType -in ('ExternalUser', 'ExternalGroup') -and ($server.DatabaseEngineType -eq 'SqlAzureDatabase' -or $server.DatabaseEngineEdition -eq 'SqlManagedInstance' -or $server.VersionMajor -ge 16)) {
                                     # Azure SQL DB, Azure SQL Managed Instance, and SQL Server 2022+ support FROM EXTERNAL PROVIDER syntax
                                     $sql = "CREATE LOGIN [$loginName] FROM EXTERNAL PROVIDER"
@@ -622,7 +623,18 @@ function New-DbaLogin {
 
                         Add-TeppCacheItem -SqlInstance $server -Type login -Name $loginName
 
-                        Get-DbaLogin -SqlInstance $server -Login $loginName
+                        if ($server.DatabaseEngineType -eq "SqlAzureDatabase") {
+                            # Get-DbaLogin does not support Azure SQL Database, so the login is returned in the same form here.
+                            $newLogin = $server.Logins[$loginName]
+                            Add-Member -Force -InputObject $newLogin -MemberType NoteProperty -Name ComputerName -Value $server.ComputerName
+                            Add-Member -Force -InputObject $newLogin -MemberType NoteProperty -Name InstanceName -Value $server.ServiceName
+                            Add-Member -Force -InputObject $newLogin -MemberType NoteProperty -Name SqlInstance -Value $server.DomainInstanceName
+                            Add-Member -Force -InputObject $newLogin -MemberType NoteProperty -Name LastLogin -Value $null
+                            Add-Member -Force -InputObject $newLogin -MemberType NoteProperty -Name SidString -Value (Convert-ByteToHexString $newLogin.Sid)
+                            Select-DefaultView -InputObject $newLogin -Property ComputerName, InstanceName, SqlInstance, Name, LoginType, CreateDate, LastLogin, HasAccess, IsLocked, IsDisabled, MustChangePassword
+                        } else {
+                            Get-DbaLogin -SqlInstance $server -Login $loginName
+                        }
 
                     } catch {
                         Stop-Function -Message "Failed to create login $loginName on $instance." -Target $credential -InnerErrorRecord $_ -Continue

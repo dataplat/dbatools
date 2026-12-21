@@ -392,4 +392,82 @@ Describe $CommandName -Tag IntegrationTests {
             $warning | Should -Match "Login tester already exists"
         }
     }
+
+    Context "On Azure SQL Database" {
+        BeforeDiscovery {
+            # Azure SQL Database takes no hashed password, so the command sends the password itself there. No CI
+            # environment has one; a lab configuration supplies it through AzureSqlDbServer and everywhere else
+            # the tests skip.
+            $hasAzureSqlDb = -not [string]::IsNullOrWhiteSpace($TestConfig.AzureSqlDbServer)
+        }
+
+        BeforeAll {
+            if ($TestConfig.AzureSqlDbServer) {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                # Logins are created in master, which is never paused.
+                $splatAzureMaster = @{
+                    SqlInstance    = $TestConfig.AzureSqlDbServer
+                    Database       = "master"
+                    SqlCredential  = $TestConfig.AzureSqlDbCred
+                    ConnectTimeout = 120
+                }
+                $azureMaster = Connect-DbaInstance @splatAzureMaster
+
+                $azureLogin = "dbatoolsci_o'login$(Get-Random)"
+                $azurePassword = ConvertTo-SecureString -String "Str0ng'Passw0rd" -AsPlainText -Force
+
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+        }
+
+        AfterAll {
+            if ($TestConfig.AzureSqlDbServer) {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+                $azureMaster.Logins.Refresh()
+                if ($azureMaster.Logins[$azureLogin]) {
+                    $azureMaster.Logins[$azureLogin].Drop()
+                }
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+        }
+
+        It "runs against Azure SQL Database" -Skip:(-not $hasAzureSqlDb) {
+            $azureMaster.DatabaseEngineEdition | Should -Be "SqlDatabase"
+        }
+
+        It "creates and returns a login with an apostrophe in the name and the password" -Skip:(-not $hasAzureSqlDb) {
+            $result = New-DbaLogin -SqlInstance $azureMaster -Login $azureLogin -SecurePassword $azurePassword
+
+            $WarnVar | Should -BeNullOrEmpty
+            @($result).Count | Should -Be 1
+            $result.Name | Should -Be $azureLogin
+            $result.LoginType | Should -Be "SqlLogin"
+            $result.SqlInstance | Should -Be $azureMaster.DomainInstanceName
+        }
+
+        It "sets the password as given" -Skip:(-not $hasAzureSqlDb) {
+            # The login has no user in master. With the right password the server knows the login and refuses the
+            # database (916), with a wrong one it refuses the login (18456).
+            $connectErrors = foreach ($candidate in "Str0ng'Passw0rd", "Str0ng''Passw0rd") {
+                $csb = New-Object Microsoft.Data.SqlClient.SqlConnectionStringBuilder
+                $csb["Data Source"] = $TestConfig.AzureSqlDbServer
+                $csb["Initial Catalog"] = "master"
+                $csb["User ID"] = $azureLogin
+                $csb["Password"] = $candidate
+                $csb["Pooling"] = $false
+                $csb["ConnectRetryCount"] = 0
+                $connection = New-Object Microsoft.Data.SqlClient.SqlConnection $csb.ConnectionString
+                try {
+                    $connection.Open()
+                    0
+                } catch {
+                    $PSItem.Exception.InnerException.Number
+                } finally {
+                    $connection.Dispose()
+                }
+            }
+            $connectErrors | Should -Be 916, 18456
+        }
+    }
 }
