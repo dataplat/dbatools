@@ -398,19 +398,30 @@ WHERE a.name = '$testAlertName'
             $alertCheck.JobName | Should -Be $testJobWithAlert
         }
 
-        It "preserves alert-to-job link when copying with -Force and -NewName" {
-            $testJobRenamed = "dbatoolsci_copyjob_alert_renamed"
-            try {
+        Context "With -NewName" {
+            BeforeAll {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                $testJobRenamed = "dbatoolsci_copyjob_alert_renamed"
                 $null = New-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $testJobRenamed
                 $splatLinkAlert = @{
-                    SqlInstance     = $TestConfig.InstanceCopy2
-                    Database        = "msdb"
-                    Query           = "EXEC dbo.sp_update_alert @name = @alertName, @job_name = @jobName"
-                    SqlParameter    = @{ alertName = $testAlertName; jobName = $testJobRenamed }
-                    EnableException = $true
+                    SqlInstance  = $TestConfig.InstanceCopy2
+                    Database     = "msdb"
+                    Query        = "EXEC dbo.sp_update_alert @name = @alertName, @job_name = @jobName"
+                    SqlParameter = @{ alertName = $testAlertName; jobName = $testJobRenamed }
                 }
                 $null = Invoke-DbaQuery @splatLinkAlert
 
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+
+            AfterAll {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+                $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $testJobRenamed | Remove-DbaAgentJob
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+
+            It "links the alert to the job with the new name" {
                 $splatCopyRenamed = @{
                     Source      = $TestConfig.InstanceCopy1
                     Destination = $TestConfig.InstanceCopy2
@@ -430,8 +441,6 @@ WHERE a.name = '$testAlertName'
                     SqlParameter = @{ alertName = $testAlertName }
                 }
                 (Invoke-DbaQuery @splatLinkedJob).name | Should -Be $testJobRenamed
-            } finally {
-                $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $testJobRenamed | Remove-DbaAgentJob
             }
         }
     }
@@ -476,6 +485,23 @@ WHERE a.name = '$testAlertName'
             { Copy-DbaAgentJob @splatNoNewName } | Should -Throw
         }
 
+        It "keeps the source job when -NewName is its own name on the same server" {
+            $sourceJobId = (Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1 -Job $sourceNewNameJob).JobID
+            $splatOwnName = @{
+                Source        = $TestConfig.InstanceCopy1
+                Destination   = $TestConfig.InstanceCopy1
+                Job           = $sourceNewNameJob
+                NewName       = $sourceNewNameJob
+                Force         = $true
+                WarningAction = "SilentlyContinue"
+            }
+            $result = Copy-DbaAgentJob @splatOwnName
+
+            $result | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*Source and destination are the same server*"
+            (Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1 -Job $sourceNewNameJob).JobID | Should -Be $sourceJobId
+        }
+
         It "copies job to different server with new name" {
             $splatDiffServer = @{
                 Source      = $TestConfig.InstanceCopy1
@@ -508,8 +534,27 @@ WHERE a.name = '$testAlertName'
             $specialOwnerJob = "dbatoolsci_special_ownerjob"
             $specialPassword = ConvertTo-SecureString -String "GoodPass1234!" -AsPlainText -Force
 
-            $null = New-DbaLogin -SqlInstance $TestConfig.InstanceCopy1 -Login $specialLogin -SecurePassword $specialPassword
-            $null = New-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1 -Job $specialOwnerJob -OwnerLogin $specialLogin
+            $specialJobs = @(
+                $specialOwnerJob,
+                "dbatoolsci_special_source",
+                "dbatoolsci_special_sou'rce",
+                "dbatoolsci_special_target1",
+                "dbatoolsci_special_tar'get2",
+                "dbatoolsci_special_`$&_target3"
+            )
+
+            $splatSpecialLogin = @{
+                SqlInstance    = $TestConfig.InstanceCopy1
+                Login          = $specialLogin
+                SecurePassword = $specialPassword
+            }
+            $null = New-DbaLogin @splatSpecialLogin
+            $splatOwnerJob = @{
+                SqlInstance = $TestConfig.InstanceCopy1
+                Job         = $specialOwnerJob
+                OwnerLogin  = $specialLogin
+            }
+            $null = New-DbaAgentJob @splatOwnerJob
             $null = New-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1 -Job "dbatoolsci_special_source"
             $null = New-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1 -Job "dbatoolsci_special_sou'rce"
 
@@ -519,7 +564,7 @@ WHERE a.name = '$testAlertName'
         AfterAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
-            $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 | Where-Object Name -like "dbatoolsci_special_*" | Remove-DbaAgentJob
+            $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Job $specialJobs | Remove-DbaAgentJob
             $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceCopy1 -Login $specialLogin
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")

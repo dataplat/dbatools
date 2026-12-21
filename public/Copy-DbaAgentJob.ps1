@@ -238,7 +238,7 @@ WHERE j.job_id = @jobId"
                 $skipCreate = $false
                 $destJobName = if (Test-Bound "NewName") { $NewName } else { $jobName }
 
-                if ($sourceserver.Name -eq $destServer.Name -and -not (Test-Bound "NewName")) {
+                if ($sourceserver.Name -eq $destServer.Name -and $destJobName -eq $jobName) {
                     Stop-Function -Message "Source and destination are the same server ($($destServer.Name)). Use -NewName to copy job [$jobName] with a different name on the same server." -Continue
                 }
 
