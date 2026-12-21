@@ -292,7 +292,7 @@ RAISERROR (N'dbatoolsci: the configuration cannot be changed', 16, 1);
 
             $exportedCredentials = (Export-DbaCredential -SqlInstance $TestConfig.InstanceCopy2 -Passthru) -split "`r?`n"
             $escapedPassword = $specialPassword.Replace("'", "''")
-            $exportedCredentials | Where-Object { $PSItem -like "*$specialCredential*" } | Should -BeLike "*SECRET = N'$escapedPassword'*"
+            $exportedCredentials | Where-Object { $PSItem -like "*$specialCredential*" } | Should -BeLikeExactly "*SECRET = N'$escapedPassword'*"
         }
 
         It "Does not write the password to the log" {
