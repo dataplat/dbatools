@@ -209,7 +209,7 @@ function Export-DbaDbRole {
                                     CASE WHEN MAX(dp.minor_id) > 0 THEN ' ('
                                         + STUFF((SELECT ', ' + QUOTENAME(name) FROM sys.columns
                                                 WHERE object_id = dp.major_id
-                                                AND column_id IN (SELECT minor_id FROM sys.database_permissions WHERE major_id = dp.major_id AND USER_NAME(grantee_principal_id) = N'/*RoleName*/')
+                                                AND column_id IN (SELECT minor_id FROM sys.database_permissions WHERE class = dp.class AND major_id = dp.major_id AND permission_name = dp.permission_name AND state = dp.state AND USER_NAME(grantee_principal_id) = N'/*RoleName*/')
                                         FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, '') + ')'
                                         ELSE ''
                                     END

@@ -166,6 +166,7 @@ Describe $CommandName -Tag IntegrationTests {
                 "GRANT EXECUTE ON SCHEMA::[sche'ma]]] TO $roleIdentifier",
                 "GRANT INSERT ON [sche'ma]]].[ta'ble]]] TO $roleIdentifier WITH GRANT OPTION",
                 "DENY SELECT ON [sche'ma]]].[ta'ble]]] ([col'umn]]1], [column & 2]) TO $roleIdentifier",
+                "GRANT UPDATE ON [sche'ma]]].[ta'ble]]] (column3) TO $roleIdentifier",
                 "GRANT REFERENCES ON TYPE::[sche'ma]]].[ty'pe]]] TO $roleIdentifier",
                 "GRANT EXECUTE ON XML SCHEMA COLLECTION::[sche'ma]]].[coll'ection]]] TO $roleIdentifier",
                 "GRANT VIEW DEFINITION ON USER::$userIdentifier TO $roleIdentifier"
@@ -221,7 +222,7 @@ ORDER BY Entry
         }
 
         It "exports a script that recreates the role with its permissions, members and schemas" {
-            @($stateBefore).Count | Should -Be 10
+            @($stateBefore).Count | Should -Be 11
             $stateDropped | Should -BeNullOrEmpty
             $stateAfter | Should -Be $stateBefore
         }
