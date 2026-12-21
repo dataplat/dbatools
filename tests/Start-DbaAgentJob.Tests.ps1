@@ -56,11 +56,19 @@ Describe $CommandName -Tag IntegrationTests {
         # blocking the whole run, and an error does not end the command, as it does inside the try that Pester puts around a
         # test.
         function Invoke-CommandInRunspace {
-            param([hashtable]$Parameters)
+            param([hashtable]$Parameters, [object[]]$PipedJob)
             $commandShell = [powershell]::Create()
             $commandShell.Runspace = $commandRunspace
             try {
-                $null = $commandShell.AddCommand($CommandName).AddParameters($Parameters)
+                if ($PipedJob) {
+                    $pipeline = {
+                        param($PipedJob, $CommandName, $Parameters)
+                        $PipedJob | & $CommandName @Parameters
+                    }
+                    $null = $commandShell.AddScript($pipeline).AddArgument($PipedJob).AddArgument($CommandName).AddArgument($Parameters)
+                } else {
+                    $null = $commandShell.AddCommand($CommandName).AddParameters($Parameters)
+                }
                 $commandAsync = $commandShell.BeginInvoke()
                 $hasEnded = $commandAsync.AsyncWaitHandle.WaitOne(60000)
                 $output = @()
@@ -167,9 +175,11 @@ Describe $CommandName -Tag IntegrationTests {
             }
             # A job without a step cannot start.
             $brokenJob = "dbatoolsci_StartBroken_$selectRandom"
-            $null = New-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 -Job $brokenJob
+            # The cleanup removes the jobs by these ids, so it finds exactly the jobs that were created.
+            $selectIds = @()
+            $selectIds += (New-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 -Job $brokenJob).JobID
             foreach ($selectJob in $selectJobs) {
-                $null = New-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 -Job $selectJob
+                $selectIds += (New-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 -Job $selectJob).JobID
                 $splatSelectStep = @{
                     SqlInstance = $TestConfig.InstanceMulti1
                     Job         = $selectJob
@@ -181,7 +191,7 @@ Describe $CommandName -Tag IntegrationTests {
             }
             # The second instance has two of the jobs as well.
             foreach ($selectJob in $firstJob, $secondJob) {
-                $null = New-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti2 -Job $selectJob
+                $selectIds += (New-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti2 -Job $selectJob).JobID
                 $splatOtherStep = @{
                     SqlInstance = $TestConfig.InstanceMulti2
                     Job         = $selectJob
@@ -214,7 +224,7 @@ Describe $CommandName -Tag IntegrationTests {
             # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
-            $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1, $TestConfig.InstanceMulti2 -Job ($selectJobs + $brokenJob) | Remove-DbaAgentJob
+            $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1, $TestConfig.InstanceMulti2 | Where-Object JobID -in $selectIds | Remove-DbaAgentJob
             $null = $selectServer.Query("IF OBJECT_ID(N'$selectTable') IS NOT NULL DROP TABLE $selectTable")
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
@@ -363,15 +373,23 @@ Describe $CommandName -Tag IntegrationTests {
             # A job that refuses the login of the command for six seconds while the command waits for it.
             $refuseJob = "dbatoolsci_WaitRefuse_$waitRandom"
             $refuseLogin = "dbatoolsci_WaitLogin_$waitRandom"
-            # A job that renames itself while the command waits for it.
+            # A job that renames itself while the command waits for it, and one that changes its category.
             $renameJob = "dbatoolsci_WaitRename_$waitRandom"
             $renamedJob = "dbatoolsci_WaitRenamed_$waitRandom"
+            $categoryJob = "dbatoolsci_WaitCategory_$waitRandom"
+            # A job that is deleted while it runs, although it is not set to delete itself when it is done.
+            $dropJob = "dbatoolsci_WaitDrop_$waitRandom"
             # A job that refuses the login of the command for good, and one that must not be started after that.
             $lostJob = "dbatoolsci_WaitLost1_$waitRandom"
             $nextJob = "dbatoolsci_WaitLost2_$waitRandom"
-            $waitJobs = $longJobs + $retryJob + $stopJob + $refuseJob + $renameJob + $lostJob + $nextJob
+            # A job that is done at once and takes one minute when it runs again, and a job that starts it again.
+            $againJob = "dbatoolsci_WaitAgain1_$waitRandom"
+            $restartJob = "dbatoolsci_WaitAgain2_$waitRandom"
+            $waitJobs = $longJobs + $retryJob + $stopJob + $refuseJob + $renameJob + $categoryJob + $dropJob + $againJob + $restartJob + $lostJob + $nextJob
+            # The cleanup removes the jobs by these ids, so it finds exactly the jobs that were created, also the renamed one.
+            $waitIds = @()
             foreach ($waitJob in $waitJobs) {
-                $null = New-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 -Job $waitJob
+                $waitIds += (New-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 -Job $waitJob).JobID
             }
             $longCommand = @"
 INSERT INTO $waitTable (Moment) VALUES (N'start');
@@ -490,6 +508,47 @@ WAITFOR DELAY '00:00:03';
                 Command     = "WAITFOR DELAY '00:00:03'; EXEC msdb.dbo.sp_update_job @job_name = N'$renameJob', @new_name = N'$renamedJob'; WAITFOR DELAY '00:00:03'"
             }
             $null = New-DbaAgentJobStep @splatRenameStep
+            # Every run changes the category, so two tests can use the job.
+            $categoryCommand = @"
+WAITFOR DELAY '00:00:03';
+DECLARE @category SYSNAME = N'Database Maintenance';
+IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs AS j INNER JOIN msdb.dbo.syscategories AS c ON c.category_id = j.category_id WHERE j.name = N'$categoryJob' AND c.name = @category)
+    SET @category = N'[Uncategorized (Local)]';
+EXEC msdb.dbo.sp_update_job @job_name = N'$categoryJob', @category_name = @category;
+WAITFOR DELAY '00:00:02';
+"@
+            $splatCategoryStep = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Job         = $categoryJob
+                StepName    = "RunStep"
+                Subsystem   = "TransactSql"
+                Command     = $categoryCommand
+            }
+            $null = New-DbaAgentJobStep @splatCategoryStep
+            $splatDropStep = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Job         = $dropJob
+                StepName    = "RunStep"
+                Subsystem   = "TransactSql"
+                Command     = "WAITFOR DELAY '00:00:03'; EXEC msdb.dbo.sp_delete_job @job_name = N'$dropJob'"
+            }
+            $null = New-DbaAgentJobStep @splatDropStep
+            $splatAgainStep = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Job         = $againJob
+                StepName    = "RunStep"
+                Subsystem   = "TransactSql"
+                Command     = "IF EXISTS (SELECT 1 FROM $waitTable WHERE Moment = N'again') WAITFOR DELAY '00:01:00'; INSERT INTO $waitTable (Moment) VALUES (N'again')"
+            }
+            $null = New-DbaAgentJobStep @splatAgainStep
+            $splatRestartStep = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Job         = $restartJob
+                StepName    = "RunStep"
+                Subsystem   = "TransactSql"
+                Command     = "WAITFOR DELAY '00:00:05'; EXEC msdb.dbo.sp_start_job @job_name = N'$againJob'; WAITFOR DELAY '00:00:03'"
+            }
+            $null = New-DbaAgentJobStep @splatRestartStep
 
             $splatParallelWait = @{
                 Wait       = $true
@@ -511,7 +570,7 @@ WAITFOR DELAY '00:00:03';
                     $null = $createdLogin | Remove-DbaLogin -Force
                 }
             } finally {
-                $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 -Job ($waitJobs + $renamedJob) | Remove-DbaAgentJob
+                $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 | Where-Object JobID -in $waitIds | Remove-DbaAgentJob
                 $null = $waitServer.Query("IF OBJECT_ID(N'$waitTable') IS NOT NULL DROP TABLE $waitTable")
             }
 
@@ -538,11 +597,26 @@ WAITFOR DELAY '00:00:03';
             $results.LastRunOutcome | Should -Be "Cancelled"
         }
 
-        It "waits with Parallel for a job that is renamed and returns it under its new name" {
-            $renameId = (Get-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 -Job $renameJob).JobID
+        It "waits for a job whose category changes and returns it" {
+            $splatCategoryStart = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Job         = $categoryJob
+                Wait        = $true
+                WaitPeriod  = 1
+            }
+            $results = Start-DbaAgentJob @splatCategoryStart
+
+            @($results).Count | Should -Be 1
+            $results.Name | Should -Be $categoryJob
+            $results.Category | Should -Be "Database Maintenance"
+            $results.CurrentRunStatus | Should -Be "Idle"
+        }
+
+        It "waits with Parallel for jobs whose name or category changes and returns them" {
+            $changeIds = (Get-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 -Job $renameJob, $categoryJob).JobID
             $splatRenameStart = @{
                 SqlInstance = $TestConfig.InstanceMulti1
-                Job         = $renameJob
+                Job         = $renameJob, $categoryJob
             }
             if ($TestConfig.SqlCred) {
                 $splatRenameStart.SqlCredential = $TestConfig.SqlCred
@@ -551,10 +625,45 @@ WAITFOR DELAY '00:00:03';
 
             $renameRun.HasEnded | Should -BeTrue
             $renameRun.Errors | Should -BeNullOrEmpty
-            $renameRun.Output.Count | Should -Be 1
-            $renameRun.Output.JobID | Should -Be $renameId
-            $renameRun.Output.Name | Should -Be $renamedJob
-            $renameRun.Output.CurrentRunStatus | Should -Be "Idle"
+            $renameRun.Output.Count | Should -Be 2
+            $renameRun.Output.JobID | Sort-Object | Should -Be ($changeIds | Sort-Object)
+            $renameRun.Output.Name | Sort-Object | Should -Be @($categoryJob, $renamedJob)
+            $renameRun.Output.CurrentRunStatus | Should -Be @("Idle", "Idle")
+        }
+
+        It "does not wait with Parallel for a job that is started again after it was done" {
+            $splatAgainStart = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Job         = $againJob, $restartJob
+            }
+            if ($TestConfig.SqlCred) {
+                $splatAgainStart.SqlCredential = $TestConfig.SqlCred
+            }
+            $againRun = Invoke-CommandInRunspace -Parameters ($splatAgainStart + $splatParallelWait)
+            $againStatus = (Get-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 -Job $againJob).CurrentRunStatus
+
+            $againRun.HasEnded | Should -BeTrue
+            $againRun.Output.Count | Should -Be 2
+            # The second run is still going on, so the command did not wait for it.
+            $againStatus | Should -Be "Executing"
+        }
+
+        It "starts no other job when a job is deleted while the command waits for it" {
+            $splatDropStart = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Job         = $dropJob, $nextJob
+                Wait        = $true
+                WaitPeriod  = 1
+            }
+            if ($TestConfig.SqlCred) {
+                $splatDropStart.SqlCredential = $TestConfig.SqlCred
+            }
+            $dropRun = Invoke-CommandInRunspace -Parameters $splatDropStart
+
+            $dropRun.HasEnded | Should -BeTrue
+            "$($dropRun.Warnings)" | Should -BeLike "*The wait for job $dropJob*ended early*does not show the job any more*"
+            $dropRun.Output.Count | Should -Be 0
+            $waitServer.Query("SELECT COUNT(*) AS Runs FROM $waitTable WHERE Moment = N'next'").Runs | Should -Be 0
         }
 
         It "waits with Parallel until the end when the server refuses the command for a while" {
@@ -589,15 +698,14 @@ WAITFOR DELAY '00:00:03';
             )
             # Without a pause between the calls, the limit of failed calls is reached at once.
             $splatLostStart = @{
-                InputObject = $lostJobs
-                Wait        = $true
-                WaitPeriod  = 0
+                Wait       = $true
+                WaitPeriod = 0
             }
-            $lostRun = Invoke-CommandInRunspace -Parameters $splatLostStart
+            $lostRun = Invoke-CommandInRunspace -Parameters $splatLostStart -PipedJob $lostJobs
 
             $lostJobs.Count | Should -Be 2
             $lostRun.HasEnded | Should -BeTrue
-            "$($lostRun.Warnings)" | Should -BeLike "*does not answer any more. Job*$lostJob*can still be running*"
+            "$($lostRun.Warnings)" | Should -BeLike "*The wait for job $lostJob*ended early*does not answer any more*"
             $lostRun.Output.Count | Should -Be 0
             $waitServer.Query("SELECT COUNT(*) AS Runs FROM $waitTable WHERE Moment = N'next'").Runs | Should -Be 0
         }
@@ -615,13 +723,14 @@ WAITFOR DELAY '00:00:03';
                 $deleteJobs[0] = "WAITFOR DELAY '00:00:01'"
                 $deleteJobs[1] = "WAITFOR DELAY '00:00:06'"
             }
+            $deleteIds = @()
             foreach ($deleteJob in $deleteJobs) {
                 $splatDeleteJob = @{
                     SqlInstance = $TestConfig.InstanceMulti1
                     Job         = $deleteJob
                     DeleteLevel = "OnSuccess"
                 }
-                $null = New-DbaAgentJob @splatDeleteJob
+                $deleteIds += (New-DbaAgentJob @splatDeleteJob).JobID
                 $splatDeleteStep = @{
                     SqlInstance = $TestConfig.InstanceMulti1
                     Job         = $deleteJob
@@ -654,7 +763,7 @@ WAITFOR DELAY '00:00:03';
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
             # The jobs are still there when they did not run.
-            $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 -Job $deleteJobs | Remove-DbaAgentJob
+            $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 | Where-Object JobID -in $deleteIds | Remove-DbaAgentJob
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
@@ -687,13 +796,20 @@ WAITFOR DELAY '00:00:03';
             $null = $csServer.Query("CREATE TABLE $csTable (Id INT IDENTITY, JobName SYSNAME)")
 
             # New-DbaAgentJob refuses the second name, because it does not look at the case, so the jobs are created in T-SQL.
+            $csIds = @()
             foreach ($csJob in $csJobs) {
                 $csJobQuery = @"
-EXEC msdb.dbo.sp_add_job @job_name = N'$csJob';
-EXEC msdb.dbo.sp_add_jobstep @job_name = N'$csJob', @step_name = N'RunStep', @subsystem = N'TSQL', @command = N'INSERT INTO $csTable (JobName) VALUES (N''$csJob'')';
-EXEC msdb.dbo.sp_add_jobserver @job_name = N'$csJob';
+DECLARE @id UNIQUEIDENTIFIER;
+EXEC msdb.dbo.sp_add_job @job_name = N'$csJob', @job_id = @id OUTPUT;
+SELECT @id AS JobId;
 "@
-                $null = $csServer.Query($csJobQuery)
+                $csId = $csServer.Query($csJobQuery).JobId
+                $csIds += $csId
+                $csStepQuery = @"
+EXEC msdb.dbo.sp_add_jobstep @job_id = '$csId', @step_name = N'RunStep', @subsystem = N'TSQL', @command = N'INSERT INTO $csTable (JobName) VALUES (N''$csJob'')';
+EXEC msdb.dbo.sp_add_jobserver @job_id = '$csId';
+"@
+                $null = $csServer.Query($csStepQuery)
             }
 
             $splatCsWait = @{
@@ -714,8 +830,8 @@ EXEC msdb.dbo.sp_add_jobserver @job_name = N'$csJob';
             # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
-            foreach ($csJob in $csJobs) {
-                $null = $csServer.Query("IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs WHERE name = N'$csJob') EXEC msdb.dbo.sp_delete_job @job_name = N'$csJob'")
+            foreach ($csId in $csIds) {
+                $null = $csServer.Query("EXEC msdb.dbo.sp_delete_job @job_id = '$csId'")
             }
             $null = $csServer.Query("IF OBJECT_ID(N'$csTable') IS NOT NULL DROP TABLE $csTable")
 

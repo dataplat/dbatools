@@ -170,19 +170,42 @@ function Start-DbaAgentJob {
         $startedJobs = @()
 
         # Asks SQL Server Agent whether a job that this call started is still running. The job is found by its id, because its
-        # SMO object no longer works when the job deletes itself at the end or is renamed. A job that waits for the retry of a
-        # step is neither executing nor idle. When the server does not answer, the job counts as running until 100 calls in a
-        # row have failed, which are about five minutes with the default of -WaitPeriod. A failover fits into that, although
-        # the connection pool waits longer after every failed login before it tries again.
+        # SMO object no longer works when the job deletes itself at the end, is renamed or gets another category. A job that
+        # waits for the retry of a step is neither executing nor idle. When the server does not answer, the job counts as
+        # running until 100 calls in a row have failed, which are about five minutes with the default of -WaitPeriod. A
+        # failover fits into that, although the connection pool waits longer after every failed login before it tries again.
         [ScriptBlock]$isRunning = {
             param($startedJob)
-            if ($startedJob.IsGone -or $startedJob.Failure) { return $false }
+            # A job that is done stays done. When its schedule starts it again, this call does not wait for that.
+            if (-not $startedJob.IsRunning) { return $false }
             $jobQuery = @"
 IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs_view WHERE job_id = '$($startedJob.JobID)')
     EXEC msdb.dbo.sp_help_job @job_id = '$($startedJob.JobID)', @job_aspect = N'JOB';
 "@
             try {
                 $jobInfo = $startedJob.Server.Query($jobQuery)
+                if ($jobInfo) {
+                    $runStatus = [Microsoft.SqlServer.Management.Smo.Agent.JobExecutionStatus]$jobInfo.current_execution_status
+                    Write-Message -Level Verbose -Message "Server: $($startedJob.Server) - [$($jobInfo.name)] is $runStatus, currently on job step $($jobInfo.current_execution_step), and has tried $($jobInfo.current_retry_attempt) retry attempts"
+                    if ($runStatus -eq "Idle") {
+                        # The SMO object still shows the status of the start, so it is read again. SMO finds a job by its name
+                        # and category. When one of them has changed, it has to read the list of the jobs again.
+                        if ($jobInfo.name -cne $startedJob.Name -or $jobInfo.category -cne $startedJob.Category) {
+                            $startedJob.Server.JobServer.Jobs.Refresh()
+                            $startedJob.Job = $startedJob.Server.JobServer.Jobs[$jobInfo.name]
+                        }
+                        $startedJob.Job.Refresh()
+                        $startedJob.Name = $jobInfo.name
+                        $startedJob.IsRunning = $false
+                    }
+                } elseif ($startedJob.DeletesItself) {
+                    $startedJob.IsGone = $true
+                    $startedJob.IsRunning = $false
+                } else {
+                    # Somebody has deleted the job, or a new owner hides it from this login. It can still be running.
+                    $startedJob.Failure = "SQL Server Agent does not show the job any more"
+                    $startedJob.IsRunning = $false
+                }
                 $startedJob.FailedCalls = 0
             } catch {
                 $startedJob.FailedCalls++
@@ -196,33 +219,11 @@ IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs_view WHERE job_id = '$($startedJob.Job
                     Write-Message @splatStatusWarning
                 }
                 if ($startedJob.FailedCalls -ge 100) {
-                    $startedJob.Failure = $_
-                    return $false
+                    $startedJob.Failure = "The server does not answer any more: $($_.Exception.GetBaseException().Message)"
+                    $startedJob.IsRunning = $false
                 }
-                return $true
             }
-            if ($null -eq $jobInfo) {
-                $startedJob.IsGone = $true
-                return $false
-            }
-            $startedJob.Name = $jobInfo.name
-            $runStatus = [Microsoft.SqlServer.Management.Smo.Agent.JobExecutionStatus]$jobInfo.current_execution_status
-            Write-Message -Level Verbose -Message "Server: $($startedJob.Server) - [$($startedJob.Name)] is $runStatus, currently on job step $($jobInfo.current_execution_step), and has tried $($jobInfo.current_retry_attempt) retry attempts"
-            return ($runStatus -ne "Idle")
-        }
-
-        # Returns a job that this call waited for, as Get-DbaAgentJob does. The SMO object still shows the status of the start,
-        # so it is read again. When the job was renamed, SMO finds it only after it has read the list of the jobs again.
-        # Get-DbaAgentJob does not look at the case of the name, so it can find another job as well.
-        [ScriptBlock]$getDoneJob = {
-            param($startedJob)
-            if ($startedJob.IsGone) { return }
-            if ($startedJob.Name -cne $startedJob.Job.Name) {
-                $startedJob.Server.JobServer.Jobs.Refresh()
-            } else {
-                $startedJob.Job.Refresh()
-            }
-            Get-DbaAgentJob -SqlInstance $startedJob.Server -Job $startedJob.Name | Where-Object JobID -eq $startedJob.JobID
+            return $startedJob.IsRunning
         }
     }
     process {
@@ -307,13 +308,16 @@ IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs_view WHERE job_id = '$($startedJob.Job
             If ($Pscmdlet.ShouldProcess($server, "Starting job $currentjob")) {
                 # Start the job
                 $startedJob = [PSCustomObject]@{
-                    Job         = $currentjob
-                    JobID       = $currentjob.JobID
-                    Name        = $currentjob.Name
-                    Server      = $server
-                    IsGone      = $false
-                    FailedCalls = 0
-                    Failure     = $null
+                    Job           = $currentjob
+                    JobID         = $currentjob.JobID
+                    Name          = $currentjob.Name
+                    Category      = $currentjob.Category
+                    Server        = $server
+                    DeletesItself = $currentjob.DeleteLevel -ne "Never"
+                    IsRunning     = $true
+                    IsGone        = $false
+                    FailedCalls   = 0
+                    Failure       = $null
                 }
                 # Start() returns nothing. When it fails, its error ends only the statement, so $hasStarted stays $false. The
                 # error is not caught here, because Invoke-DbaDbLogShipRecovery relies on it.
@@ -365,6 +369,8 @@ IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs_view WHERE job_id = '$($startedJob.Job
                     }
                 }
 
+                # Only the job that was started is returned. Get-DbaAgentJob does not look at the case of the name, so it can
+                # find another job as well.
                 if (($Wait) -and (-not $Parallel)) {
                     # Wait for each job in a serialized fashion.
                     while (& $isRunning $startedJob) {
@@ -372,12 +378,13 @@ IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs_view WHERE job_id = '$($startedJob.Job
                     }
                     if ($startedJob.Failure) {
                         # The next job may only start when this one is done, so no other job is started.
-                        Stop-Function -Message "$server does not answer any more. Job $currentjob can still be running, and no other job is started" -ErrorRecord $startedJob.Failure -Target $currentjob
+                        Stop-Function -Message "The wait for job $($startedJob.Name) on $server ended early, the job can still be running. No other job is started. $($startedJob.Failure)" -Target $currentjob
                         return
                     }
-                    & $getDoneJob $startedJob
+                    if (-not $startedJob.IsGone) {
+                        Get-DbaAgentJob -SqlInstance $server -Job $startedJob.Name | Where-Object JobID -eq $startedJob.JobID
+                    }
                 } elseif (-not $Parallel) {
-                    # Only the job that was started is returned, see above.
                     Get-DbaAgentJob -SqlInstance $server -Job $($currentjob.Name) | Where-Object JobID -eq $currentjob.JobID
                 }
             }
@@ -395,9 +402,11 @@ IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs_view WHERE job_id = '$($startedJob.Job
             }
             foreach ($startedJob in $startedJobs) {
                 if ($startedJob.Failure) {
-                    Stop-Function -Message "$($startedJob.Server) does not answer any more. Job $($startedJob.Name) can still be running" -ErrorRecord $startedJob.Failure -Target $startedJob.Job -Continue
+                    Stop-Function -Message "The wait for job $($startedJob.Name) on $($startedJob.Server) ended early, the job can still be running. $($startedJob.Failure)" -Target $startedJob.Job -Continue
                 }
-                & $getDoneJob $startedJob
+                if (-not $startedJob.IsGone) {
+                    Get-DbaAgentJob -SqlInstance $startedJob.Server -Job $startedJob.Name | Where-Object JobID -eq $startedJob.JobID
+                }
             }
         }
     }
