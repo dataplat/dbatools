@@ -191,7 +191,8 @@ function Export-DbaDbRole {
         }
         $commandName = $MyInvocation.MyCommand.Name
 
-        $roleSQL = "SELECT
+        $roleSQL = @"
+                    SELECT
                         N'/*RoleName*/' AS RoleName,
                         CASE dp.state
                             WHEN 'D' THEN 'DENY'
@@ -206,15 +207,11 @@ function Export-DbaDbRole {
                                 CASE WHEN dp.major_id < 0 THEN COALESCE('[sys].' + QUOTENAME(OBJECT_NAME(dp.major_id)), '')
                                     ELSE (SELECT QUOTENAME(SCHEMA_NAME(schema_id)) + '.' + QUOTENAME(name) FROM sys.objects WHERE object_id = dp.major_id)
                                 END + -- optionally concatenate column names
-                                    CASE WHEN MAX(dp.minor_id) > 0 THEN ' ('
-                                        + STUFF((SELECT ', ' + QUOTENAME(name) FROM sys.columns
-                                                WHERE object_id = dp.major_id
-                                                AND column_id IN (SELECT minor_id FROM sys.database_permissions WHERE class = dp.class AND major_id = dp.major_id AND permission_name = dp.permission_name AND state = dp.state AND USER_NAME(grantee_principal_id) = N'/*RoleName*/')
-                                        FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, '') + ')'
+                                    CASE WHEN dp.minor_id > 0 THEN ' (' + QUOTENAME(COL_NAME(dp.major_id, dp.minor_id)) + ')'
                                         ELSE ''
                                     END
                             WHEN 3 THEN 'SCHEMA::' + QUOTENAME(SCHEMA_NAME(dp.major_id))
-                            WHEN 4 THEN (SELECT RIGHT(type_desc, 4) + '::' + QUOTENAME(name) FROM sys.database_principals WHERE principal_id = dp.major_id)
+                            WHEN 4 THEN (SELECT CASE type WHEN 'R' THEN 'ROLE' WHEN 'A' THEN 'APPLICATION ROLE' ELSE 'USER' END + '::' + QUOTENAME(name) FROM sys.database_principals WHERE principal_id = dp.major_id)
                             WHEN 5 THEN 'ASSEMBLY::' + (SELECT QUOTENAME(name) FROM sys.assemblies WHERE assembly_id = dp.major_id)
                             WHEN 6 THEN 'TYPE::' + (SELECT QUOTENAME(SCHEMA_NAME(schema_id)) + '.' + QUOTENAME(name) FROM sys.types WHERE user_type_id = dp.major_id)
                             WHEN 10 THEN 'XML SCHEMA COLLECTION::' + (SELECT QUOTENAME(SCHEMA_NAME(schema_id)) + '.' + QUOTENAME(name) FROM sys.xml_schema_collections WHERE xml_collection_id = dp.major_id)
@@ -231,7 +228,7 @@ function Export-DbaDbRole {
                         CASE dp.state WHEN 'W' THEN ' WITH GRANT OPTION' ELSE '' END AS GrantType
                     FROM sys.database_permissions dp
                     WHERE USER_NAME(dp.grantee_principal_id) = N'/*RoleName*/'
-                    GROUP BY dp.state, dp.major_id, dp.permission_name, dp.class
+                    GROUP BY dp.state, dp.major_id, dp.minor_id, dp.permission_name, dp.class
                     UNION ALL
                     SELECT
                         N'/*RoleName*/' AS RoleName,
@@ -241,7 +238,8 @@ function Export-DbaDbRole {
                         '' AS GrantType
                     FROM sys.schemas s
                     JOIN sys.sysusers u ON s.principal_id = u.[uid]
-                    WHERE u.[name] = N'/*RoleName*/'"
+                    WHERE u.[name] = N'/*RoleName*/'
+"@
 
         $userSQL = "SELECT roles.name AS RoleName, users.name AS Member
                     FROM sys.database_principals users

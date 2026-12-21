@@ -152,6 +152,7 @@ Describe $CommandName -Tag IntegrationTests {
             $quotedRole = "dbatoolsci_ro'le]$random"
             $roleIdentifier = "[" + $quotedRole.Replace("]", "]]") + "]"
             $userIdentifier = "[dbatoolsci_us'er]]$random]"
+            $appRoleIdentifier = "[dbatoolsci_app'role]]$random]"
 
             $setupStatements = @(
                 "CREATE USER $userIdentifier WITHOUT LOGIN",
@@ -169,7 +170,10 @@ Describe $CommandName -Tag IntegrationTests {
                 "GRANT UPDATE ON [sche'ma]]].[ta'ble]]] (column3) TO $roleIdentifier",
                 "GRANT REFERENCES ON TYPE::[sche'ma]]].[ty'pe]]] TO $roleIdentifier",
                 "GRANT EXECUTE ON XML SCHEMA COLLECTION::[sche'ma]]].[coll'ection]]] TO $roleIdentifier",
-                "GRANT VIEW DEFINITION ON USER::$userIdentifier TO $roleIdentifier"
+                "GRANT VIEW DEFINITION ON USER::$userIdentifier TO $roleIdentifier",
+                "CREATE APPLICATION ROLE $appRoleIdentifier WITH PASSWORD = N'GoodPass1234!'",
+                "GRANT VIEW DEFINITION ON APPLICATION ROLE::$appRoleIdentifier TO $roleIdentifier",
+                "GRANT SELECT ON sys.tables TO $roleIdentifier"
             )
             foreach ($statement in $setupStatements) {
                 $null = $server.Databases[$dbname1].ExecuteNonQuery($statement)
@@ -215,14 +219,19 @@ ORDER BY Entry
             }
             $stateDropped = (Invoke-DbaQuery @splatRoleState).Entry
 
-            $null = Invoke-DbaQuery -SqlInstance $server -Database $dbname1 -Query $exportedScript
+            $splatRunScript = @{
+                SqlInstance = $server
+                Database    = $dbname1
+                Query       = $exportedScript
+            }
+            $null = Invoke-DbaQuery @splatRunScript
             $stateAfter = (Invoke-DbaQuery @splatRoleState).Entry
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
 
         It "exports a script that recreates the role with its permissions, members and schemas" {
-            @($stateBefore).Count | Should -Be 11
+            @($stateBefore).Count | Should -Be 13
             $stateDropped | Should -BeNullOrEmpty
             $stateAfter | Should -Be $stateBefore
         }
