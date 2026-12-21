@@ -161,6 +161,7 @@ Describe $CommandName -Tag IntegrationTests {
             $selectTable = "tempdb.dbo.dbatoolsci_startjob_$selectRandom"
             $selectServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti1
             $null = $selectServer.Query("CREATE TABLE $selectTable (Id INT IDENTITY, JobName SYSNAME)")
+            $selectTableCreated = $true
 
             $firstJob = "dbatoolsci_StartFirst_$selectRandom"
             $secondJob = "dbatoolsci_StartSecond_$selectRandom"
@@ -225,7 +226,9 @@ Describe $CommandName -Tag IntegrationTests {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
             $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1, $TestConfig.InstanceMulti2 | Where-Object JobID -in $selectIds | Remove-DbaAgentJob
-            $null = $selectServer.Query("IF OBJECT_ID(N'$selectTable') IS NOT NULL DROP TABLE $selectTable")
+            if ($selectTableCreated) {
+                $null = $selectServer.Query("DROP TABLE $selectTable")
+            }
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
@@ -363,6 +366,7 @@ Describe $CommandName -Tag IntegrationTests {
             $waitTable = "tempdb.dbo.dbatoolsci_waitjob_$waitRandom"
             $waitServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti1
             $null = $waitServer.Query("CREATE TABLE $waitTable (Id INT IDENTITY, Moment SYSNAME)")
+            $waitTableCreated = $true
 
             # Two jobs that end once both of them have started. When the second one does not come, the first one ends after 30 seconds.
             $longJobs = "dbatoolsci_WaitLong1_$waitRandom", "dbatoolsci_WaitLong2_$waitRandom"
@@ -385,7 +389,10 @@ Describe $CommandName -Tag IntegrationTests {
             # A job that is done at once and takes one minute when it runs again, and a job that starts it again.
             $againJob = "dbatoolsci_WaitAgain1_$waitRandom"
             $restartJob = "dbatoolsci_WaitAgain2_$waitRandom"
-            $waitJobs = $longJobs + $retryJob + $stopJob + $refuseJob + $renameJob + $categoryJob + $dropJob + $againJob + $restartJob + $lostJob + $nextJob
+            # A job that is done at once, and a job that renames it after that.
+            $doneJob = "dbatoolsci_WaitDone1_$waitRandom"
+            $renamerJob = "dbatoolsci_WaitDone2_$waitRandom"
+            $waitJobs = $longJobs + $retryJob + $stopJob + $refuseJob + $renameJob + $categoryJob + $dropJob + $againJob + $restartJob + $doneJob + $renamerJob + $lostJob + $nextJob
             # The cleanup removes the jobs by these ids, so it finds exactly the jobs that were created, also the renamed one.
             $waitIds = @()
             foreach ($waitJob in $waitJobs) {
@@ -549,6 +556,22 @@ WAITFOR DELAY '00:00:02';
                 Command     = "WAITFOR DELAY '00:00:05'; EXEC msdb.dbo.sp_start_job @job_name = N'$againJob'; WAITFOR DELAY '00:00:03'"
             }
             $null = New-DbaAgentJobStep @splatRestartStep
+            $splatDoneStep = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Job         = $doneJob
+                StepName    = "RunStep"
+                Subsystem   = "TransactSql"
+                Command     = "SELECT 1"
+            }
+            $null = New-DbaAgentJobStep @splatDoneStep
+            $splatRenamerStep = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Job         = $renamerJob
+                StepName    = "RunStep"
+                Subsystem   = "TransactSql"
+                Command     = "WAITFOR DELAY '00:00:05'; EXEC msdb.dbo.sp_update_job @job_name = N'$doneJob', @new_name = N'$($doneJob)_new'; WAITFOR DELAY '00:00:02'"
+            }
+            $null = New-DbaAgentJobStep @splatRenamerStep
 
             $splatParallelWait = @{
                 Wait       = $true
@@ -571,7 +594,9 @@ WAITFOR DELAY '00:00:02';
                 }
             } finally {
                 $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 | Where-Object JobID -in $waitIds | Remove-DbaAgentJob
-                $null = $waitServer.Query("IF OBJECT_ID(N'$waitTable') IS NOT NULL DROP TABLE $waitTable")
+                if ($waitTableCreated) {
+                    $null = $waitServer.Query("DROP TABLE $waitTable")
+                }
             }
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
@@ -646,6 +671,21 @@ WAITFOR DELAY '00:00:02';
             $againRun.Output.Count | Should -Be 2
             # The second run is still going on, so the command did not wait for it.
             $againStatus | Should -Be "Executing"
+        }
+
+        It "returns a job that is renamed after it was done with Parallel" {
+            $splatDoneJobs = @{
+                SqlInstance     = $TestConfig.InstanceMulti1
+                Job             = $doneJob, $renamerJob
+                EnableException = $true
+            }
+            $doneIds = (Get-DbaAgentJob @splatDoneJobs).JobID
+            $results = Start-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 -Job $doneJob, $renamerJob @splatParallelWait
+            $renamed = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceMulti1 -Job "$($doneJob)_new"
+
+            @($renamed).Count | Should -Be 1
+            @($results).Count | Should -Be 2
+            $results.JobID | Sort-Object | Should -Be ($doneIds | Sort-Object)
         }
 
         It "starts no other job when a job is deleted while the command waits for it" {
@@ -794,6 +834,7 @@ WAITFOR DELAY '00:00:02';
             # The names of the jobs are stored in msdb and compared with its collation.
             $csBehaviour = $csServer.Query("SELECT CASE WHEN N'A' = N'a' THEN 0 ELSE 1 END AS IsCaseSensitive", "msdb")
             $null = $csServer.Query("CREATE TABLE $csTable (Id INT IDENTITY, JobName SYSNAME)")
+            $csTableCreated = $true
 
             # New-DbaAgentJob refuses the second name, because it does not look at the case, so the jobs are created in T-SQL.
             $csIds = @()
@@ -811,6 +852,22 @@ EXEC msdb.dbo.sp_add_jobserver @job_id = '$csId';
 "@
                 $null = $csServer.Query($csStepQuery)
             }
+
+            # A job that gives itself a name with an accent. The lab instance does not look at accents, so SMO keeps the old name.
+            $plainJob = "dbatoolsci_Cafe_$csRandom"
+            $accentJob = "dbatoolsci_Caf$([char]0x00E9)_$csRandom"
+            $accentQuery = @"
+DECLARE @id UNIQUEIDENTIFIER;
+EXEC msdb.dbo.sp_add_job @job_name = N'$plainJob', @job_id = @id OUTPUT;
+SELECT @id AS JobId;
+"@
+            $accentId = $csServer.Query($accentQuery).JobId
+            $csIds += $accentId
+            $accentStepQuery = @"
+EXEC msdb.dbo.sp_add_jobstep @job_id = '$accentId', @step_name = N'RunStep', @subsystem = N'TSQL', @command = N'WAITFOR DELAY ''00:00:03''; EXEC msdb.dbo.sp_update_job @job_id = ''$accentId'', @new_name = N''$accentJob''; WAITFOR DELAY ''00:00:02''';
+EXEC msdb.dbo.sp_add_jobserver @job_id = '$accentId';
+"@
+            $null = $csServer.Query($accentStepQuery)
 
             $splatCsWait = @{
                 SqlInstance = $csInstance
@@ -833,7 +890,9 @@ EXEC msdb.dbo.sp_add_jobserver @job_id = '$csId';
             foreach ($csId in $csIds) {
                 $null = $csServer.Query("EXEC msdb.dbo.sp_delete_job @job_id = '$csId'")
             }
-            $null = $csServer.Query("IF OBJECT_ID(N'$csTable') IS NOT NULL DROP TABLE $csTable")
+            if ($csTableCreated) {
+                $null = $csServer.Query("DROP TABLE $csTable")
+            }
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
@@ -885,6 +944,16 @@ EXEC msdb.dbo.sp_add_jobserver @job_id = '$csId';
 
             $ranJobs | Should -BeExactly $csUpperJob
             @($results).Count | Should -Be 1
+        }
+
+        It "returns a job whose new name differs only in an accent" {
+            $results = Start-DbaAgentJob -Job $plainJob @splatCsWait
+            $newName = $csServer.Query("SELECT name FROM msdb.dbo.sysjobs WHERE job_id = '$accentId'").name
+
+            $newName | Should -BeExactly $accentJob
+            @($results).Count | Should -Be 1
+            $results.JobID | Should -Be $accentId
+            $results.CurrentRunStatus | Should -Be "Idle"
         }
 
         It "does not start a job at a step whose name differs in case" {

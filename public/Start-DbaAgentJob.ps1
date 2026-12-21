@@ -189,16 +189,23 @@ IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs_view WHERE job_id = '$($startedJob.Job
                     Write-Message -Level Verbose -Message "Server: $($startedJob.Server) - [$($jobInfo.name)] is $runStatus, currently on job step $($jobInfo.current_execution_step), and has tried $($jobInfo.current_retry_attempt) retry attempts"
                     if ($runStatus -eq "Idle") {
                         # The SMO object still shows the status of the start, so it is read again. SMO finds a job by its name
-                        # and category. When one of them has changed, it has to read the list of the jobs again.
-                        if ($jobInfo.name -cne $startedJob.Name -or $jobInfo.category -cne $startedJob.Category) {
+                        # and category. When one of them has changed, it has to read the list of the jobs again. The comparison is
+                        # ordinal, because -cne takes a composed and a decomposed accent for the same name.
+                        $hasNewName = [string]::CompareOrdinal($jobInfo.name, $startedJob.Name) -ne 0
+                        $hasNewCategory = [string]::CompareOrdinal($jobInfo.category, $startedJob.Category) -ne 0
+                        if ($hasNewName -or $hasNewCategory) {
                             $startedJob.Server.JobServer.Jobs.Refresh()
                             $startedJob.Job = $startedJob.Server.JobServer.Jobs[$jobInfo.name]
                         }
                         $startedJob.Job.Refresh()
-                        $startedJob.Name = $jobInfo.name
+                        # Get-DbaAgentJob looks for the name that SMO has. SMO keeps the old one when the collation takes both
+                        # for the same name, for example without an accent.
+                        $startedJob.Name = $startedJob.Job.Name
                         $startedJob.IsRunning = $false
                     }
                 } elseif ($startedJob.DeletesItself) {
+                    # A login that is only in SQLAgentUserRole sees no jobs of other owners, so it cannot tell this from a new
+                    # owner. Stopping here would end every wait of such a login for a job that deletes itself.
                     $startedJob.IsGone = $true
                     $startedJob.IsRunning = $false
                 } else {
@@ -385,7 +392,7 @@ IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs_view WHERE job_id = '$($startedJob.Job
                         Get-DbaAgentJob -SqlInstance $server -Job $startedJob.Name | Where-Object JobID -eq $startedJob.JobID
                     }
                 } elseif (-not $Parallel) {
-                    Get-DbaAgentJob -SqlInstance $server -Job $($currentjob.Name) | Where-Object JobID -eq $currentjob.JobID
+                    Get-DbaAgentJob -SqlInstance $server -Job $($currentjob.Name) | Where-Object JobID -eq $startedJob.JobID
                 }
             }
         }
@@ -395,18 +402,23 @@ IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs_view WHERE job_id = '$($startedJob.Job
 
         # Wait for each job to be done in parallel
         # This is done in the end block, because piped jobs come one at a time: the process block would wait for each of them
-        # before it starts the next one.
-        if ($startedJobs) {
-            while ($startedJobs | Where-Object { & $isRunning $PSItem }) {
-                Start-Sleep -Seconds $WaitPeriod
-            }
-            foreach ($startedJob in $startedJobs) {
+        # before it starts the next one. Every job is returned as soon as it is done, before somebody can rename it.
+        $runningJobs = $startedJobs
+        while ($runningJobs) {
+            foreach ($startedJob in $runningJobs) {
+                if (& $isRunning $startedJob) {
+                    continue
+                }
                 if ($startedJob.Failure) {
                     Stop-Function -Message "The wait for job $($startedJob.Name) on $($startedJob.Server) ended early, the job can still be running. $($startedJob.Failure)" -Target $startedJob.Job -Continue
                 }
                 if (-not $startedJob.IsGone) {
                     Get-DbaAgentJob -SqlInstance $startedJob.Server -Job $startedJob.Name | Where-Object JobID -eq $startedJob.JobID
                 }
+            }
+            $runningJobs = $startedJobs | Where-Object IsRunning -eq $true
+            if ($runningJobs) {
+                Start-Sleep -Seconds $WaitPeriod
             }
         }
     }
