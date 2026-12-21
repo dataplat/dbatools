@@ -191,7 +191,8 @@ function Export-DbaDbRole {
         }
         $commandName = $MyInvocation.MyCommand.Name
 
-        $roleSQL = "SELECT
+        $roleSQL = @"
+                    SELECT
                         N'/*RoleName*/' AS RoleName,
                         CASE dp.state
                             WHEN 'D' THEN 'DENY'
@@ -203,45 +204,42 @@ function Export-DbaDbRole {
                         CASE dp.class
                             WHEN 0 THEN ''
                             WHEN 1 THEN --table or column subset on the table
-                                CASE WHEN dp.major_id < 0 THEN COALESCE('[sys].[' + OBJECT_NAME(dp.major_id) + ']', '')
-                                    ELSE '[' + (SELECT SCHEMA_NAME(schema_id) + '].[' + name FROM sys.objects WHERE object_id = dp.major_id) + ']'
+                                CASE WHEN dp.major_id < 0 THEN COALESCE('[sys].' + QUOTENAME(OBJECT_NAME(dp.major_id)), '')
+                                    ELSE (SELECT QUOTENAME(SCHEMA_NAME(schema_id)) + '.' + QUOTENAME(name) FROM sys.objects WHERE object_id = dp.major_id)
                                 END + -- optionally concatenate column names
-                                    CASE WHEN MAX(dp.minor_id) > 0 THEN ' (['
-                                        + REPLACE((SELECT name + '], [' FROM sys.columns
-                                                WHERE object_id = dp.major_id
-                                                AND column_id IN (SELECT minor_id FROM sys.database_permissions WHERE major_id = dp.major_id AND USER_NAME(grantee_principal_id) = N'/*RoleName*/')
-                                        FOR XML PATH('')) + '])', ', []', '')
+                                    CASE WHEN dp.minor_id > 0 THEN ' (' + QUOTENAME(COL_NAME(dp.major_id, dp.minor_id)) + ')'
                                         ELSE ''
                                     END
-                            WHEN 3 THEN 'SCHEMA::[' + SCHEMA_NAME(dp.major_id) + ']'
-                            WHEN 4 THEN '' + (SELECT RIGHT(type_desc, 4) + '::[' + name FROM sys.database_principals WHERE principal_id = dp.major_id) + ']'
-                            WHEN 5 THEN 'ASSEMBLY::[' + (SELECT name FROM sys.assemblies WHERE assembly_id = dp.major_id) + ']'
-                            WHEN 6 THEN 'TYPE::[' + (SELECT name FROM sys.types WHERE user_type_id = dp.major_id) + ']'
-                            WHEN 10 THEN 'XML SCHEMA COLLECTION::[' + (SELECT SCHEMA_NAME(schema_id) + '.' + name FROM sys.xml_schema_collections WHERE xml_collection_id = dp.major_id) + ']'
-                            WHEN 15 THEN 'MESSAGE TYPE::[' + (SELECT name FROM sys.service_message_types WHERE message_type_id = dp.major_id) + ']'
-                            WHEN 16 THEN 'CONTRACT::[' + (SELECT name FROM sys.service_contracts WHERE service_contract_id = dp.major_id) + ']'
-                            WHEN 17 THEN 'SERVICE::[' + (SELECT name FROM sys.services WHERE service_id = dp.major_id) + ']'
-                            WHEN 18 THEN 'REMOTE SERVICE BINDING::[' + (SELECT name FROM sys.remote_service_bindings WHERE remote_service_binding_id = dp.major_id) + ']'
-                            WHEN 19 THEN 'ROUTE::[' + (SELECT name FROM sys.routes WHERE route_id = dp.major_id) + ']'
-                            WHEN 23 THEN 'FULLTEXT CATALOG::[' + (SELECT name FROM sys.fulltext_catalogs WHERE fulltext_catalog_id = dp.major_id) + ']'
-                            WHEN 24 THEN 'SYMMETRIC KEY::[' + (SELECT name FROM sys.symmetric_keys WHERE symmetric_key_id = dp.major_id) + ']'
-                            WHEN 25 THEN 'CERTIFICATE::[' + (SELECT name FROM sys.certificates WHERE certificate_id = dp.major_id) + ']'
-                            WHEN 26 THEN 'ASYMMETRIC KEY::[' + (SELECT name FROM sys.asymmetric_keys WHERE asymmetric_key_id = dp.major_id) + ']'
+                            WHEN 3 THEN 'SCHEMA::' + QUOTENAME(SCHEMA_NAME(dp.major_id))
+                            WHEN 4 THEN (SELECT CASE type WHEN 'R' THEN 'ROLE' WHEN 'A' THEN 'APPLICATION ROLE' ELSE 'USER' END + '::' + QUOTENAME(name) FROM sys.database_principals WHERE principal_id = dp.major_id)
+                            WHEN 5 THEN 'ASSEMBLY::' + (SELECT QUOTENAME(name) FROM sys.assemblies WHERE assembly_id = dp.major_id)
+                            WHEN 6 THEN 'TYPE::' + (SELECT QUOTENAME(SCHEMA_NAME(schema_id)) + '.' + QUOTENAME(name) FROM sys.types WHERE user_type_id = dp.major_id)
+                            WHEN 10 THEN 'XML SCHEMA COLLECTION::' + (SELECT QUOTENAME(SCHEMA_NAME(schema_id)) + '.' + QUOTENAME(name) FROM sys.xml_schema_collections WHERE xml_collection_id = dp.major_id)
+                            WHEN 15 THEN 'MESSAGE TYPE::' + (SELECT QUOTENAME(name) FROM sys.service_message_types WHERE message_type_id = dp.major_id)
+                            WHEN 16 THEN 'CONTRACT::' + (SELECT QUOTENAME(name) FROM sys.service_contracts WHERE service_contract_id = dp.major_id)
+                            WHEN 17 THEN 'SERVICE::' + (SELECT QUOTENAME(name) FROM sys.services WHERE service_id = dp.major_id)
+                            WHEN 18 THEN 'REMOTE SERVICE BINDING::' + (SELECT QUOTENAME(name) FROM sys.remote_service_bindings WHERE remote_service_binding_id = dp.major_id)
+                            WHEN 19 THEN 'ROUTE::' + (SELECT QUOTENAME(name) FROM sys.routes WHERE route_id = dp.major_id)
+                            WHEN 23 THEN 'FULLTEXT CATALOG::' + (SELECT QUOTENAME(name) FROM sys.fulltext_catalogs WHERE fulltext_catalog_id = dp.major_id)
+                            WHEN 24 THEN 'SYMMETRIC KEY::' + (SELECT QUOTENAME(name) FROM sys.symmetric_keys WHERE symmetric_key_id = dp.major_id)
+                            WHEN 25 THEN 'CERTIFICATE::' + (SELECT QUOTENAME(name) FROM sys.certificates WHERE certificate_id = dp.major_id)
+                            WHEN 26 THEN 'ASYMMETRIC KEY::' + (SELECT QUOTENAME(name) FROM sys.asymmetric_keys WHERE asymmetric_key_id = dp.major_id)
                         END COLLATE DATABASE_DEFAULT AS Type,
                         CASE dp.state WHEN 'W' THEN ' WITH GRANT OPTION' ELSE '' END AS GrantType
                     FROM sys.database_permissions dp
                     WHERE USER_NAME(dp.grantee_principal_id) = N'/*RoleName*/'
-                    GROUP BY dp.state, dp.major_id, dp.permission_name, dp.class
+                    GROUP BY dp.state, dp.major_id, dp.minor_id, dp.permission_name, dp.class
                     UNION ALL
                     SELECT
                         N'/*RoleName*/' AS RoleName,
                         'ALTER' AS GrantState,
                         'AUTHORIZATION' AS permission_name,
-                        'SCHEMA::['+s.[name]+']' AS Type,
+                        'SCHEMA::' + QUOTENAME(s.[name]) AS Type,
                         '' AS GrantType
                     FROM sys.schemas s
                     JOIN sys.sysusers u ON s.principal_id = u.[uid]
-                    WHERE u.[name] = N'/*RoleName*/'"
+                    WHERE u.[name] = N'/*RoleName*/'
+"@
 
         $userSQL = "SELECT roles.name AS RoleName, users.name AS Member
                     FROM sys.database_principals users
@@ -320,7 +318,8 @@ function Export-DbaDbRole {
 
                     $outsql += $dbRole.Script($ScriptingOptionsObject)
 
-                    $query = $roleSQL.Replace('/*RoleName*/', "$($dbRole.Name)")
+                    $escapedRoleName = $dbRole.Name.Replace("'", "''")
+                    $query = $roleSQL.Replace("/*RoleName*/", $escapedRoleName)
                     $rolePermissions = $($dbRole.Parent).Query($query)
 
                     foreach ($rolePermission in $rolePermissions) {
@@ -329,7 +328,7 @@ function Export-DbaDbRole {
                             $script += " ON " + $rolePermission.Type
                         }
                         if ($rolePermission.RoleName) {
-                            $script += " TO [" + $rolePermission.RoleName + "]"
+                            $script += " TO [" + $rolePermission.RoleName.Replace("]", "]]") + "]"
                         }
                         if ($rolePermission.GrantType) {
                             $script += " WITH GRANT OPTION" + $commandTerminator
@@ -340,14 +339,15 @@ function Export-DbaDbRole {
                     }
 
                     if ($IncludeRoleMember) {
-                        $query = $userSQL.Replace('/*RoleName*/', "$($dbRole.Name)")
+                        $query = $userSQL.Replace("/*RoleName*/", $escapedRoleName)
                         $roleUsers = $($dbRole.Parent).Query($query)
 
                         foreach ($roleUser in $roleUsers) {
                             if ($server.VersionMajor -lt 11) {
-                                $script = "EXEC sys.sp_addrolemember @rolename=N'$($roleUser.RoleName)', @membername=N'$($roleUser.Member)'"
+                                $escapedMember = $roleUser.Member.Replace("'", "''")
+                                $script = "EXEC sys.sp_addrolemember @rolename=N'$escapedRoleName', @membername=N'$escapedMember'"
                             } else {
-                                $script = 'ALTER ROLE [' + $roleUser.RoleName + "] ADD MEMBER [" + $roleUser.Member + "]" + $commandTerminator
+                                $script = "ALTER ROLE [" + $roleUser.RoleName.Replace("]", "]]") + "] ADD MEMBER [" + $roleUser.Member.Replace("]", "]]") + "]" + $commandTerminator
                             }
                             $outsql += "$script"
                         }

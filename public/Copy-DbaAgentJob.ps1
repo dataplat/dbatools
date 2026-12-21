@@ -238,7 +238,7 @@ WHERE j.job_id = @jobId"
                 $skipCreate = $false
                 $destJobName = if (Test-Bound "NewName") { $NewName } else { $jobName }
 
-                if ($sourceserver.Name -eq $destServer.Name -and -not (Test-Bound "NewName")) {
+                if ($sourceserver.Name -eq $destServer.Name -and $destJobName -eq $jobName) {
                     Stop-Function -Message "Source and destination are the same server ($($destServer.Name)). Use -NewName to copy job [$jobName] with a different name on the same server." -Continue
                 }
 
@@ -521,15 +521,21 @@ WHERE j.job_id = @jobId"
                         Write-Message -Message "Copying Job $jobName as $destJobName" -Level Verbose
                         $sql = $serverJob.Script() | Out-String
 
+                        # SMO doubles the apostrophes of the names it scripts, so the names have to be doubled here as well.
+                        # The method Replace() takes the new name literally, -replace would expand a $& or $1 in it.
                         if ($missingLogin.Count -gt 0 -and $force) {
                             $saLogin = Get-SqlSaLogin -SqlInstance $destServer
-                            $sql = $sql -replace [Regex]::Escape("@owner_login_name=N'$missingLogin'"), "@owner_login_name=N'$saLogin'"
+                            $escapedMissingLogin = $missingLogin -replace "'", "''"
+                            $escapedSaLogin = $saLogin -replace "'", "''"
+                            $sql = $sql.Replace("@owner_login_name=N'$escapedMissingLogin'", "@owner_login_name=N'$escapedSaLogin'")
                         }
 
                         $sql = $sql -replace [Regex]::Escape("@server=N'$($sourceserver.DomainInstanceName)'"), "@server=N'$($destServer.DomainInstanceName)'"
 
                         if (Test-Bound "NewName") {
-                            $sql = $sql -replace [Regex]::Escape("@job_name=N'$jobName'"), "@job_name=N'$NewName'"
+                            $escapedJobName = $jobName -replace "'", "''"
+                            $escapedNewName = $NewName -replace "'", "''"
+                            $sql = $sql.Replace("@job_name=N'$escapedJobName'", "@job_name=N'$escapedNewName'")
                         }
 
                         Write-Message -Message $sql -Level Debug
@@ -541,7 +547,7 @@ WHERE j.job_id = @jobId"
 
                         # Restore alert-to-job links if job was dropped and recreated
                         if ($alertsReferencingJob -and $alertsReferencingJob.Count -gt 0) {
-                            Write-Message -Message "Restoring alert-to-job links for $jobName" -Level Verbose
+                            Write-Message -Message "Restoring alert-to-job links for $destJobName" -Level Verbose
                             foreach ($alertName in $alertsReferencingJob) {
                                 try {
                                     $splatUpdateAlert = @{
@@ -550,13 +556,13 @@ WHERE j.job_id = @jobId"
                                         Query        = "EXEC dbo.sp_update_alert @name = @alertName, @job_name = @jobName"
                                         SqlParameter = @{
                                             alertName = $alertName
-                                            jobName   = $jobName
+                                            jobName   = $destJobName
                                         }
                                     }
                                     $null = Invoke-DbaQuery @splatUpdateAlert
-                                    Write-Message -Message "Restored link between alert [$alertName] and job [$jobName]" -Level Verbose
+                                    Write-Message -Message "Restored link between alert [$alertName] and job [$destJobName]" -Level Verbose
                                 } catch {
-                                    Write-Message -Level Warning -Message "Failed to restore alert link for [$alertName] to job [$jobName] | $PSItem"
+                                    Write-Message -Level Warning -Message "Failed to restore alert link for [$alertName] to job [$destJobName] | $PSItem"
                                 }
                             }
                         }
