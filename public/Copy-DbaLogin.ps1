@@ -31,12 +31,14 @@ function Copy-DbaLogin {
         For MFA support, please use Connect-DbaInstance.
 
     .PARAMETER Login
-        Specifies which SQL Server logins to copy from the source instance. Accepts wildcards and arrays of login names.
+        Specifies which SQL Server logins to copy from the source instance. Accepts an array of login names.
         Use this when you need to copy specific logins rather than all logins, such as during application migrations or when setting up users for specific databases.
+        The names are compared as the source compares them: with case on a case sensitive server, where Ops and ops are two logins, and without case on any other.
 
     .PARAMETER ExcludeLogin
-        Specifies which logins to skip during the copy operation. Accepts wildcards and arrays of login names.
+        Specifies which logins to skip during the copy operation. Accepts an array of login names.
         Useful for excluding test accounts, service accounts that should remain environment-specific, or logins that already exist on the destination with different configurations.
+        The names are compared as the source compares them, as for Login.
 
     .PARAMETER ExcludeSystemLogins
         Excludes NT SERVICE accounts and other system-generated logins from the copy operation.
@@ -71,6 +73,7 @@ function Copy-DbaLogin {
     .PARAMETER LoginRenameHashtable
         Renames logins during copy using a hashtable with old names as keys and new names as values.
         Use this for login consolidation, environment-specific naming conventions, or when resolving naming conflicts during migrations.
+        The old names are compared as the source compares them, as for Login. A hashtable written as @{ } ignores the case of its keys. To rename two logins whose names differ only in case, create it with New-Object System.Collections.Hashtable.
 
     .PARAMETER ObjectLevel
         Copies granular object-level permissions (table, view, procedure permissions) in addition to database and server roles.
@@ -276,13 +279,24 @@ function Copy-DbaLogin {
                 $SourceServer,
                 $DestServer,
                 $Login,
-                $Exclude
+                $Exclude,
+                $SourceComparer,
+                $DestComparer
             )
             $destinstance = $DestServer.Name
-            if ($LoginRenameHashtable.Keys -contains $Login.name) {
-                $newUserName = $LoginRenameHashtable[$Login.name]
-            } else {
-                $newUserName = $Login.name
+            # The names given to this command mean logins of the source, so they are compared as the source compares them, and
+            # everything found on the destination as the destination does. On a case sensitive server dbatoolsci_CaseOps and
+            # dbatoolsci_caseops are two logins, and -contains and -eq took one for the other. New-DbaLogin gets a hashtable
+            # with the name of this login only, because it looks the name up without case as well.
+            $newUserName = $Login.name
+            $loginRename = $null
+            foreach ($oldName in $LoginRenameHashtable.Keys) {
+                if ($SourceComparer.Compare([string]$oldName, $Login.name) -eq 0) {
+                    $newUserName = $LoginRenameHashtable[$oldName]
+                    $loginRename = @{ $Login.name = $newUserName }
+                    # A hashtable can have several keys that the source takes for this login. The one spelled like it wins.
+                    if ($oldName -ceq $Login.name) { break }
+                }
             }
 
             $copyLoginStatus = [PSCustomObject]@{
@@ -297,7 +311,9 @@ function Copy-DbaLogin {
                 DateTime          = [DbaDateTime](Get-Date)
             }
 
-            if ($ExcludeLogin -contains $Login.name) { return }
+            foreach ($excludedName in $ExcludeLogin) {
+                if ($SourceComparer.Compare([string]$excludedName, $Login.name) -eq 0) { return }
+            }
 
             if ($Login.id -eq 1) { return }
 
@@ -331,7 +347,7 @@ function Copy-DbaLogin {
 
             $currentLogin = $DestServer.ConnectionContext.truelogin
 
-            if ($currentLogin -eq $newUserName -and ($force -or $UpdateExisting)) {
+            if ($DestComparer.Compare([string]$currentLogin, $newUserName) -eq 0 -and ($force -or $UpdateExisting)) {
                 if ($Pscmdlet.ShouldProcess($destinstance, "Login $newUserName is skipped because it is performing the migration")) {
                     Write-Message -Level Verbose -Message "Cannot drop login performing the migration. Skipping."
                     $copyLoginStatus.Status = "Skipped"
@@ -760,7 +776,9 @@ function Copy-DbaLogin {
                         # another name than sa, from the start or because -SyncSaName renamed it before the logins of this
                         # destination were copied, and an owner of a name that no login has made the copy fail.
                         $destSaName = ($destServer.Logins | Where-Object Id -eq 1).Name
-                        $ownedDbs = $destServer.Databases | Where-Object Owner -eq $newUserName
+                        # Only what belongs to this login: on a case sensitive destination, -eq also took the databases, the
+                        # jobs and the sessions of a login whose name differs only in case.
+                        $ownedDbs = $destServer.Databases | Where-Object { $DestComparer.Compare([string]$PSItem.Owner, $newUserName) -eq 0 }
 
                         foreach ($ownedDb in $ownedDbs) {
                             Write-Message -Level Verbose -Message "Changing database owner for $($ownedDb.name) from $newUserName to $destSaName."
@@ -768,7 +786,7 @@ function Copy-DbaLogin {
                             $ownedDb.Alter()
                         }
 
-                        $ownedJobs = $destServer.JobServer.Jobs | Where-Object OwnerLoginName -eq $newUserName
+                        $ownedJobs = $destServer.JobServer.Jobs | Where-Object { $DestComparer.Compare([string]$PSItem.OwnerLoginName, $newUserName) -eq 0 }
 
                         foreach ($ownedJob in $ownedJobs) {
                             Write-Message -Level Verbose -Message "Changing job owner for $($ownedJob.name) from $newUserName to $destSaName."
@@ -776,7 +794,7 @@ function Copy-DbaLogin {
                             $ownedJob.Alter()
                         }
 
-                        $activeConnections = $destServer.EnumProcesses() | Where-Object Login -eq $newUserName
+                        $activeConnections = $destServer.EnumProcesses() | Where-Object { $DestComparer.Compare([string]$PSItem.Login, $newUserName) -eq 0 }
 
                         if ($activeConnections -and $KillActiveConnection) {
                             if (!$destServer.Logins.Item($newUserName).IsDisabled) {
@@ -815,9 +833,10 @@ function Copy-DbaLogin {
                         SqlInstance          = $destServer
                         InputObject          = $Login
                         NewSid               = $NewSid
-                        LoginRenameHashtable = $LoginRenameHashtable
+                        LoginRenameHashtable = $loginRename
                     }
-                    if ($Login.DefaultDatabase -notin $destServer.Databases.Name) {
+                    $defaultDatabaseExists = $destServer.Databases | Where-Object { $DestComparer.Compare($PSItem.Name, [string]$Login.DefaultDatabase) -eq 0 }
+                    if (-not $defaultDatabaseExists) {
                         $copyLoginStatus.Notes = "Database $($Login.DefaultDatabase) does not exist on $destServer, switching DefaultDatabase to 'master' for $($Login.Name)"
                         Write-Message -Level Warning -Message $copyLoginStatus.Notes
                         $splatNewLogin.DefaultDatabase = 'master'
@@ -877,15 +896,20 @@ function Copy-DbaLogin {
 
         # Warn if specific logins were requested but not found
         if ($Login -and -not $InputObject) {
-            $foundLogins = $loginsCollection.Name
             foreach ($requestedLogin in $Login) {
-                if ($requestedLogin -notin $foundLogins) {
+                # Most names are given as the source spells them. Any other spelling is compared as the source compares it.
+                if ($requestedLogin -cin $loginsCollection.Name) { continue }
+                $foundLogin = $loginsCollection | Where-Object { $PSItem.Parent.GetStringComparer().Compare($PSItem.Name, [string]$requestedLogin) -eq 0 }
+                if (-not $foundLogin) {
                     Write-Message -Level Warning -Message "Login '$requestedLogin' not found on source instance $Source"
                 }
             }
         }
 
         if ($OutFile) {
+            # Export-DbaLogin takes an empty -Login for no filter and would write every other login to the file.
+            if ($Login -and -not $loginsCollection) { return }
+
             $splatExportLogin = @{
                 SqlInstance     = $Source
                 SqlCredential   = $SourceSqlCredential
@@ -903,6 +927,14 @@ function Copy-DbaLogin {
         foreach ($loginObject in $loginsCollection) {
             $sourceServer = $loginObject.Parent
             $sourceVersionMajor = $sourceServer.VersionMajor
+
+            # The comparer of a server is the one SMO uses for the collections of the server. Without it no name can be matched
+            # as the server does, so the login is not copied rather than copied under a name or with a drop nobody asked for.
+            try {
+                $sourceComparer = $sourceServer.GetStringComparer()
+            } catch {
+                Stop-Function -Message "Could not get the string comparer of $sourceServer to match the names of the logins" -ErrorRecord $_ -Target $sourceServer -Continue
+            }
 
             # Copying a login drops and creates server level objects and syncs its permissions through the
             # database level collections of both servers, all of which moves the connection into another
@@ -952,6 +984,12 @@ function Copy-DbaLogin {
                             Stop-Function -Message "SQL Server 7 and below are not supported." -Target $sourceServer -Continue
                         }
 
+                        try {
+                            $destComparer = $destServer.GetStringComparer()
+                        } catch {
+                            Stop-Function -Message "Could not get the string comparer of $destinstance to match the names of the logins" -ErrorRecord $_ -Target $destinstance -Continue
+                        }
+
                         # A connection that authenticates as sa still reports the name that sa had before -SyncSaName
                         # renamed it, and no login has that name any more.
                         if ($destserver.ConnectionContext.TrueLogin -notin $destserver.Logins.Name -and $Force -and -not $saSessions.ContainsKey($saSyncKey)) {
@@ -971,7 +1009,7 @@ function Copy-DbaLogin {
                             $sa = $sourceServer.Logins | Where-Object id -eq 1
                             $destSa = $destServer.Logins | Where-Object id -eq 1
                             $saName = $sa.Name
-                            if ($saName -ne $destSa.name) {
+                            if ($destComparer.Compare($saName, $destSa.name) -ne 0) {
                                 Write-Message -Level Verbose -Message "Changing sa username to match source ($saName)."
                                 if ($Pscmdlet.ShouldProcess($destinstance, "Changing sa username to match source ($saName)")) {
                                     $saRenamed = $false
@@ -1035,10 +1073,12 @@ function Copy-DbaLogin {
 
                         Write-Message -Level Verbose -Message "Attempting Login Migration."
                         $splatCopyLogin = @{
-                            SourceServer = $sourceServer
-                            DestServer   = $destServer
-                            Login        = $loginObject
-                            Exclude      = $ExcludeLogin
+                            SourceServer   = $sourceServer
+                            DestServer     = $destServer
+                            Login          = $loginObject
+                            Exclude        = $ExcludeLogin
+                            SourceComparer = $sourceComparer
+                            DestComparer   = $destComparer
                         }
                         Copy-Login @splatCopyLogin
                     } finally {

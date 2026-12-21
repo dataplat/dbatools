@@ -153,12 +153,16 @@ function Update-SqlPermission {
         }
     }
 
-    $ownedJobs = $SourceServer.JobServer.Jobs | Where-Object OwnerLoginName -eq $loginName
+    # The owners of jobs and databases on the source are compared as the source compares names. On a case sensitive source,
+    # -eq also took what belongs to a login whose name differs only in case, and gave it to this login on the destination.
+    $sourceComparer = $SourceServer.GetStringComparer()
+
+    $ownedJobs = $SourceServer.JobServer.Jobs | Where-Object { $sourceComparer.Compare([string]$PSItem.OwnerLoginName, $loginName) -eq 0 }
     foreach ($ownedJob in $ownedJobs) {
         if ($null -ne $DestServer.JobServer.Jobs[$ownedJob.Name]) {
             if ($Pscmdlet.ShouldProcess($destination, "Changing of job owner to $newLoginName for $($ownedJob.Name).")) {
                 try {
-                    $destOwnedJob = $DestServer.JobServer.Jobs | Where-Object { $_.Name -eq $ownedJob.Name }
+                    $destOwnedJob = $DestServer.JobServer.Jobs[$ownedJob.Name]
                     $destOwnedJob.Set_OwnerLoginName($newLoginName)
                     $destOwnedJob.Alter()
                     Write-Message -Level Verbose -Message "Changing job owner to $newLoginName for $($ownedJob.Name) on $destination successfully performed."
@@ -519,7 +523,7 @@ function Update-SqlPermission {
             }
 
             # Db owner
-            if ($sourceDb.Owner -eq $loginName) {
+            if ($sourceComparer.Compare([string]$sourceDb.Owner, $loginName) -eq 0) {
                 if ($Pscmdlet.ShouldProcess($destination, "Changing $dbName dbowner to $newLoginName.")) {
                     try {
                         if ($dbName -notin 'master', 'msdb', 'tempdb', 'model') {
