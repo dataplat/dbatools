@@ -33,6 +33,7 @@ Describe $CommandName -Tag IntegrationTests {
         $login1 = "dbatoolsci_login1_$(Get-Random)"
         $login2 = "dbatoolsci_login2_$(Get-Random)"
         $customServerRole = "dbatoolsci_customrole_$(Get-Random)"
+        $customServerRole2 = "dbatoolsci_customrole2_$(Get-Random)"
         $fixedServerRoles = "dbcreator", "processadmin"
 
         $splatPassword = @{
@@ -44,8 +45,10 @@ Describe $CommandName -Tag IntegrationTests {
 
         $null = New-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $login1 -Password $password
         $null = New-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $login2 -Password $password
-        $null = New-DbaServerRole -SqlInstance $TestConfig.InstanceSingle -ServerRole $customServerRole -Owner sa
-        Add-DbaServerRoleMember -SqlInstance $server -ServerRole $fixedServerRoles[0] -Login $login1, $login2
+        $null = New-DbaServerRole -SqlInstance $TestConfig.InstanceSingle -ServerRole $customServerRole, $customServerRole2 -Owner sa
+        Add-DbaServerRoleMember -SqlInstance $server -ServerRole $fixedServerRoles -Login $login1, $login2
+        Add-DbaServerRoleMember -SqlInstance $server -ServerRole $customServerRole, $customServerRole2 -Login $login1, $login2
+        Add-DbaServerRoleMember -SqlInstance $server -ServerRole $customServerRole2 -Role $fixedServerRoles
 
         # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
         $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
@@ -56,7 +59,7 @@ Describe $CommandName -Tag IntegrationTests {
         $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
         $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $login1, $login2
-        $null = Remove-DbaServerRole -SqlInstance $TestConfig.InstanceSingle -ServerRole $customServerRole
+        $null = Remove-DbaServerRole -SqlInstance $TestConfig.InstanceSingle -ServerRole $customServerRole, $customServerRole2
 
         $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
     }
@@ -73,7 +76,7 @@ Describe $CommandName -Tag IntegrationTests {
 
         It "Removes Login from Multiple Roles" {
             $serverRoles = Get-DbaServerRole -SqlInstance $server -ServerRole $fixedServerRoles
-            Remove-DbaServerRoleMember -SqlInstance $TestConfig.InstanceSingle -ServerRole $serverRoles -Login $login1
+            Remove-DbaServerRoleMember -SqlInstance $TestConfig.InstanceSingle -ServerRole $fixedServerRoles -Login $login1
 
             $roleDBAfter = Get-DbaServerRole -SqlInstance $server -ServerRole $fixedServerRoles
             $roleDBAfter.Count | Should -Be $serverRoles.Count
@@ -95,6 +98,47 @@ Describe $CommandName -Tag IntegrationTests {
 
             $roleAfter = Get-DbaServerRole -SqlInstance $server -ServerRole $fixedServerRoles[0]
             $roleAfter.EnumMemberNames().Contains($login2) | Should -Be $false
+        }
+
+        It "Removes a piped server role from the role of -Role" {
+            $serverRole = Get-DbaServerRole -SqlInstance $server -ServerRole $customServerRole2
+            $serverRole | Remove-DbaServerRoleMember -Role $fixedServerRoles[1]
+
+            $WarnVar | Should -BeNullOrEmpty
+            $roleAfter = Get-DbaServerRole -SqlInstance $server -ServerRole $fixedServerRoles[1]
+            $roleAfter.EnumMemberNames() | Should -Not -Contain $customServerRole2
+        }
+
+        It "Removes the login and the role of -Role for a piped server role" {
+            $serverRole = Get-DbaServerRole -SqlInstance $server -ServerRole $customServerRole2
+            $serverRole | Remove-DbaServerRoleMember -Login $login2 -Role $fixedServerRoles[0]
+
+            $WarnVar | Should -BeNullOrEmpty
+            $roleAfter = Get-DbaServerRole -SqlInstance $server -ServerRole $customServerRole2
+            $roleAfter.EnumMemberNames() | Should -Not -Contain $login2
+            $roleAfter.EnumMemberNames() | Should -Contain $login1
+            $fixedRoleAfter = Get-DbaServerRole -SqlInstance $server -ServerRole $fixedServerRoles[0]
+            $fixedRoleAfter.EnumMemberNames() | Should -Not -Contain $customServerRole2
+        }
+
+        It "Processes every server role of -InputObject once" {
+            $serverRoles = Get-DbaServerRole -SqlInstance $server -ServerRole $customServerRole, $customServerRole2
+            $output = Remove-DbaServerRoleMember -InputObject $serverRoles -Login $login1 -Verbose 4>&1
+
+            $WarnVar | Should -BeNullOrEmpty
+            @($output | Where-Object { "$PSItem" -match "\] Removing login $login1 from server-level role" }).Count | Should -Be 2
+            $rolesAfter = Get-DbaServerRole -SqlInstance $server -ServerRole $customServerRole, $customServerRole2
+            foreach ($roleAfter in $rolesAfter) {
+                $roleAfter.EnumMemberNames() | Should -Not -Contain $login1
+            }
+        }
+
+        It "Removes Login from Role for a piped instance name" {
+            "$($TestConfig.InstanceSingle)" | Remove-DbaServerRoleMember -ServerRole $customServerRole -Login $login2
+
+            $WarnVar | Should -BeNullOrEmpty
+            $roleAfter = Get-DbaServerRole -SqlInstance $server -ServerRole $customServerRole
+            $roleAfter.EnumMemberNames() | Should -Not -Contain $login2
         }
     }
 }
