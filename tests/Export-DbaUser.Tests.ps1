@@ -364,4 +364,162 @@ Describe $CommandName -Tag IntegrationTests {
             $openIds | Should -BeNullOrEmpty
         }
     }
+
+    Context "Names with an apostrophe and a closing bracket" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Every name has an apostrophe and a closing bracket, so that every identifier the command writes itself is
+            # tested. The permission on the table is granted by another user, so that the AS clause has such a name as well.
+            # The XML schema collection is not in dbo, so that its grant needs the name of its schema.
+            $quoteRandom = Get-Random
+            $quoteDb = "dbatoolsci_db'x]$quoteRandom"
+            $quoteLogin = "dbatoolsci_login'x]$quoteRandom"
+            $quoteUser = "dbatoolsci_user'x]$quoteRandom"
+            $quoteGrantor = "dbatoolsci_grantor'x]$quoteRandom"
+            $quoteRole = "dbatoolsci_role'x]$quoteRandom"
+            $quoteOwnedSchema = "dbatoolsci_owned'x]$quoteRandom"
+            $quoteSchema = "dbatoolsci_schema'x]$quoteRandom"
+            $quoteTable = "dbatoolsci_table'x]$quoteRandom"
+            $quoteColumn = "dbatoolsci_column'x]"
+            $quoteXmlSchemaCollection = "dbatoolsci_xsc'x]$quoteRandom"
+
+            $quoteDbIdentifier = "[" + $quoteDb.Replace("]", "]]") + "]"
+            $quoteLoginIdentifier = "[" + $quoteLogin.Replace("]", "]]") + "]"
+            $quoteUserIdentifier = "[" + $quoteUser.Replace("]", "]]") + "]"
+            $quoteGrantorIdentifier = "[" + $quoteGrantor.Replace("]", "]]") + "]"
+            $quoteRoleIdentifier = "[" + $quoteRole.Replace("]", "]]") + "]"
+            $quoteOwnedSchemaIdentifier = "[" + $quoteOwnedSchema.Replace("]", "]]") + "]"
+            $quoteSchemaIdentifier = "[" + $quoteSchema.Replace("]", "]]") + "]"
+            $quoteTableIdentifier = $quoteSchemaIdentifier + ".[" + $quoteTable.Replace("]", "]]") + "]"
+            $quoteColumnIdentifier = "[" + $quoteColumn.Replace("]", "]]") + "]"
+            $quoteXmlSchemaCollectionIdentifier = $quoteSchemaIdentifier + ".[" + $quoteXmlSchemaCollection.Replace("]", "]]") + "]"
+
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "CREATE DATABASE $quoteDbIdentifier; CREATE LOGIN $quoteLoginIdentifier WITH PASSWORD = N'GoodPass1234!';"
+
+            $databaseSetupQuery = @"
+CREATE USER $quoteUserIdentifier FOR LOGIN $quoteLoginIdentifier;
+CREATE USER $quoteGrantorIdentifier WITHOUT LOGIN;
+CREATE ROLE $quoteRoleIdentifier;
+ALTER ROLE $quoteRoleIdentifier ADD MEMBER $quoteUserIdentifier;
+GO
+CREATE SCHEMA $quoteOwnedSchemaIdentifier AUTHORIZATION $quoteUserIdentifier;
+GO
+CREATE SCHEMA $quoteSchemaIdentifier;
+GO
+CREATE TABLE $quoteTableIdentifier ($quoteColumnIdentifier INT);
+GRANT CREATE TABLE TO $quoteUserIdentifier;
+GRANT VIEW DEFINITION ON ROLE::$quoteRoleIdentifier TO $quoteUserIdentifier;
+GRANT EXECUTE ON SCHEMA::$quoteSchemaIdentifier TO $quoteUserIdentifier;
+GRANT UPDATE ($quoteColumnIdentifier) ON OBJECT::$quoteTableIdentifier TO $quoteUserIdentifier;
+GRANT SELECT ON OBJECT::$quoteTableIdentifier TO $quoteGrantorIdentifier WITH GRANT OPTION;
+GRANT SELECT ON OBJECT::$quoteTableIdentifier TO $quoteUserIdentifier AS $quoteGrantorIdentifier;
+CREATE XML SCHEMA COLLECTION $quoteXmlSchemaCollectionIdentifier AS N'<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema"><xsd:element name="dbatoolsci" type="xsd:string" /></xsd:schema>';
+GRANT EXECUTE ON XML SCHEMA COLLECTION::$quoteXmlSchemaCollectionIdentifier TO $quoteUserIdentifier;
+"@
+            $splatDatabaseSetup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $quoteDb
+                Query       = $databaseSetupQuery
+            }
+            $null = Invoke-DbaQuery @splatDatabaseSetup
+
+            $splatQuoteExport = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $quoteDb
+                User        = $quoteUser
+                Passthru    = $true
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $cleanupQuery = @"
+IF DB_ID(@dbName) IS NOT NULL BEGIN
+    ALTER DATABASE $quoteDbIdentifier SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE $quoteDbIdentifier;
+END;
+IF SUSER_ID(@loginName) IS NOT NULL DROP LOGIN $quoteLoginIdentifier;
+"@
+            $splatCleanup = @{
+                SqlInstance  = $TestConfig.InstanceSingle
+                Query        = $cleanupQuery
+                SqlParameter = @{
+                    dbName    = $quoteDb
+                    loginName = $quoteLogin
+                }
+            }
+            $null = Invoke-DbaQuery @splatCleanup
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Puts the placeholders in place of the names of the user and its login in a template" {
+            $templateScript = Export-DbaUser @splatQuoteExport -Template
+            $templateScript | Should -Match ([regex]::Escape("CREATE USER [{templateUser}] FOR LOGIN [{templateLogin}]"))
+            $templateScript | Should -Not -Match "dbatoolsci_user"
+            $templateScript | Should -Not -Match "dbatoolsci_login"
+        }
+
+        It "Recreates the user and its permissions from the exported script" {
+            $exportedScript = Export-DbaUser @splatQuoteExport
+
+            # A user that owns a schema cannot be dropped, so the schema goes to dbo first.
+            $splatRemoveUser = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = $quoteDb
+                Query           = "ALTER AUTHORIZATION ON SCHEMA::$quoteOwnedSchemaIdentifier TO [dbo]; DROP USER $quoteUserIdentifier;"
+                EnableException = $true
+            }
+            $null = Invoke-DbaQuery @splatRemoveUser
+
+            $splatRunScript = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Query           = $exportedScript
+                EnableException = $true
+            }
+            $null = Invoke-DbaQuery @splatRunScript
+
+            $databaseCheckQuery = @"
+SELECT CASE WHEN dp.sid = SUSER_SID(@loginName) THEN 1 ELSE 0 END AS IsUserOfLogin,
+       (SELECT COUNT(*) FROM sys.database_role_members AS rm WHERE rm.member_principal_id = dp.principal_id AND rm.role_principal_id = DATABASE_PRINCIPAL_ID(@roleName)) AS RoleMembershipCount,
+       (SELECT COUNT(*) FROM sys.schemas AS s WHERE s.principal_id = dp.principal_id AND s.name = @ownedSchemaName) AS OwnedSchemaCount,
+       (SELECT COUNT(*) FROM sys.database_permissions AS p WHERE p.grantee_principal_id = dp.principal_id AND p.state = 'G' AND (
+            (p.class = 0 AND p.permission_name = 'CREATE TABLE')
+            OR (p.class = 4 AND p.permission_name = 'VIEW DEFINITION' AND p.major_id = DATABASE_PRINCIPAL_ID(@roleName))
+            OR (p.class = 3 AND p.permission_name = 'EXECUTE' AND p.major_id = SCHEMA_ID(@schemaName))
+            OR (p.class = 1 AND p.permission_name = 'UPDATE' AND p.major_id = OBJECT_ID(@tableName) AND COL_NAME(p.major_id, p.minor_id) = @columnName)
+            OR (p.class = 10 AND p.permission_name = 'EXECUTE' AND p.major_id = (SELECT x.xml_collection_id FROM sys.xml_schema_collections AS x WHERE x.schema_id = SCHEMA_ID(@schemaName) AND x.name = @xmlSchemaCollectionName))
+       )) AS PermissionCount,
+       (SELECT USER_NAME(p.grantor_principal_id) FROM sys.database_permissions AS p WHERE p.grantee_principal_id = dp.principal_id AND p.class = 1 AND p.permission_name = 'SELECT' AND p.major_id = OBJECT_ID(@tableName) AND p.minor_id = 0) AS SelectGrantor
+FROM sys.database_principals AS dp
+WHERE dp.name = @userName
+"@
+            $splatDatabaseCheck = @{
+                SqlInstance  = $TestConfig.InstanceSingle
+                Database     = $quoteDb
+                Query        = $databaseCheckQuery
+                SqlParameter = @{
+                    userName                = $quoteUser
+                    loginName               = $quoteLogin
+                    roleName                = $quoteRole
+                    ownedSchemaName         = $quoteOwnedSchema
+                    schemaName              = $quoteSchema
+                    tableName               = $quoteTableIdentifier
+                    columnName              = $quoteColumn
+                    xmlSchemaCollectionName = $quoteXmlSchemaCollection
+                }
+            }
+            $databaseCheck = Invoke-DbaQuery @splatDatabaseCheck
+            @($databaseCheck).Count | Should -Be 1
+            $databaseCheck.IsUserOfLogin | Should -Be 1
+            $databaseCheck.RoleMembershipCount | Should -Be 1
+            $databaseCheck.OwnedSchemaCount | Should -Be 1
+            $databaseCheck.PermissionCount | Should -Be 5
+            $databaseCheck.SelectGrantor | Should -Be $quoteGrantor
+        }
+    }
 }
