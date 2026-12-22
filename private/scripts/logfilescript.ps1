@@ -70,6 +70,12 @@ $scriptBlock = {
 
     # The line of a record that a pass took from the queue but could not write, kept for the next pass.
     $pendingLine = $null
+    # NoTypeInformation is the default since PowerShell 6 and warns on every conversion in 7.7. Nobody reads the warnings
+    # of this runspace, so each of them would stay in memory for as long as the session runs.
+    $splatLogCsv = @{ }
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        $splatLogCsv.NoTypeInformation = $true
+    }
     try {
         while ($true) {
             # This portion is critical to gracefully closing the script
@@ -170,7 +176,7 @@ $scriptBlock = {
                             }
                         }
                         $csvEntry = $Entry | Select-Object -Property $csvProperties
-                        $pendingLine = (ConvertTo-Csv -InputObject $csvEntry -NoTypeInformation)[1]
+                        $pendingLine = (ConvertTo-Csv -InputObject $csvEntry @splatLogCsv)[1]
                     }
                     $writer.WriteLine($pendingLine)
                     $writer.Flush()

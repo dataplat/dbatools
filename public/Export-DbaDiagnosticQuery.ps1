@@ -100,6 +100,14 @@ function Export-DbaDiagnosticQuery {
     )
 
     begin {
+        # NoTypeInformation is the default since PowerShell 6 and warns on every export in 7.7.
+        $splatCsvExport = @{
+            Append = $true
+        }
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            $splatCsvExport.NoTypeInformation = $true
+        }
+
         if ($ConvertTo -eq "Excel") {
             try {
                 Import-Module ImportExcel -ErrorAction Stop
@@ -201,11 +209,11 @@ function Export-DbaDiagnosticQuery {
                 "csv" {
                     if ($row.DatabaseSpecific) {
                         Write-Message -Level Verbose -Message "Exporting $csvdbfilename"
-                        $result | Export-Csv -Path $csvdbfilename -NoTypeInformation -Append
+                        $result | Export-Csv -Path $csvdbfilename @splatCsvExport
                         Get-ChildItem -Path $csvdbfilename
                     } else {
                         Write-Message -Level Verbose -Message "Exporting $csvfilename"
-                        $result | Export-Csv -Path $csvfilename -NoTypeInformation -Append
+                        $result | Export-Csv -Path $csvfilename @splatCsvExport
                         Get-ChildItem -Path $csvfilename
                     }
                 }

@@ -193,6 +193,27 @@ Describe $CommandName -Tag IntegrationTests {
 
             $fileNames | Select-Object -Unique | Should -HaveCount 1
         }
+
+        It "Leaves no warning in the logging runspace for a message it writes" {
+            # PowerShell 7.7 warns about the obsolete -NoTypeInformation of ConvertTo-Csv. Nobody reads the warnings of the
+            # logging runspace, so it kept one for every message for as long as the session ran.
+            $flags = [System.Reflection.BindingFlags]"Instance, NonPublic, Public"
+            $loggingContainer = [Dataplat.Dbatools.Runspace.RunspaceHost]::Runspaces["dbatools-logging"]
+            $runspaceField = $loggingContainer.GetType().GetFields($flags) | Where-Object FieldType -eq ([System.Management.Automation.PowerShell])
+            $runspaceField | Should -Not -BeNullOrEmpty
+            $warningsBefore = $runspaceField.GetValue($loggingContainer).Streams.Warning.Count
+
+            $marker = "dbatoolsci_logwarning_$(Get-Random)"
+            $splatMessage = @{
+                Level        = "Verbose"
+                Message      = $marker
+                FunctionName = $CommandName
+            }
+            Write-Message @splatMessage
+            Wait-MessageLogLine -Marker $marker | Should -Not -BeNullOrEmpty
+
+            $runspaceField.GetValue($loggingContainer).Streams.Warning.Count | Should -Be $warningsBefore
+        }
     }
 }
 <#
