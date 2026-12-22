@@ -320,6 +320,10 @@ function Export-DbaLogin {
             foreach ($sourceLogin in $serverLogins) {
                 Write-Message -Level Verbose -Message "Processing login $sourceLogin"
                 $userName = $sourceLogin.name
+                # The script puts the names into string literals and into brackets, so they are quoted for that here.
+                # $userName itself stays as it is, because the comparisons and lookups below need the name of the login.
+                $userNameLiteral = $userName.Replace("'", "''")
+                $userNameIdentifier = "[" + $userName.Replace("]", "]]") + "]"
 
                 if ($ExcludeLogin -contains $userName) {
                     Write-Message -Level Warning -Message "Skipping $userName"
@@ -354,6 +358,8 @@ function Export-DbaLogin {
                         $defaultDb = $sourceLogin.DefaultDatabase
                     }
                     $language = $sourceLogin.Language
+                    $defaultDbIdentifier = "[" + ([string]$defaultDb).Replace("]", "]]") + "]"
+                    $languageIdentifier = "[" + ([string]$language).Replace("]", "]]") + "]"
 
                     if ($sourceLogin.PasswordPolicyEnforced -eq $false) {
                         $checkPolicy = "OFF"
@@ -409,11 +415,11 @@ function Export-DbaLogin {
                         $sid = "0x"; $sourceLogin.sid | ForEach-Object {
                             $sid += ("{0:X}" -f $_).PadLeft(2, "0")
                         }
-                        $outsql += "IF NOT EXISTS (SELECT loginname FROM master.dbo.syslogins WHERE name = '$userName') CREATE LOGIN [$userName] WITH PASSWORD = $hashedPass HASHED, SID = $sid, DEFAULT_DATABASE = [$defaultDb], CHECK_POLICY = $checkPolicy, CHECK_EXPIRATION = $checkExpiration, DEFAULT_LANGUAGE = [$language]"
+                        $outsql += "IF NOT EXISTS (SELECT loginname FROM master.dbo.syslogins WHERE name = N'$userNameLiteral') CREATE LOGIN $userNameIdentifier WITH PASSWORD = $hashedPass HASHED, SID = $sid, DEFAULT_DATABASE = $defaultDbIdentifier, CHECK_POLICY = $checkPolicy, CHECK_EXPIRATION = $checkExpiration, DEFAULT_LANGUAGE = $languageIdentifier"
                     }
                     # Attempt to script out Windows User
                     elseif ($sourceLogin.LoginType -eq "WindowsUser" -or $sourceLogin.LoginType -eq "WindowsGroup") {
-                        $outsql += "IF NOT EXISTS (SELECT loginname FROM master.dbo.syslogins WHERE name = '$userName') CREATE LOGIN [$userName] FROM WINDOWS WITH DEFAULT_DATABASE = [$defaultDb], DEFAULT_LANGUAGE = [$language]"
+                        $outsql += "IF NOT EXISTS (SELECT loginname FROM master.dbo.syslogins WHERE name = N'$userNameLiteral') CREATE LOGIN $userNameIdentifier FROM WINDOWS WITH DEFAULT_DATABASE = $defaultDbIdentifier, DEFAULT_LANGUAGE = $languageIdentifier"
                     }
                     # This script does not currently support certificate mapped or asymmetric key users.
                     else {
@@ -422,17 +428,19 @@ function Export-DbaLogin {
                     }
 
                     if ($sourceLogin.IsDisabled) {
-                        $outsql += "ALTER LOGIN [$userName] DISABLE"
+                        $outsql += "ALTER LOGIN $userNameIdentifier DISABLE"
                     }
 
                     if ($sourceLogin.DenyWindowsLogin) {
-                        $outsql += "DENY CONNECT SQL TO [$userName]"
+                        $outsql += "DENY CONNECT SQL TO $userNameIdentifier"
                     }
                 }
 
                 # Server Roles: sysadmin, bulklogin, etc
                 foreach ($role in $server.Roles) {
                     $roleName = $role.Name
+                    $roleNameLiteral = $roleName.Replace("'", "''")
+                    $roleNameIdentifier = "[" + $roleName.Replace("]", "]]") + "]"
 
                     # SMO changed over time
                     try {
@@ -443,9 +451,9 @@ function Export-DbaLogin {
 
                     if ($roleMembers -contains $userName) {
                         if (($server.VersionMajor -lt 11 -and [string]::IsNullOrEmpty($destinationVersion)) -or ($DestinationVersion -in "SQLServer2000", "SQLServer2005", "SQLServer2008/2008R2")) {
-                            $outsql += "EXEC sp_addsrvrolemember @rolename=N'$roleName', @loginame=N'$userName'"
+                            $outsql += "EXEC sp_addsrvrolemember @rolename=N'$roleNameLiteral', @loginame=N'$userNameLiteral'"
                         } else {
-                            $outsql += "ALTER SERVER ROLE [$roleName] ADD MEMBER [$userName]"
+                            $outsql += "ALTER SERVER ROLE $roleNameIdentifier ADD MEMBER $userNameIdentifier"
                         }
                     }
                 }
@@ -456,7 +464,7 @@ function Export-DbaLogin {
                     foreach ($ownedJob in $ownedJobs) {
                         $ownedJob = $ownedJob -replace ("'", "''")
                         $outsql += "$($eol)USE msdb$eol"
-                        $outsql += "EXEC msdb.dbo.sp_update_job @job_name=N'$ownedJob', @owner_login_name=N'$userName'"
+                        $outsql += "EXEC msdb.dbo.sp_update_job @job_name=N'$ownedJob', @owner_login_name=N'$userNameLiteral'"
                     }
                 }
 
@@ -470,6 +478,7 @@ function Export-DbaLogin {
                         $permState = $perm.permissionstate
                         $permType = $perm.PermissionType
                         $grantor = $perm.grantor
+                        $grantorIdentifier = "[" + ([string]$grantor).Replace("]", "]]") + "]"
 
                         if ($permState -eq "GrantWithGrant") {
                             $grantWithGrant = "WITH GRANT OPTION"
@@ -478,14 +487,15 @@ function Export-DbaLogin {
                             $grantWithGrant = $null
                         }
 
-                        $outsql += "$permState $permType TO [$userName] $grantWithGrant AS [$grantor]"
+                        $outsql += "$permState $permType TO $userNameIdentifier $grantWithGrant AS $grantorIdentifier"
                     }
 
                     # Credential mapping. Credential removal not currently supported for Syncs.
                     $loginCredentials = $server.Credentials | Where-Object { $_.Identity -eq $sourceLogin.Name }
                     foreach ($credential in $loginCredentials) {
                         $credentialName = $credential.Name
-                        $outsql += "PRINT '$userName is associated with the $credentialName credential'"
+                        $credentialNameLiteral = $credentialName.Replace("'", "''")
+                        $outsql += "PRINT N'$userNameLiteral is associated with the $credentialNameLiteral credential'"
                     }
                 }
 
@@ -505,8 +515,11 @@ function Export-DbaLogin {
                         $dbName = $db.dbname
                         $sourceDb = $server.Databases[$dbName]
                         $dbUserName = $db.username
+                        $dbNameIdentifier = "[" + $dbName.Replace("]", "]]") + "]"
+                        $dbUserNameLiteral = $dbUserName.Replace("'", "''")
+                        $dbUserNameIdentifier = "[" + $dbUserName.Replace("]", "]]") + "]"
 
-                        $outsql += "$($eol)USE [$dbName]$eol"
+                        $outsql += "$($eol)USE $dbNameIdentifier$eol"
 
                         $scriptOptions = New-DbaScriptingOption
                         $scriptVersion = $sourceDb.CompatibilityLevel
@@ -597,10 +610,12 @@ function Export-DbaLogin {
                             # Database Roles: db_owner, db_datareader, etc
                             foreach ($role in $userRoles) {
                                 $roleName = $role.Name
+                                $roleNameLiteral = $roleName.Replace("'", "''")
+                                $roleNameIdentifier = "[" + $roleName.Replace("]", "]]") + "]"
                                 if (($server.VersionMajor -lt 11 -and [string]::IsNullOrEmpty($destinationVersion)) -or ($DestinationVersion -in "SQLServer2000", "SQLServer2005", "SQLServer2008/2008R2")) {
-                                    $outsql += "EXEC sp_addrolemember @rolename=N'$roleName', @membername=N'$dbUserName'"
+                                    $outsql += "EXEC sp_addrolemember @rolename=N'$roleNameLiteral', @membername=N'$dbUserNameLiteral'"
                                 } else {
-                                    $outsql += "ALTER ROLE [$roleName] ADD MEMBER [$dbUserName]"
+                                    $outsql += "ALTER ROLE $roleNameIdentifier ADD MEMBER $dbUserNameIdentifier"
                                 }
                             }
 
@@ -610,6 +625,7 @@ function Export-DbaLogin {
                                 $permState = $perm.PermissionState
                                 $permType = $perm.PermissionType
                                 $grantor = $perm.Grantor
+                                $grantorIdentifier = "[" + ([string]$grantor).Replace("]", "]]") + "]"
 
                                 if ($permState -eq "GrantWithGrant") {
                                     $grantWithGrant = "WITH GRANT OPTION"
@@ -618,7 +634,8 @@ function Export-DbaLogin {
                                     $grantWithGrant = $null
                                 }
 
-                                $outsql += "$permState $permType TO [$userName] $grantWithGrant AS [$grantor]"
+                                # The permissions were read for the database user, so they are granted to it and not to the login.
+                                $outsql += "$permState $permType TO $dbUserNameIdentifier $grantWithGrant AS $grantorIdentifier"
                             }
                         }
                     }

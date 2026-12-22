@@ -556,4 +556,189 @@ Describe $CommandName -Tag IntegrationTests {
             { Export-DbaLogin -SqlInstance $TestConfig.InstanceSingle -FilePath "$AltExportPath\Dbatoolsci_login_CustomFile.sql" -NoClobber -WarningAction SilentlyContinue } | Should -Throw
         }
     }
+    Context "Names with an apostrophe or a closing bracket" {
+        BeforeDiscovery {
+            $scriptSyntaxCases = @(
+                @{ Syntax = "ALTER SERVER ROLE and ALTER ROLE"; DestinationVersion = "SQLServer2022" }
+                @{ Syntax = "sp_addsrvrolemember and sp_addrolemember"; DestinationVersion = "SQLServer2008/2008R2" }
+            )
+        }
+
+        BeforeEach {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Every name has an apostrophe and a closing bracket, so that every string literal and every identifier
+            # of the script is tested. The database user has another name than the login. Each case gets its own
+            # objects, so that a case that drops the login and fails does not take the next case down with it.
+            $quoteRandom = Get-Random
+            $quoteLogin = "dbatoolsci_o'brien]$quoteRandom"
+            $quoteUser = "dbatoolsci_user'x]$quoteRandom"
+            $quoteDb = "dbatoolsci_db'x]$quoteRandom"
+            $quoteServerRole = "dbatoolsci_srvrole'x]$quoteRandom"
+            $quoteDbRole = "dbatoolsci_dbrole'x]$quoteRandom"
+            $quoteCredential = "dbatoolsci_cred'x]$quoteRandom"
+            $quoteJob = "dbatoolsci_job'x]$quoteRandom"
+
+            $quoteLoginIdentifier = "[" + $quoteLogin.Replace("]", "]]") + "]"
+            $quoteUserIdentifier = "[" + $quoteUser.Replace("]", "]]") + "]"
+            $quoteDbIdentifier = "[" + $quoteDb.Replace("]", "]]") + "]"
+            $quoteServerRoleIdentifier = "[" + $quoteServerRole.Replace("]", "]]") + "]"
+            $quoteDbRoleIdentifier = "[" + $quoteDbRole.Replace("]", "]]") + "]"
+            $quoteCredentialIdentifier = "[" + $quoteCredential.Replace("]", "]]") + "]"
+            $quoteLoginLiteral = "N'" + $quoteLogin.Replace("'", "''") + "'"
+
+            # The database is the default database of the login. The credential has the name of the login as its
+            # identity, that is how the command finds it.
+            $serverSetupQuery = @"
+CREATE DATABASE $quoteDbIdentifier;
+CREATE LOGIN $quoteLoginIdentifier WITH PASSWORD = N'GoodPass1234!', DEFAULT_DATABASE = $quoteDbIdentifier;
+ALTER LOGIN $quoteLoginIdentifier DISABLE;
+CREATE SERVER ROLE $quoteServerRoleIdentifier;
+ALTER SERVER ROLE $quoteServerRoleIdentifier ADD MEMBER $quoteLoginIdentifier;
+GRANT VIEW SERVER STATE TO $quoteLoginIdentifier;
+CREATE CREDENTIAL $quoteCredentialIdentifier WITH IDENTITY = $quoteLoginLiteral, SECRET = N'dbatoolsci';
+"@
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query $serverSetupQuery
+
+            $splatDatabaseSetup = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $quoteDb
+                Query       = "CREATE USER $quoteUserIdentifier FOR LOGIN $quoteLoginIdentifier; CREATE ROLE $quoteDbRoleIdentifier; ALTER ROLE $quoteDbRoleIdentifier ADD MEMBER $quoteUserIdentifier; GRANT CREATE TABLE TO $quoteUserIdentifier;"
+            }
+            $null = Invoke-DbaQuery @splatDatabaseSetup
+
+            $splatJob = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Job         = $quoteJob
+                OwnerLogin  = $quoteLogin
+            }
+            $null = New-DbaAgentJob @splatJob
+
+            $splatLoginSid = @{
+                SqlInstance  = $TestConfig.InstanceSingle
+                Query        = "SELECT sid FROM sys.server_principals WHERE name = @loginName"
+                SqlParameter = @{ loginName = $quoteLogin }
+            }
+            $quoteLoginSid = [System.BitConverter]::ToString((Invoke-DbaQuery @splatLoginSid).sid)
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterEach {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $cleanupQuery = @"
+IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs WHERE name = @jobName) EXEC msdb.dbo.sp_delete_job @job_name = @jobName;
+IF DB_ID(@dbName) IS NOT NULL BEGIN
+    ALTER DATABASE $quoteDbIdentifier SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE $quoteDbIdentifier;
+END;
+IF SUSER_ID(@loginName) IS NOT NULL DROP LOGIN $quoteLoginIdentifier;
+IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = @serverRoleName) DROP SERVER ROLE $quoteServerRoleIdentifier;
+IF EXISTS (SELECT 1 FROM sys.credentials WHERE name = @credentialName) DROP CREDENTIAL $quoteCredentialIdentifier;
+"@
+            $splatCleanup = @{
+                SqlInstance  = $TestConfig.InstanceSingle
+                Query        = $cleanupQuery
+                SqlParameter = @{
+                    jobName        = $quoteJob
+                    dbName         = $quoteDb
+                    loginName      = $quoteLogin
+                    serverRoleName = $quoteServerRole
+                    credentialName = $quoteCredential
+                }
+            }
+            $null = Invoke-DbaQuery @splatCleanup
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Recreates the login and what belongs to it from the exported script (<Syntax>)" -ForEach $scriptSyntaxCases {
+            $splatExport = @{
+                SqlInstance        = $TestConfig.InstanceSingle
+                Login              = $quoteLogin
+                Database           = $quoteDb
+                DestinationVersion = $DestinationVersion
+                Passthru           = $true
+            }
+            $exportedScript = Export-DbaLogin @splatExport
+            $WarnVar | Should -BeNullOrEmpty
+
+            # A login that owns a job cannot be dropped, so the job goes to sa first. The membership in the database role
+            # and the permission of the database user are removed as well, so that the script has to add them again.
+            $splatRemoveLogin = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Query           = "DECLARE @saName sysname = SUSER_SNAME(0x01); EXEC msdb.dbo.sp_update_job @job_name = @jobName, @owner_login_name = @saName; DROP LOGIN $quoteLoginIdentifier;"
+                SqlParameter    = @{ jobName = $quoteJob }
+                EnableException = $true
+            }
+            $null = Invoke-DbaQuery @splatRemoveLogin
+            $splatRemoveDatabaseRights = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = $quoteDb
+                Query           = "ALTER ROLE $quoteDbRoleIdentifier DROP MEMBER $quoteUserIdentifier; REVOKE CREATE TABLE FROM $quoteUserIdentifier;"
+                EnableException = $true
+            }
+            $null = Invoke-DbaQuery @splatRemoveDatabaseRights
+
+            $splatRunScript = @{
+                SqlInstance      = $TestConfig.InstanceSingle
+                Query            = $exportedScript
+                MessagesToOutput = $true
+                EnableException  = $true
+            }
+            $scriptMessages = Invoke-DbaQuery @splatRunScript
+            $scriptMessages | Should -Contain "$quoteLogin is associated with the $quoteCredential credential"
+
+            $serverCheckQuery = @"
+SELECT sp.sid AS LoginSid,
+       sp.is_disabled AS IsDisabled,
+       sp.default_database_name AS DefaultDatabase,
+       IS_SRVROLEMEMBER(@serverRoleName, sp.name) AS IsServerRoleMember,
+       (SELECT COUNT(*) FROM sys.server_permissions AS p WHERE p.grantee_principal_id = sp.principal_id AND p.permission_name = 'VIEW SERVER STATE' AND p.state = 'G') AS ViewServerStateCount,
+       (SELECT SUSER_SNAME(j.owner_sid) FROM msdb.dbo.sysjobs AS j WHERE j.name = @jobName) AS JobOwner
+FROM sys.server_principals AS sp
+WHERE sp.name = @loginName
+"@
+            $splatServerCheck = @{
+                SqlInstance  = $TestConfig.InstanceSingle
+                Query        = $serverCheckQuery
+                SqlParameter = @{
+                    loginName      = $quoteLogin
+                    serverRoleName = $quoteServerRole
+                    jobName        = $quoteJob
+                }
+            }
+            $serverCheck = Invoke-DbaQuery @splatServerCheck
+            @($serverCheck).Count | Should -Be 1
+            [System.BitConverter]::ToString($serverCheck.LoginSid) | Should -Be $quoteLoginSid
+            $serverCheck.IsDisabled | Should -BeTrue
+            $serverCheck.DefaultDatabase | Should -Be $quoteDb
+            $serverCheck.IsServerRoleMember | Should -Be 1
+            $serverCheck.ViewServerStateCount | Should -Be 1
+            $serverCheck.JobOwner | Should -Be $quoteLogin
+
+            $databaseCheckQuery = @"
+SELECT dp.sid AS UserSid,
+       (SELECT COUNT(*) FROM sys.database_role_members AS rm JOIN sys.database_principals AS r ON r.principal_id = rm.role_principal_id WHERE rm.member_principal_id = dp.principal_id AND r.name = @dbRoleName) AS DbRoleMembershipCount,
+       (SELECT COUNT(*) FROM sys.database_permissions AS p WHERE p.grantee_principal_id = dp.principal_id AND p.permission_name = 'CREATE TABLE' AND p.state = 'G') AS CreateTableCount
+FROM sys.database_principals AS dp
+WHERE dp.name = @userName
+"@
+            $splatDatabaseCheck = @{
+                SqlInstance  = $TestConfig.InstanceSingle
+                Database     = $quoteDb
+                Query        = $databaseCheckQuery
+                SqlParameter = @{
+                    userName   = $quoteUser
+                    dbRoleName = $quoteDbRole
+                }
+            }
+            $databaseCheck = Invoke-DbaQuery @splatDatabaseCheck
+            @($databaseCheck).Count | Should -Be 1
+            [System.BitConverter]::ToString($databaseCheck.UserSid) | Should -Be $quoteLoginSid
+            $databaseCheck.DbRoleMembershipCount | Should -Be 1
+            $databaseCheck.CreateTableCount | Should -Be 1
+        }
+    }
 }
