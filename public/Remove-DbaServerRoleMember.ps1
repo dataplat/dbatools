@@ -112,11 +112,6 @@ function Remove-DbaServerRoleMember {
     )
 
     begin {
-        if ( (Test-Bound SqlInstance -Not) -and (Test-Bound ServerRole -Not) -and (Test-Bound Login -Not) ) {
-            Stop-Function -Message "You must pipe in a ServerRole, Login, or specify a SqlInstance"
-            return
-        }
-
         if (Test-Bound SqlInstance) {
             $InputObject = $SqlInstance
         }
@@ -124,37 +119,50 @@ function Remove-DbaServerRoleMember {
     process {
         if (Test-FunctionInterrupt) { return }
 
-        foreach ($input in $InputObject) {
-            $inputType = $input.GetType().FullName
+        # Checked here and not in begin, because a piped server role is not bound before process.
+        if (-not $InputObject) {
+            Stop-Function -Message "You must pipe in a ServerRole, Login, or specify a SqlInstance"
+            return
+        }
 
-            if ((Test-Bound ServerRole -Not ) -and ($inputType -ne 'Microsoft.SqlServer.Management.Smo.ServerRole')) {
+        # A piped string binds to -InputObject as well, but it is the name of an instance or, with -SqlInstance, of a server role.
+        if ((Test-Bound SqlInstance) -and ($InputObject | Where-Object { $PSItem -is [string] })) {
+            $InputObject = $SqlInstance
+        }
+
+        foreach ($inputItem in $InputObject) {
+            $inputType = $inputItem.GetType().FullName
+
+            if ((Test-Bound ServerRole -Not ) -and ($inputType -ne "Microsoft.SqlServer.Management.Smo.ServerRole")) {
                 Stop-Function -Message "You must pipe in a ServerRole or specify a ServerRole."
                 return
             }
 
+            # A failed branch leaves the switch with continue, so the roles of the previous input must not be left over.
+            $serverRoles = $null
             switch ($inputType) {
-                'Dataplat.Dbatools.Parameter.DbaInstanceParameter' {
+                "Dataplat.Dbatools.Parameter.DbaInstanceParameter" {
                     Write-Message -Level Verbose -Message "Processing DbaInstanceParameter through InputObject"
                     try {
-                        $serverRoles = Get-DbaServerRole -SqlInstance $input -SqlCredential $SqlCredential -ServerRole $ServerRole -EnableException
+                        $serverRoles = Get-DbaServerRole -SqlInstance $inputItem -SqlCredential $SqlCredential -ServerRole $ServerRole -EnableException
                     } catch {
-                        Stop-Function -Message "Failure access $input" -ErrorRecord $_ -Target $input -Continue
+                        Stop-Function -Message "Failure access $inputItem" -ErrorRecord $_ -Target $inputItem -Continue
                     }
                 }
-                'Microsoft.SqlServer.Management.Smo.Server' {
+                "Microsoft.SqlServer.Management.Smo.Server" {
                     Write-Message -Level Verbose -Message "Processing Server through InputObject"
                     try {
-                        $serverRoles = Get-DbaServerRole -SqlInstance $input -SqlCredential $SqlCredential -ServerRole $ServerRole -EnableException
+                        $serverRoles = Get-DbaServerRole -SqlInstance $inputItem -SqlCredential $SqlCredential -ServerRole $ServerRole -EnableException
                     } catch {
-                        Stop-Function -Message "Failure access $input" -ErrorRecord $_ -Target $input -Continue
+                        Stop-Function -Message "Failure access $inputItem" -ErrorRecord $_ -Target $inputItem -Continue
                     }
                 }
-                'Microsoft.SqlServer.Management.Smo.ServerRole' {
+                "Microsoft.SqlServer.Management.Smo.ServerRole" {
                     Write-Message -Level Verbose -Message "Processing ServerRole through InputObject"
                     try {
-                        $serverRoles = $inputObject
+                        $serverRoles = $inputItem
                     } catch {
-                        Stop-Function -Message "Failure access $input" -ErrorRecord $_ -Target $input -Continue
+                        Stop-Function -Message "Failure access $inputItem" -ErrorRecord $_ -Target $inputItem -Continue
                     }
                 }
                 default {
@@ -178,9 +186,15 @@ function Remove-DbaServerRoleMember {
                 }
                 foreach ($r in $Role) {
                     try {
-                        $isServerRole = Get-DbaServerRole -SqlInstance $input -SqlCredential $SqlCredential -ServerRole $r -EnableException
+                        # The server of the role, so that -Role also works for a piped server role.
+                        $splatRoleLookup = @{
+                            SqlInstance     = $instance
+                            ServerRole      = $r
+                            EnableException = $true
+                        }
+                        $isServerRole = Get-DbaServerRole @splatRoleLookup
                     } catch {
-                        Stop-Function -Message "Failure access $input" -ErrorRecord $_ -Target $input
+                        Stop-Function -Message "Failure access $instance" -ErrorRecord $_ -Target $instance
                         continue
                     }
                     if (-not $isServerRole) {
