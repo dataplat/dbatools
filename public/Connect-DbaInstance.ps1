@@ -774,6 +774,7 @@ function Connect-DbaInstance {
                 # We do not test for SqlCredential as this would change the behavior compared to the legacy code path
                 $copyContext = $false
                 $createNewConnection = $false
+                $sspiNetworkCredential = $null
                 if ($Database) {
                     Write-Message -Level Debug -Message "Database [$Database] provided."
                     $inputObjectCurrentDatabase = $inputObject.ConnectionContext.CurrentDatabase
@@ -822,13 +823,53 @@ function Connect-DbaInstance {
                     Write-Message -Level Verbose -Message "DedicatedAdminConnection provided. Does not match ConnectionContext.ServerInstance, copying ConnectionContext and setting the ServerInstance"
                     $copyContext = $true
                 }
+                if ($copyContext -and $inputObject.ConnectionContext.SqlConnectionObject.SspiContextProvider) {
+                    # On PowerShell 7 an explicit Windows credential lives in the SSPI context provider of the SqlConnection,
+                    # not in the ConnectAsUser properties. Neither SqlConnection.Clone() nor ServerConnection.Copy() carries
+                    # the provider over, so a copy logs in as the process: under SYSTEM as the computer account, which fails
+                    # or, worse, connects as another identity than the one that was asked for. The provider keeps the state
+                    # of one authentication, so it cannot be shared with the copy either. So the connection is not copied.
+                    # A new one is opened with the same credential, as for ConnectAsUser and another database.
+                    $sspiNetworkCredential = $null
+                    $sspiContextProvider = $inputObject.ConnectionContext.SqlConnectionObject.SspiContextProvider
+                    if ($sspiContextProvider.GetType().FullName -eq "Dataplat.Dbatools.Connection.NetworkCredentialSspiContextProvider") {
+                        $sspiCredentialField = $sspiContextProvider.GetType().GetField("credential", [System.Reflection.BindingFlags]"NonPublic, Instance")
+                        if ($sspiCredentialField) {
+                            $sspiNetworkCredential = $sspiCredentialField.GetValue($sspiContextProvider)
+                        }
+                    }
+                    if (-not $sspiNetworkCredential) {
+                        # Refusing is better than a connection that logs in as somebody else.
+                        Stop-Function -Message "Cannot apply the requested settings to [$instance]: they need a new connection, and the Windows credential of the connection that was passed in cannot be read from its SSPI context provider. Connect with the instance name and -SqlCredential instead." -Target $instance -Continue
+                    }
+                    $createNewConnection = $true
+                }
                 if ($createNewConnection) {
                     $isNewConnection = $true
-                    $secStringPassword = ConvertTo-SecureString -String $inputObject.ConnectionContext.ConnectAsUserPassword -AsPlainText -Force
-                    $serverCredentialFromSMO = New-Object System.Management.Automation.PSCredential($inputObject.ConnectionContext.ConnectAsUserName, $secStringPassword)
+                    if ($sspiNetworkCredential) {
+                        if ($sspiNetworkCredential.Domain) {
+                            $serverCredentialUserName = "$($sspiNetworkCredential.Domain)\$($sspiNetworkCredential.UserName)"
+                        } else {
+                            $serverCredentialUserName = $sspiNetworkCredential.UserName
+                        }
+                        $serverCredentialFromSMO = New-Object System.Management.Automation.PSCredential($serverCredentialUserName, $sspiNetworkCredential.SecurePassword)
+                    } else {
+                        $secStringPassword = ConvertTo-SecureString -String $inputObject.ConnectionContext.ConnectAsUserPassword -AsPlainText -Force
+                        $serverCredentialFromSMO = New-Object System.Management.Automation.PSCredential($inputObject.ConnectionContext.ConnectAsUserName, $secStringPassword)
+                    }
                     $connectParams = $PSBoundParameters
                     $connectParams.SqlInstance = $inputObject.Name
                     $connectParams.SqlCredential = $serverCredentialFromSMO
+                    # The connection object is taken from the server at the end of this call, not by the inner one.
+                    $null = $connectParams.Remove("SqlConnectionOnly")
+                    if ($sspiNetworkCredential) {
+                        if ($inputObject.ConnectionContext.TrustServerCertificate -and (Test-Bound -Not -ParameterName TrustServerCertificate)) {
+                            $connectParams.TrustServerCertificate = $true
+                        }
+                        # The new connection carries a provider with the credential as well, so it is kept out of the
+                        # connection cache and of the tab completion copies like the one it was derived from.
+                        $usesCredentialSspiProvider = $true
+                    }
                     $server = Connect-DbaInstance @connectParams
                 } elseif ($copyContext) {
                     $isNewConnection = $true
