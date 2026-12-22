@@ -120,9 +120,22 @@ function Convert-SIDToUserName ([string] `$SID ) {
                     . ([ScriptBlock]::Create($ResolveSIDToAccountName))
 
                     $temp = ([System.IO.Path]::GetTempPath()).TrimEnd("")
-                    secedit /export /cfg $temp\secpolByDbatools.cfg > $null
-                    $CFG = Get-Content $temp\secpolByDbatools.cfg -Force
-                    Remove-Item $temp\secpolByDbatools.cfg -Force
+                    # A random token keeps the file apart from the one of another run against the same computer.
+                    $cfgFile = "$temp\secpolByDbatools-$(Get-Random).cfg"
+                    try {
+                        secedit /export /cfg $cfgFile > $null
+                        if ($LASTEXITCODE -ne 0) {
+                            throw "secedit /export failed with exit code $LASTEXITCODE"
+                        }
+                        $CFG = Get-Content -LiteralPath $cfgFile -Force -ErrorAction Stop
+                    } finally {
+                        $splatRemoveCfgFile = @{
+                            LiteralPath = $cfgFile
+                            Force       = $true
+                            ErrorAction = "SilentlyContinue"
+                        }
+                        Remove-Item @splatRemoveCfgFile
+                    }
 
                     $blEntries = $CFG | Where-Object { $_ -like "SeBatchLogonRight*" }
                     $bl = if ($null -ne $blEntries) {
