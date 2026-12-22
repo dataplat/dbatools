@@ -65,9 +65,10 @@ Describe $CommandName -Tag UnitTests {
                     DomainInstanceName = "sql1"
                 }
                 $mockDatabase = [PSCustomObject]@{
-                    Name   = "db1"
-                    Parent = $mockServer
-                    Tables = @(
+                    Name         = "db1"
+                    IsAccessible = $true
+                    Parent       = $mockServer
+                    Tables       = @(
                         (New-MockPiiTable -Schema "dbo" -Name "Customer" -ColumnName "GeoDbo"),
                         (New-MockPiiTable -Schema "sales" -Name "Customer" -ColumnName "GeoSales")
                     )
@@ -92,9 +93,10 @@ Describe $CommandName -Tag UnitTests {
                     DomainInstanceName = "sql1"
                 }
                 $mockDatabase = [PSCustomObject]@{
-                    Name   = "db1"
-                    Parent = $mockServer
-                    Tables = @(
+                    Name         = "db1"
+                    IsAccessible = $true
+                    Parent       = $mockServer
+                    Tables       = @(
                         (New-MockPiiTable -Schema "dbo" -Name "Customer" -ColumnName "GeoDbo"),
                         (New-MockPiiTable -Schema "sales" -Name "Customer" -ColumnName "GeoSales")
                     )
@@ -130,9 +132,10 @@ Describe $CommandName -Tag UnitTests {
                     DomainInstanceName = "sql1"
                 }
                 $mockDatabase = [PSCustomObject]@{
-                    Name   = "db1"
-                    Parent = $mockServer
-                    Tables = @(
+                    Name         = "db1"
+                    IsAccessible = $true
+                    Parent       = $mockServer
+                    Tables       = @(
                         [PSCustomObject]@{
                             Name    = "Customer"
                             Schema  = "dbo"
@@ -875,6 +878,117 @@ INSERT dbo.NordicCheck ([$genderColumnName], [$queueColumnName], IpOsoite, Kotio
 
         It "Does not report Finnish values with a letter that is no check character" {
             $patternResults | Where-Object { $PSItem.Column -eq "FiWrongCheck" -and $PSItem."PII-Name" -eq "National ID" } | Should -BeNullOrEmpty
+        }
+    }
+}
+
+# The query that reads the values of a column: names with a closing bracket, the connection it runs on, and databases
+# that do not exist or are not accessible.
+Describe $CommandName -Tag IntegrationTests {
+    BeforeAll {
+        # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+        $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+        $sampleDb = "dbatoolsci_piisample_$(Get-Random)"
+        $offlineDb = "dbatoolsci_piioffline_$(Get-Random)"
+        $missingDb = "dbatoolsci_piimissing_$(Get-Random)"
+        $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $sampleDb, $offlineDb
+        $wideColumns = (1..20 | ForEach-Object { "Value$PSItem NVARCHAR(100) NULL" }) -join ", "
+        $sampleSql = @"
+CREATE TABLE dbo.[Odd]]Table] (Id INT IDENTITY(1,1) NOT NULL, [Odd]]Name] NVARCHAR(100) NULL);
+INSERT dbo.[Odd]]Table] ([Odd]]Name]) VALUES (N'jane.doe@example.com');
+CREATE TABLE dbo.Wide (Id INT IDENTITY(1,1) NOT NULL, $wideColumns);
+INSERT dbo.Wide (Value1) VALUES (N'jane.doe@example.com');
+"@
+        $splatSampleTable = @{
+            SqlInstance = $TestConfig.InstanceSingle
+            Database    = $sampleDb
+            Query       = $sampleSql
+        }
+        $null = Invoke-DbaQuery @splatSampleTable
+        $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "ALTER DATABASE [$offlineDb] SET OFFLINE WITH ROLLBACK IMMEDIATE"
+
+        # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
+        $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+    }
+
+    AfterAll {
+        # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+        $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+        # The files of a database that is dropped while it is offline stay on the disk.
+        $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "IF DB_ID(N'$offlineDb') IS NOT NULL ALTER DATABASE [$offlineDb] SET ONLINE"
+        $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $sampleDb, $offlineDb
+
+        $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+    }
+
+    Context "When the names of the table and the column hold a closing bracket" {
+        It "Finds the column by its values and does not warn" {
+            $splatOddScan = @{
+                SqlInstance             = $TestConfig.InstanceSingle
+                Database                = $sampleDb
+                Table                   = "Odd]Table"
+                ExcludeDefaultKnownName = $true
+            }
+            $oddResults = @(Invoke-DbaDbPiiScan @splatOddScan)
+            $WarnVar | Should -BeNullOrEmpty
+            $oddResults.Count | Should -Be 1
+            $oddResults[0].Table | Should -Be "Odd]Table"
+            $oddResults[0].Column | Should -Be "Odd]Name"
+            $oddResults[0]."PII-Name" | Should -Be "E-mail"
+            $oddResults[0].FoundWith | Should -Be "Pattern"
+        }
+    }
+
+    Context "When a table has one row and many columns" {
+        BeforeAll {
+            $counterServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            $loginCountSql = "SELECT cntr_value FROM sys.dm_os_performance_counters WHERE counter_name = N'Logins/sec' AND object_name LIKE N'%General Statistics%'"
+            $loginsBefore = $counterServer.Query($loginCountSql).cntr_value
+            $splatWideScan = @{
+                SqlInstance             = $TestConfig.InstanceSingle
+                Database                = $sampleDb
+                Table                   = "Wide"
+                ExcludeDefaultKnownName = $true
+            }
+            $wideResults = @(Invoke-DbaDbPiiScan @splatWideScan)
+            $wideWarnings = @($WarnVar)
+            $loginsAfter = $counterServer.Query($loginCountSql).cntr_value
+        }
+
+        It "Finds the value of the single row" {
+            # Windows PowerShell has no Count for a single DataRow, so a table with one row was taken for an empty one.
+            $wideWarnings | Should -BeNullOrEmpty
+            $wideResults.Count | Should -Be 1
+            $wideResults[0].Column | Should -Be "Value1"
+            $wideResults[0]."PII-Name" | Should -Be "E-mail"
+        }
+
+        It "Does not log in for every column" {
+            # The values of every column were read through Invoke-DbaQuery with the name of the instance, which opened a
+            # connection of its own, and with it a login, for every column. The table has 21 columns. The counter counts
+            # every login on the instance, so a few are allowed.
+            ($loginsAfter - $loginsBefore) | Should -BeLessThan 10
+        }
+    }
+
+    Context "When a database does not exist or is not accessible" {
+        It "Warns about both and scans the database after them" {
+            # A missing database was scanned as one without tables. Reading the tables of an offline database threw, and
+            # the databases after it were not scanned.
+            $splatMixedScan = @{
+                SqlInstance             = $TestConfig.InstanceSingle
+                Database                = $missingDb, $offlineDb, $sampleDb
+                Table                   = "Odd]Table"
+                ExcludeDefaultKnownName = $true
+                WarningAction           = "SilentlyContinue"
+            }
+            $mixedResults = @(Invoke-DbaDbPiiScan @splatMixedScan)
+            @($WarnVar | Where-Object { "$PSItem" -like "*$missingDb*does not exist*" }) | Should -HaveCount 1
+            @($WarnVar | Where-Object { "$PSItem" -like "*$offlineDb*is not accessible*" }) | Should -HaveCount 1
+            $mixedResults.Count | Should -Be 1
+            $mixedResults[0].Database | Should -Be $sampleDb
         }
     }
 }
