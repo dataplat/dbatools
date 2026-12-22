@@ -825,11 +825,13 @@ function Connect-DbaInstance {
                 }
                 if ($copyContext -and $inputObject.ConnectionContext.SqlConnectionObject.SspiContextProvider) {
                     # On PowerShell 7 an explicit Windows credential lives in the SSPI context provider of the SqlConnection,
-                    # not in the ConnectAsUser properties. Neither SqlConnection.Clone() nor ServerConnection.Copy() carries
-                    # the provider over, so a copy logs in as the process: under SYSTEM as the computer account, which fails
-                    # or, worse, connects as another identity than the one that was asked for. The provider keeps the state
-                    # of one authentication, so it cannot be shared with the copy either. So the connection is not copied.
-                    # A new one is opened with the same credential, as for ConnectAsUser and another database.
+                    # not in the ConnectAsUser properties. A copy keeps it only through the connection pool: Copy() clones the
+                    # SqlConnection with its pool group, and the key of that group holds the provider. A setting that changes
+                    # the connection string, such as another database, pooling or the dedicated admin connection, gives the
+                    # copy a pool without the provider, and the copy logs in as the process: under SYSTEM as the computer
+                    # account, which fails or, worse, connects as another identity than the one that was asked for. So the
+                    # connection is not copied. A new one is opened with the same credential, as for ConnectAsUser and
+                    # another database.
                     $sspiNetworkCredential = $null
                     $sspiContextProvider = $inputObject.ConnectionContext.SqlConnectionObject.SspiContextProvider
                     if ($sspiContextProvider.GetType().FullName -eq "Dataplat.Dbatools.Connection.NetworkCredentialSspiContextProvider") {

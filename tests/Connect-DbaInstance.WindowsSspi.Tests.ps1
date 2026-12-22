@@ -136,8 +136,8 @@ Describe "$CommandName Windows SSPI" -Tag IntegrationTests {
         }
 
         It "logs in with the same credential when a connection to another database is derived from the server" {
-            # Neither SqlConnection.Clone() nor ServerConnection.Copy() carries the SSPI provider over,
-            # so the derived connection logged in as the account that runs the tests.
+            # The derived connection names the database in its connection string, which gets a connection pool
+            # without the SSPI provider, so it logged in as the account that runs the tests.
             $splatConnect = @{
                 SqlInstance            = $TestConfig.InstanceSingle
                 SqlCredential          = $script:sspiCredential
@@ -234,6 +234,35 @@ Describe "$CommandName Windows SSPI" -Tag IntegrationTests {
                 }
                 $adminServer.Roles["sysadmin"].DropMember($script:sspiPrincipal)
                 $adminServer.ConnectionContext.Disconnect()
+            }
+        }
+
+        It "logs in with the same credential when Invoke-DbaQuery runs on piped databases" {
+            # For a database other than the one of the connection, Invoke-DbaQuery put the database into the
+            # connection string of a copy, which gets a connection pool without the SSPI provider, so the query
+            # ran as the account that runs the tests.
+            $splatConnect = @{
+                SqlInstance            = $TestConfig.InstanceSingle
+                SqlCredential          = $script:sspiCredential
+                TrustServerCertificate = $true
+                ErrorAction            = "Stop"
+            }
+            $server = Connect-DbaInstance @splatConnect
+
+            try {
+                $queryLogin = $server.Databases["msdb"] | Invoke-DbaQuery -Query "SELECT ORIGINAL_LOGIN() AS OriginalLogin, DB_NAME() AS DatabaseName"
+                $WarnVar | Should -BeNullOrEmpty
+                $queryLogin.OriginalLogin | Should -Be $script:sspiPrincipal
+                $queryLogin.DatabaseName | Should -Be "msdb"
+            } finally {
+                # Connections with the provider are kept out of the connection hash, so they are released by hand.
+                $sspiConnection = $server.ConnectionContext.SqlConnectionObject
+                $sspiProvider = $sspiConnection.SspiContextProvider
+                $server.ConnectionContext.Disconnect()
+                $sspiConnection.Dispose()
+                if ($sspiProvider) {
+                    $sspiProvider.Dispose()
+                }
             }
         }
 
