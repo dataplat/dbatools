@@ -515,6 +515,14 @@ function Export-DbaLogin {
                         $dbName = $db.dbname
                         $sourceDb = $server.Databases[$dbName]
                         $dbUserName = $db.username
+
+                        # The owner of a database is the user dbo there. The script does not change the owner of a
+                        # database, and the special principal dbo can neither join a role nor get a permission.
+                        if ([string]::Equals($dbUserName, "dbo", [System.StringComparison]::Ordinal)) {
+                            Write-Message -Level Verbose -Message "Skipping database $dbName, because $userName owns it"
+                            continue
+                        }
+
                         $dbNameIdentifier = "[" + $dbName.Replace("]", "]]") + "]"
                         $dbUserNameLiteral = $dbUserName.Replace("'", "''")
                         $dbUserNameIdentifier = "[" + $dbUserName.Replace("]", "]]") + "]"

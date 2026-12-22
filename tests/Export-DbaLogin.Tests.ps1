@@ -556,6 +556,47 @@ Describe $CommandName -Tag IntegrationTests {
             { Export-DbaLogin -SqlInstance $TestConfig.InstanceSingle -FilePath "$AltExportPath\Dbatoolsci_login_CustomFile.sql" -NoClobber -WarningAction SilentlyContinue } | Should -Throw
         }
     }
+    Context "A login that owns a database" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $ownerRandom = Get-Random
+            $ownerLogin = "dbatoolsci_owner$ownerRandom"
+            $ownerDb = "dbatoolsci_ownerdb$ownerRandom"
+            $ownerSetupQuery = "CREATE LOGIN [$ownerLogin] WITH PASSWORD = N'GoodPass1234!'; CREATE DATABASE [$ownerDb]; ALTER AUTHORIZATION ON DATABASE::[$ownerDb] TO [$ownerLogin];"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query $ownerSetupQuery
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $ownerDb -ErrorAction SilentlyContinue
+            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $ownerLogin -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Leaves the database it owns out of the script, so that the script runs" {
+            $splatExportOwner = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Login       = $ownerLogin
+                Database    = $ownerDb
+                Passthru    = $true
+            }
+            $exportedScript = Export-DbaLogin @splatExportOwner
+            $WarnVar | Should -BeNullOrEmpty
+
+            $splatRunOwnerScript = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Query           = $exportedScript
+                EnableException = $true
+            }
+            { Invoke-DbaQuery @splatRunOwnerScript } | Should -Not -Throw
+            $exportedScript | Should -Not -Match ([regex]::Escape("USE [$ownerDb]"))
+        }
+    }
     Context "Names with an apostrophe or a closing bracket" {
         BeforeDiscovery {
             $scriptSyntaxCases = @(
