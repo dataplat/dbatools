@@ -276,6 +276,15 @@ function Invoke-DbaDbPiiScan {
                     # Get the database object
                     $db = $server.Databases[$($dbName)]
 
+                    # A missing database was scanned as one without tables, and reading the tables of an inaccessible
+                    # one threw and ended the scan of the databases after it.
+                    if (-not $db) {
+                        Stop-Function -Message "Database [$dbName] does not exist on $instance" -Target $instance -Continue
+                    }
+                    if (-not $db.IsAccessible) {
+                        Stop-Function -Message "Database [$dbName] on $instance is not accessible" -Target $db -Continue
+                    }
+
                     # Filter the tables if needed
                     if ($Table) {
                         $tableParts = $Table | ForEach-Object { Get-ObjectNameParts -ObjectName $_ }
@@ -407,28 +416,42 @@ function Invoke-DbaDbPiiScan {
                                     $textDataTypes = 'char', 'varchar', 'nchar', 'nvarchar'
 
                                     # Setup the query
+                                    # A ] in a name ends the brackets early, so it is doubled.
+                                    $quotedColumn = "[$($columnobject.Name.Replace("]", "]]"))]"
+                                    $quotedTable = "[$($tableobject.Schema.Replace("]", "]]"))].[$($tableobject.Name.Replace("]", "]]"))]"
                                     if ($columnobject.DataType.Name -in $textDataTypes) {
-                                        $query = "SELECT TOP($SampleCount) LTRIM(RTRIM([$($columnobject.Name)])) AS [$($columnobject.Name)] FROM [$($tableobject.Schema)].[$($tableobject.Name)]"
+                                        $query = "SELECT TOP($SampleCount) LTRIM(RTRIM($quotedColumn)) AS $quotedColumn FROM $quotedTable"
                                     } else {
-                                        $query = "SELECT TOP($SampleCount) [$($columnobject.Name)] AS [$($columnobject.Name)] FROM [$($tableobject.Schema)].[$($tableobject.Name)]"
+                                        $query = "SELECT TOP($SampleCount) $quotedColumn AS $quotedColumn FROM $quotedTable"
                                     }
 
                                     # Get the data
+                                    # The query runs on the connection of the command. Invoke-DbaQuery with the name of the
+                                    # instance opened a new connection, and with it a new login, for every column.
+                                    # The array is needed for a single row: Windows PowerShell has no Count for one DataRow,
+                                    # so a table with one row was taken for an empty one.
                                     try {
-                                        $dataset = Invoke-DbaQuery -SqlInstance $instance -SqlCredential $SqlCredential -Database $dbName -Query $query -EnableException
+                                        $dataset = @($server.Query($query, $db.Name))
                                     } catch {
-                                        $errormessage = $_.Exception.Message.ToString()
-                                        Stop-Function -Message "Error executing query $($tableobject.Schema).$($tableobject.Name): $errormessage" -Target $updatequery -Continue -ErrorRecord $_
+                                        $errormessage = $_.Exception.GetBaseException().Message.ToString()
+                                        Stop-Function -Message "Error executing query $($tableobject.Schema).$($tableobject.Name): $errormessage" -Target $tableobject -Continue -ErrorRecord $_
                                     }
 
                                     # Check if there is any data
                                     if ($dataset.Count -ge 1) {
 
+                                        # The query reads this one column, so its values are taken by position. Read as a
+                                        # property of the array of rows, a column named like a property of the array, such
+                                        # as Count or Length, gave that property instead of the values.
+                                        $columnValues = foreach ($row in $dataset) {
+                                            $row[0]
+                                        }
+
                                         # Loop through the patterns
                                         foreach ($patternobject in $patterns) {
 
                                             # If there is a result from the match
-                                            if ($dataset.$($columnobject.Name) -match $patternobject.Pattern) {
+                                            if ($columnValues -match $patternobject.Pattern) {
                                                 # Add the data match if not already found
                                                 if ($null -eq ($piiScanResults | Where-Object {
                                                             $_.ComputerName -eq $db.Parent.ComputerName -and
