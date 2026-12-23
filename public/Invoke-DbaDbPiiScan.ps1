@@ -440,11 +440,18 @@ function Invoke-DbaDbPiiScan {
                                     # Check if there is any data
                                     if ($dataset.Count -ge 1) {
 
+                                        # The query reads this one column, so its values are taken by position. Read as a
+                                        # property of the array of rows, a column named like a property of the array, such
+                                        # as Count or Length, gave that property instead of the values.
+                                        $columnValues = foreach ($row in $dataset) {
+                                            $row[0]
+                                        }
+
                                         # Loop through the patterns
                                         foreach ($patternobject in $patterns) {
 
                                             # If there is a result from the match
-                                            if ($dataset.$($columnobject.Name) -match $patternobject.Pattern) {
+                                            if ($columnValues -match $patternobject.Pattern) {
                                                 # Add the data match if not already found
                                                 if ($null -eq ($piiScanResults | Where-Object {
                                                             $_.ComputerName -eq $db.Parent.ComputerName -and

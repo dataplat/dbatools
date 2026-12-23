@@ -899,6 +899,10 @@ CREATE TABLE dbo.[Odd]]Table] (Id INT IDENTITY(1,1) NOT NULL, [Odd]]Name] NVARCH
 INSERT dbo.[Odd]]Table] ([Odd]]Name]) VALUES (N'jane.doe@example.com');
 CREATE TABLE dbo.Wide (Id INT IDENTITY(1,1) NOT NULL, $wideColumns);
 INSERT dbo.Wide (Value1) VALUES (N'jane.doe@example.com');
+CREATE TABLE dbo.ArrayNamesOneRow (Id INT IDENTITY(1,1) NOT NULL, [Count] NVARCHAR(100) NULL, [Length] NVARCHAR(100) NULL);
+INSERT dbo.ArrayNamesOneRow ([Count], [Length]) VALUES (N'jane.doe@example.com', N'john.doe@example.com');
+CREATE TABLE dbo.ArrayNamesTwoRows (Id INT IDENTITY(1,1) NOT NULL, [Count] NVARCHAR(100) NULL, [Length] NVARCHAR(100) NULL);
+INSERT dbo.ArrayNamesTwoRows ([Count], [Length]) VALUES (N'jane.doe@example.com', N'john.doe@example.com'), (N'no address', NULL);
 "@
         $splatSampleTable = @{
             SqlInstance = $TestConfig.InstanceSingle
@@ -970,6 +974,30 @@ INSERT dbo.Wide (Value1) VALUES (N'jane.doe@example.com');
             # connection of its own, and with it a login, for every column. The table has 21 columns. The counter counts
             # every login on the instance, so a few are allowed.
             ($loginsAfter - $loginsBefore) | Should -BeLessThan 10
+        }
+    }
+
+    Context "When the names of the columns are also properties of an array" {
+        BeforeDiscovery {
+            $arrayNameCases = @(
+                @{ TableName = "ArrayNamesOneRow"; Rows = "one row" }
+                @{ TableName = "ArrayNamesTwoRows"; Rows = "two rows" }
+            )
+        }
+
+        It "Finds the values of the columns Count and Length in a table with <Rows>" -ForEach $arrayNameCases {
+            # The values were read as a property of the array of rows, which gave the Count and the Length of the array.
+            $splatArrayNameScan = @{
+                SqlInstance             = $TestConfig.InstanceSingle
+                Database                = $sampleDb
+                Table                   = $TableName
+                ExcludeDefaultKnownName = $true
+            }
+            $arrayNameResults = @(Invoke-DbaDbPiiScan @splatArrayNameScan)
+            $WarnVar | Should -BeNullOrEmpty
+            $arrayNameResults.Count | Should -Be 2
+            ($arrayNameResults.Column | Sort-Object) -join "," | Should -Be "Count,Length"
+            @($arrayNameResults | Where-Object { $PSItem."PII-Name" -eq "E-mail" -and $PSItem.FoundWith -eq "Pattern" }).Count | Should -Be 2
         }
     }
 
