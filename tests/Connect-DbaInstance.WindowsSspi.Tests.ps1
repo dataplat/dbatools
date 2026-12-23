@@ -237,6 +237,101 @@ Describe "$CommandName Windows SSPI" -Tag IntegrationTests {
             }
         }
 
+        It "keeps the database of the server when another setting needs a new connection" {
+            # A copy of the connection keeps the database of its connection string. The new connection that
+            # replaces the copy has to name it, or it opens in the default database of the login.
+            $splatConnect = @{
+                SqlInstance            = $TestConfig.InstanceSingle
+                SqlCredential          = $script:sspiCredential
+                Database               = "msdb"
+                TrustServerCertificate = $true
+                ErrorAction            = "Stop"
+            }
+            $server = Connect-DbaInstance @splatConnect
+            $derivedServer = $null
+            $otherDatabaseServer = $null
+
+            try {
+                $derivedServer = Connect-DbaInstance -SqlInstance $server -StatementTimeout 123 -ErrorAction Stop
+                $derivedLogin = $derivedServer.Query("SELECT ORIGINAL_LOGIN() AS OriginalLogin, DB_NAME() AS DatabaseName")
+                $derivedLogin.OriginalLogin | Should -Be $script:sspiPrincipal
+                $derivedLogin.DatabaseName | Should -Be "msdb"
+                $derivedServer.ConnectionContext.StatementTimeout | Should -Be 123
+
+                $splatOtherDatabase = @{
+                    SqlInstance      = $server
+                    StatementTimeout = 123
+                    Database         = "tempdb"
+                    ErrorAction      = "Stop"
+                }
+                $otherDatabaseServer = Connect-DbaInstance @splatOtherDatabase
+                $otherDatabaseLogin = $otherDatabaseServer.Query("SELECT ORIGINAL_LOGIN() AS OriginalLogin, DB_NAME() AS DatabaseName")
+                $otherDatabaseLogin.OriginalLogin | Should -Be $script:sspiPrincipal
+                $otherDatabaseLogin.DatabaseName | Should -Be "tempdb"
+
+                $sourceLogin = $server.Query("SELECT ORIGINAL_LOGIN() AS OriginalLogin, DB_NAME() AS DatabaseName")
+                $sourceLogin.OriginalLogin | Should -Be $script:sspiPrincipal
+                $sourceLogin.DatabaseName | Should -Be "msdb"
+            } finally {
+                # Connections with the provider are kept out of the connection hash, so they are released by hand.
+                foreach ($sspiServer in $otherDatabaseServer, $derivedServer, $server) {
+                    if ($sspiServer) {
+                        $sspiConnection = $sspiServer.ConnectionContext.SqlConnectionObject
+                        $sspiProvider = $sspiConnection.SspiContextProvider
+                        $sspiServer.ConnectionContext.Disconnect()
+                        $sspiConnection.Dispose()
+                        if ($sspiProvider) {
+                            $sspiProvider.Dispose()
+                        }
+                    }
+                }
+            }
+        }
+
+        It "does not pass the settings of a derived connection on to the next instance of the same call" {
+            # The new connection is opened with the parameters of this call, changed for it. A change that stayed
+            # in the parameters of the call made the next server warn that its parameters are ignored.
+            $splatConnect = @{
+                SqlInstance            = $TestConfig.InstanceSingle
+                SqlCredential          = $script:sspiCredential
+                TrustServerCertificate = $true
+                ErrorAction            = "Stop"
+            }
+            $server = Connect-DbaInstance @splatConnect
+            $splatAdmin = @{
+                SqlInstance            = $TestConfig.InstanceSingle
+                SqlCredential          = $TestConfig.SqlCred
+                TrustServerCertificate = $true
+                ErrorAction            = "Stop"
+            }
+            $adminServer = Connect-DbaInstance @splatAdmin
+            $servers = @()
+
+            try {
+                $servers = @(Connect-DbaInstance -SqlInstance $server, $adminServer -StatementTimeout 123 -ErrorAction Stop)
+                $WarnVar | Should -BeNullOrEmpty
+                $servers.Count | Should -Be 2
+                $servers[0].Query("SELECT ORIGINAL_LOGIN() AS OriginalLogin").OriginalLogin | Should -Be $script:sspiPrincipal
+            } finally {
+                # Connections with the provider are kept out of the connection hash, so they are released by hand.
+                foreach ($sspiServer in @($servers | Select-Object -First 1) + $server) {
+                    if ($sspiServer) {
+                        $sspiConnection = $sspiServer.ConnectionContext.SqlConnectionObject
+                        $sspiProvider = $sspiConnection.SspiContextProvider
+                        $sspiServer.ConnectionContext.Disconnect()
+                        $sspiConnection.Dispose()
+                        if ($sspiProvider) {
+                            $sspiProvider.Dispose()
+                        }
+                    }
+                }
+                if ($servers.Count -gt 1) {
+                    $servers[1].ConnectionContext.Disconnect()
+                }
+                $adminServer.ConnectionContext.Disconnect()
+            }
+        }
+
         It "logs in with the same credential when Invoke-DbaQuery runs on piped databases" {
             # For a database other than the one of the connection, Invoke-DbaQuery put the database into the
             # connection string of a copy, which gets a connection pool without the SSPI provider, so the query

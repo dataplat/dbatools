@@ -859,7 +859,13 @@ function Connect-DbaInstance {
                         $secStringPassword = ConvertTo-SecureString -String $inputObject.ConnectionContext.ConnectAsUserPassword -AsPlainText -Force
                         $serverCredentialFromSMO = New-Object System.Management.Automation.PSCredential($inputObject.ConnectionContext.ConnectAsUserName, $secStringPassword)
                     }
-                    $connectParams = $PSBoundParameters
+                    # The inner call gets a copy of the parameters of this call. They are changed for it below, and
+                    # a change made to the parameters themselves stayed for the next instance of this call: a server
+                    # that followed warned that its parameters would be ignored.
+                    $connectParams = @{ }
+                    foreach ($boundParameter in $PSBoundParameters.GetEnumerator()) {
+                        $connectParams[$boundParameter.Key] = $boundParameter.Value
+                    }
                     $connectParams.SqlInstance = $inputObject.Name
                     $connectParams.SqlCredential = $serverCredentialFromSMO
                     # The connection object is taken from the server at the end of this call, not by the inner one.
@@ -867,6 +873,14 @@ function Connect-DbaInstance {
                     if ($sspiNetworkCredential) {
                         if ($inputObject.ConnectionContext.TrustServerCertificate -and (Test-Bound -Not -ParameterName TrustServerCertificate)) {
                             $connectParams.TrustServerCertificate = $true
+                        }
+                        # A copy keeps the database of the connection string, a new connection opens in the default
+                        # database of the login. So the database of the server is named, unless another one was asked for.
+                        if (-not $connectParams.ContainsKey("Database")) {
+                            $sourceConnectionString = New-Object -TypeName Microsoft.Data.SqlClient.SqlConnectionStringBuilder -ArgumentList $inputObject.ConnectionContext.ConnectionString
+                            if ($sourceConnectionString.InitialCatalog) {
+                                $connectParams.Database = $sourceConnectionString.InitialCatalog
+                            }
                         }
                         # The new connection carries a provider with the credential as well, so it is kept out of the
                         # connection cache and of the tab completion copies like the one it was derived from.
