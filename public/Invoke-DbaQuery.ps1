@@ -439,12 +439,37 @@ function Invoke-DbaQuery {
             }
             $server = $db.Parent
             $conncontext = $server.ConnectionContext
+            $isNewDatabaseConnection = $false
             if ($conncontext.DatabaseName -ne $db.Name) {
                 # Save StatementTimeout because it might be reset on GetDatabaseConnection
                 $savedStatementTimeout = $conncontext.StatementTimeout
-                $conncontext = $conncontext.Copy().GetDatabaseConnection($db.Name)
+                if ($conncontext.SqlConnectionObject.SspiContextProvider) {
+                    # On PowerShell 7 an explicit Windows credential lives in the SSPI context provider of the SqlConnection.
+                    # GetDatabaseConnection() puts the database into the connection string, and a connection string that
+                    # differs gets a connection pool without the provider, so the query ran as the account that runs the
+                    # command. Connect-DbaInstance opens a new connection with the same credential instead, as it does for
+                    # -SqlInstance with -Database further down.
+                    $splatDatabaseConnection = @{
+                        SqlInstance              = $server
+                        Database                 = $db.Name
+                        NonPooledConnection      = $true
+                        IsNewConnectionReference = [ref]$isNewDatabaseConnection
+                        Verbose                  = $false
+                    }
+                    try {
+                        $databaseServer = Connect-DbaInstance @splatDatabaseConnection
+                    } catch {
+                        Stop-Function -Message "[$db] Failed to connect to the database" -ErrorRecord $_ -Target $server -Continue
+                    }
+                    $conncontext = $databaseServer.ConnectionContext
+                } else {
+                    $conncontext = $conncontext.Copy().GetDatabaseConnection($db.Name)
+                }
                 $conncontext.StatementTimeout = $savedStatementTimeout
             }
+            # The error is reported after the finally, because a -Continue from a catch that has a finally puts a
+            # ContinueException into the -ErrorVariable of the caller.
+            $executionError = $null
             try {
                 if ($File -or $SqlObject) {
                     foreach ($item in $files) {
@@ -455,7 +480,15 @@ function Invoke-DbaQuery {
                     }
                 } else { Invoke-DbaAsync -SQLConnection $conncontext @splatInvokeDbaSqlAsync }
             } catch {
-                Stop-Function -Message "[$db] Failed during execution" -ErrorRecord $_ -Target $server -Continue
+                $executionError = $_
+            } finally {
+                if ($isNewDatabaseConnection) {
+                    # Close the non-pooled connection that Connect-DbaInstance opened for this database.
+                    $null = $databaseServer | Disconnect-DbaInstance -Verbose:$false -WhatIf:$false -Confirm:$false
+                }
+            }
+            if ($executionError) {
+                Stop-Function -Message "[$db] Failed during execution" -ErrorRecord $executionError -Target $server -Continue
             }
         }
         foreach ($instance in $SqlInstance) {

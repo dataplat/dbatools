@@ -7,16 +7,10 @@ param(
 
 BeforeDiscovery {
     $script:unsupportedPlatform = $PSVersionTable.PSEdition -ne "Core" -or -not $IsWindows
-    # The test logs in with a local Windows user of the machine running the tests, so the instance has to
-    # run on that machine as well: a remote instance cannot resolve a local account of another computer,
-    # and CREATE LOGIN fails with error 15401. The CI runners host their instances locally and keep
-    # running the test; a lab of remote instances skips it. The value decides a Skip, so it has to exist
-    # at discovery time.
-    $script:instanceIsLocalHost = ([DbaInstanceParameter]$TestConfig.InstanceSingle).IsLocalHost
 }
 
 Describe "$CommandName Windows SSPI" -Tag IntegrationTests {
-    Context "explicit Windows credentials use the SqlClient SSPI provider" -Skip:($script:unsupportedPlatform -or -not $script:instanceIsLocalHost) {
+    Context "explicit Windows credentials use the SqlClient SSPI provider" -Skip:$script:unsupportedPlatform {
         BeforeAll {
             if (-not ("Dataplat.Dbatools.Connection.NetworkCredentialSspiContextProvider" -as [type])) {
                 throw "The PowerShell 7 SSPI integration test requires a dbatools.library build with NetworkCredentialSspiContextProvider."
@@ -29,19 +23,32 @@ Describe "$CommandName Windows SSPI" -Tag IntegrationTests {
                 Force       = $true
             }
             $script:sspiPassword = ConvertTo-SecureString @splatPassword
-            $script:sspiPrincipal = "$env:COMPUTERNAME\$script:sspiUserName"
-            $script:sspiCredential = New-Object -TypeName System.Management.Automation.PSCredential -ArgumentList $script:sspiPrincipal, $script:sspiPassword
             $script:sspiUserCreated = $false
 
-            $splatLocalUser = @{
-                Name                 = $script:sspiUserName
-                Password             = $script:sspiPassword
-                AccountNeverExpires  = $true
-                PasswordNeverExpires = $true
-                ErrorAction          = "Stop"
+            # The test logs in with a local Windows user of the computer of the instance, because a local
+            # account of another computer cannot be resolved there: CREATE LOGIN fails with error 15401.
+            # The CI runners host their instances locally, a lab reaches the computer through remoting.
+            $newLocalUserScriptBlock = {
+                $splatNewLocalUser = @{
+                    Name                 = $args[0]
+                    Password             = $args[1]
+                    AccountNeverExpires  = $true
+                    PasswordNeverExpires = $true
+                    ErrorAction          = "Stop"
+                }
+                $null = New-LocalUser @splatNewLocalUser
+                $env:COMPUTERNAME
             }
-            $null = New-LocalUser @splatLocalUser
+            $splatLocalUser = @{
+                ComputerName = $TestConfig.InstanceSingle
+                ArgumentList = $script:sspiUserName, $script:sspiPassword
+                ScriptBlock  = $newLocalUserScriptBlock
+                Raw          = $true
+            }
+            $script:sspiComputerName = Invoke-Command2 @splatLocalUser
             $script:sspiUserCreated = $true
+            $script:sspiPrincipal = "$script:sspiComputerName\$script:sspiUserName"
+            $script:sspiCredential = New-Object -TypeName System.Management.Automation.PSCredential -ArgumentList $script:sspiPrincipal, $script:sspiPassword
 
             $splatAdmin = @{
                 SqlInstance            = $TestConfig.InstanceSingle
@@ -78,7 +85,12 @@ Describe "$CommandName Windows SSPI" -Tag IntegrationTests {
                 }
             } finally {
                 if ($script:sspiUserCreated) {
-                    Remove-LocalUser -Name $script:sspiUserName -ErrorAction SilentlyContinue
+                    $splatRemoveLocalUser = @{
+                        ComputerName = $TestConfig.InstanceSingle
+                        ArgumentList = $script:sspiUserName
+                        ScriptBlock  = { Remove-LocalUser -Name $args[0] -ErrorAction SilentlyContinue }
+                    }
+                    Invoke-Command2 @splatRemoveLocalUser
                 }
                 $script:sspiCredential = $null
                 $script:sspiPassword = $null
@@ -119,6 +131,232 @@ Describe "$CommandName Windows SSPI" -Tag IntegrationTests {
                 $connection.Dispose()
                 if ($provider) {
                     $provider.Dispose()
+                }
+            }
+        }
+
+        It "logs in with the same credential when a connection to another database is derived from the server" {
+            # The derived connection names the database in its connection string, which gets a connection pool
+            # without the SSPI provider, so it logged in as the account that runs the tests.
+            $splatConnect = @{
+                SqlInstance            = $TestConfig.InstanceSingle
+                SqlCredential          = $script:sspiCredential
+                TrustServerCertificate = $true
+                ErrorAction            = "Stop"
+            }
+            $server = Connect-DbaInstance @splatConnect
+            $derivedServer = $null
+
+            try {
+                $splatDerived = @{
+                    SqlInstance = $server
+                    Database    = "msdb"
+                    ErrorAction = "Stop"
+                }
+                $derivedServer = Connect-DbaInstance @splatDerived
+
+                $derivedLogin = $derivedServer.Query("SELECT ORIGINAL_LOGIN() AS OriginalLogin, DB_NAME() AS DatabaseName")
+                $derivedLogin.OriginalLogin | Should -Be $script:sspiPrincipal
+                $derivedLogin.DatabaseName | Should -Be "msdb"
+
+                $splatQuery = @{
+                    SqlInstance = $server
+                    Database    = "msdb"
+                    Query       = "SELECT ORIGINAL_LOGIN() AS OriginalLogin"
+                }
+                $queryLogin = Invoke-DbaQuery @splatQuery
+                $queryLogin.OriginalLogin | Should -Be $script:sspiPrincipal
+
+                $sourceLogin = $server.Query("SELECT ORIGINAL_LOGIN() AS OriginalLogin, DB_NAME() AS DatabaseName")
+                $sourceLogin.OriginalLogin | Should -Be $script:sspiPrincipal
+                $sourceLogin.DatabaseName | Should -Be "master"
+            } finally {
+                # Connections with the provider are kept out of the connection hash, so they are released by hand.
+                foreach ($sspiServer in $derivedServer, $server) {
+                    if ($sspiServer) {
+                        $sspiConnection = $sspiServer.ConnectionContext.SqlConnectionObject
+                        $sspiProvider = $sspiConnection.SspiContextProvider
+                        $sspiServer.ConnectionContext.Disconnect()
+                        $sspiConnection.Dispose()
+                        if ($sspiProvider) {
+                            $sspiProvider.Dispose()
+                        }
+                    }
+                }
+            }
+        }
+
+        It "logs in with the same credential when a dedicated admin connection is derived from the server" {
+            # The call of Export-DbaCredential and the other commands that read passwords, when they are given a server.
+            $splatAdmin = @{
+                SqlInstance            = $TestConfig.InstanceSingle
+                SqlCredential          = $TestConfig.SqlCred
+                TrustServerCertificate = $true
+                ErrorAction            = "Stop"
+            }
+            $adminServer = Connect-DbaInstance @splatAdmin
+            $server = $null
+            $dacServer = $null
+
+            try {
+                # A dedicated admin connection needs a member of sysadmin.
+                $adminServer.Roles["sysadmin"].AddMember($script:sspiPrincipal)
+
+                $splatConnect = @{
+                    SqlInstance            = $TestConfig.InstanceSingle
+                    SqlCredential          = $script:sspiCredential
+                    TrustServerCertificate = $true
+                    ErrorAction            = "Stop"
+                }
+                $server = Connect-DbaInstance @splatConnect
+
+                $splatDac = @{
+                    SqlInstance              = $server
+                    DedicatedAdminConnection = $true
+                    ErrorAction              = "Stop"
+                }
+                $dacServer = Connect-DbaInstance @splatDac
+
+                $dacServer.ConnectionContext.ServerInstance | Should -Match "^ADMIN:"
+                $dacServer.Query("SELECT ORIGINAL_LOGIN() AS OriginalLogin").OriginalLogin | Should -Be $script:sspiPrincipal
+            } finally {
+                # Connections with the provider are kept out of the connection hash, so they are released by hand.
+                foreach ($sspiServer in $dacServer, $server) {
+                    if ($sspiServer) {
+                        $sspiConnection = $sspiServer.ConnectionContext.SqlConnectionObject
+                        $sspiProvider = $sspiConnection.SspiContextProvider
+                        $sspiServer.ConnectionContext.Disconnect()
+                        $sspiConnection.Dispose()
+                        if ($sspiProvider) {
+                            $sspiProvider.Dispose()
+                        }
+                    }
+                }
+                $adminServer.Roles["sysadmin"].DropMember($script:sspiPrincipal)
+                $adminServer.ConnectionContext.Disconnect()
+            }
+        }
+
+        It "keeps the database of the server when another setting needs a new connection" {
+            # A copy of the connection keeps the database of its connection string. The new connection that
+            # replaces the copy has to name it, or it opens in the default database of the login.
+            $splatConnect = @{
+                SqlInstance            = $TestConfig.InstanceSingle
+                SqlCredential          = $script:sspiCredential
+                Database               = "msdb"
+                TrustServerCertificate = $true
+                ErrorAction            = "Stop"
+            }
+            $server = Connect-DbaInstance @splatConnect
+            $derivedServer = $null
+            $otherDatabaseServer = $null
+
+            try {
+                $derivedServer = Connect-DbaInstance -SqlInstance $server -StatementTimeout 123 -ErrorAction Stop
+                $derivedLogin = $derivedServer.Query("SELECT ORIGINAL_LOGIN() AS OriginalLogin, DB_NAME() AS DatabaseName")
+                $derivedLogin.OriginalLogin | Should -Be $script:sspiPrincipal
+                $derivedLogin.DatabaseName | Should -Be "msdb"
+                $derivedServer.ConnectionContext.StatementTimeout | Should -Be 123
+
+                $splatOtherDatabase = @{
+                    SqlInstance      = $server
+                    StatementTimeout = 123
+                    Database         = "tempdb"
+                    ErrorAction      = "Stop"
+                }
+                $otherDatabaseServer = Connect-DbaInstance @splatOtherDatabase
+                $otherDatabaseLogin = $otherDatabaseServer.Query("SELECT ORIGINAL_LOGIN() AS OriginalLogin, DB_NAME() AS DatabaseName")
+                $otherDatabaseLogin.OriginalLogin | Should -Be $script:sspiPrincipal
+                $otherDatabaseLogin.DatabaseName | Should -Be "tempdb"
+
+                $sourceLogin = $server.Query("SELECT ORIGINAL_LOGIN() AS OriginalLogin, DB_NAME() AS DatabaseName")
+                $sourceLogin.OriginalLogin | Should -Be $script:sspiPrincipal
+                $sourceLogin.DatabaseName | Should -Be "msdb"
+            } finally {
+                # Connections with the provider are kept out of the connection hash, so they are released by hand.
+                foreach ($sspiServer in $otherDatabaseServer, $derivedServer, $server) {
+                    if ($sspiServer) {
+                        $sspiConnection = $sspiServer.ConnectionContext.SqlConnectionObject
+                        $sspiProvider = $sspiConnection.SspiContextProvider
+                        $sspiServer.ConnectionContext.Disconnect()
+                        $sspiConnection.Dispose()
+                        if ($sspiProvider) {
+                            $sspiProvider.Dispose()
+                        }
+                    }
+                }
+            }
+        }
+
+        It "does not pass the settings of a derived connection on to the next instance of the same call" {
+            # The new connection is opened with the parameters of this call, changed for it. A change that stayed
+            # in the parameters of the call made the next server warn that its parameters are ignored.
+            $splatConnect = @{
+                SqlInstance            = $TestConfig.InstanceSingle
+                SqlCredential          = $script:sspiCredential
+                TrustServerCertificate = $true
+                ErrorAction            = "Stop"
+            }
+            $server = Connect-DbaInstance @splatConnect
+            $splatAdmin = @{
+                SqlInstance            = $TestConfig.InstanceSingle
+                SqlCredential          = $TestConfig.SqlCred
+                TrustServerCertificate = $true
+                ErrorAction            = "Stop"
+            }
+            $adminServer = Connect-DbaInstance @splatAdmin
+            $servers = @()
+
+            try {
+                $servers = @(Connect-DbaInstance -SqlInstance $server, $adminServer -StatementTimeout 123 -ErrorAction Stop)
+                $WarnVar | Should -BeNullOrEmpty
+                $servers.Count | Should -Be 2
+                $servers[0].Query("SELECT ORIGINAL_LOGIN() AS OriginalLogin").OriginalLogin | Should -Be $script:sspiPrincipal
+            } finally {
+                # Connections with the provider are kept out of the connection hash, so they are released by hand.
+                foreach ($sspiServer in @($servers | Select-Object -First 1) + $server) {
+                    if ($sspiServer) {
+                        $sspiConnection = $sspiServer.ConnectionContext.SqlConnectionObject
+                        $sspiProvider = $sspiConnection.SspiContextProvider
+                        $sspiServer.ConnectionContext.Disconnect()
+                        $sspiConnection.Dispose()
+                        if ($sspiProvider) {
+                            $sspiProvider.Dispose()
+                        }
+                    }
+                }
+                if ($servers.Count -gt 1) {
+                    $servers[1].ConnectionContext.Disconnect()
+                }
+                $adminServer.ConnectionContext.Disconnect()
+            }
+        }
+
+        It "logs in with the same credential when Invoke-DbaQuery runs on piped databases" {
+            # For a database other than the one of the connection, Invoke-DbaQuery put the database into the
+            # connection string of a copy, which gets a connection pool without the SSPI provider, so the query
+            # ran as the account that runs the tests.
+            $splatConnect = @{
+                SqlInstance            = $TestConfig.InstanceSingle
+                SqlCredential          = $script:sspiCredential
+                TrustServerCertificate = $true
+                ErrorAction            = "Stop"
+            }
+            $server = Connect-DbaInstance @splatConnect
+
+            try {
+                $queryLogin = $server.Databases["msdb"] | Invoke-DbaQuery -Query "SELECT ORIGINAL_LOGIN() AS OriginalLogin, DB_NAME() AS DatabaseName"
+                $WarnVar | Should -BeNullOrEmpty
+                $queryLogin.OriginalLogin | Should -Be $script:sspiPrincipal
+                $queryLogin.DatabaseName | Should -Be "msdb"
+            } finally {
+                # Connections with the provider are kept out of the connection hash, so they are released by hand.
+                $sspiConnection = $server.ConnectionContext.SqlConnectionObject
+                $sspiProvider = $sspiConnection.SspiContextProvider
+                $server.ConnectionContext.Disconnect()
+                $sspiConnection.Dispose()
+                if ($sspiProvider) {
+                    $sspiProvider.Dispose()
                 }
             }
         }
