@@ -1,4 +1,4 @@
 {
-  "version": "2026.9.16-preview-main-20260916210307",
+  "version": "2026.12.25-preview-deps202612securityrefresh-20261225144502",
   "notes": "Version of dbatools.library to use for CI/CD and development"
 }
