@@ -76,6 +76,28 @@ Describe $CommandName -Tag IntegrationTests {
     }
 
     Context "When sessions are excluded with -ExcludeSpid" {
+        BeforeDiscovery {
+            # What a lookup of the sessions to exclude gives when it found none. Each binds to [int[]] as no spid or as spid 0.
+            $emptyExcludeCases = @(
+                @{
+                    CaseName     = "empty"
+                    ExcludeValue = @()
+                },
+                @{
+                    CaseName     = "as an empty string"
+                    ExcludeValue = ""
+                },
+                @{
+                    CaseName     = "as an array holding `$null"
+                    ExcludeValue = @($null)
+                },
+                @{
+                    CaseName     = "as 0"
+                    ExcludeValue = 0
+                }
+            )
+        }
+
         BeforeAll {
             # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
@@ -118,6 +140,37 @@ Describe $CommandName -Tag IntegrationTests {
         It "returns every other session for -ExcludeSpid alone" {
             $results = Get-DbaProcess -SqlInstance $TestConfig.InstanceSingle -ExcludeSpid $excludedSpid
             $results.Spid | Should -Not -Contain $excludedSpid
+            $results.Spid | Should -Contain $keptSpid
+            $WarnVar | Should -BeNullOrEmpty
+        }
+
+        It "returns no session for -ExcludeSpid <CaseName> without another filter" -ForEach $emptyExcludeCases {
+            $splatEmptyExclude = @{
+                SqlInstance   = $TestConfig.InstanceSingle
+                ExcludeSpid   = $ExcludeValue
+                WarningAction = "SilentlyContinue"
+            }
+            $results = Get-DbaProcess @splatEmptyExclude
+            $results | Should -BeNullOrEmpty
+            ($WarnVar -join " ") | Should -BeLike "*-ExcludeSpid names no session*"
+        }
+
+        It "passes no session on to Stop-DbaProcess for an empty -ExcludeSpid" {
+            # With -WhatIf, because a regression would kill every user session of the instance, the sessions of this test
+            # run included. The sessions passed on are what a kill would have reached.
+            $splatEmptyExclude = @{
+                SqlInstance   = $TestConfig.InstanceSingle
+                ExcludeSpid   = @()
+                OutVariable   = "passedOn"
+                WarningAction = "SilentlyContinue"
+            }
+            $results = Get-DbaProcess @splatEmptyExclude | Stop-DbaProcess -WhatIf
+            $results | Should -BeNullOrEmpty
+            @($passedOn).Count | Should -Be 0
+        }
+
+        It "still applies another filter when -ExcludeSpid is empty" {
+            $results = Get-DbaProcess -SqlInstance $TestConfig.InstanceSingle -Spid $keptSpid -ExcludeSpid @()
             $results.Spid | Should -Contain $keptSpid
             $WarnVar | Should -BeNullOrEmpty
         }

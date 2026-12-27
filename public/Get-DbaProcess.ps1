@@ -47,7 +47,7 @@ function Get-DbaProcess {
     .PARAMETER ExcludeSpid
         Excludes specific process IDs (SPIDs) from the results, even if they match other filter criteria.
         Use this to remove known processes like monitoring tools, maintenance jobs, or your own session from the output. This filter is applied last, overriding all other inclusion filters.
-        Given without another filter, it returns every session except the excluded ones.
+        Given without another filter, it returns every session except the excluded ones. If it then names no session, because it is empty or holds only 0, no session is returned.
 
     .PARAMETER ExcludeSystemSpids
         Excludes system processes from the results to focus only on user connections and application processes: the SPIDs 1-50 and every other session that SQL Server marks as a system session.
@@ -149,6 +149,17 @@ function Get-DbaProcess {
     )
 
     process {
+        if (Test-FunctionInterrupt) { return }
+
+        # -ExcludeSpid alone selects every other session. Empty, as from a lookup of the sessions to protect that found none,
+        # it would select every session, and the caller may pass them on to Stop-DbaProcess, which cannot know about it.
+        # An empty string, $null in an array and 0 all bind to [int[]] as spid 0, which names no session either.
+        $excludedSpids = @($ExcludeSpid | Where-Object { $PSItem -gt 0 })
+        if ((Test-Bound -ParameterName "ExcludeSpid") -and $excludedSpids.Count -eq 0 -and (Test-Bound -Not -ParameterName "Login", "Spid", "Hostname", "Program", "Database")) {
+            Stop-Function -Message "-ExcludeSpid names no session, and without another filter every session would be returned, so no session is returned." -Target $SqlInstance
+            return
+        }
+
         foreach ($instance in $SqlInstance) {
             try {
                 $server = Connect-DbaInstance -SqlInstance $instance -SqlCredential $SqlCredential
