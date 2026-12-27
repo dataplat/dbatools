@@ -8,7 +8,8 @@ param(
 BeforeDiscovery {
     $script:unsupportedPlatform = $PSVersionTable.PSEdition -ne "Core" -or -not $IsWindows
     # Two databases whose names differ only in case exist on a case sensitive instance only. No CI environment has one, so
-    # InstanceCaseSensitive comes from a lab configuration, and that context skips itself everywhere else.
+    # InstanceCaseSensitive comes from a lab configuration. Everywhere else that context is not defined at all, rather than
+    # skipped, because the PowerShell 7 step of ci-azure.yml fails when a test of this file is skipped.
     $script:hasCaseSensitive = -not [string]::IsNullOrWhiteSpace($TestConfig.InstanceCaseSensitive)
 }
 
@@ -500,105 +501,107 @@ Describe "$CommandName Windows SSPI" -Tag IntegrationTests {
         }
     }
 
-    Context "databases whose names differ only in case on a case sensitive instance" -Skip:($script:unsupportedPlatform -or -not $script:hasCaseSensitive) {
-        BeforeAll {
-            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
-            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+    if ($script:hasCaseSensitive) {
+        Context "databases whose names differ only in case on a case sensitive instance" -Skip:$script:unsupportedPlatform {
+            BeforeAll {
+                # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
-            $caseRandom = Get-Random
-            $caseInstance = $TestConfig.InstanceCaseSensitive
-            $caseUpperDb = "dbatoolsci_SspiDb_$caseRandom"
-            $caseLowerDb = $caseUpperDb.ToLowerInvariant()
-            $caseRenameDb = "dbatoolsci_sspirename_$caseRandom"
-            $caseUserName = "dbasspi$([guid]::NewGuid().ToString("N").Substring(0, 8))"
-            $splatCasePassword = @{
-                String      = "Dba!$(New-Guid)9x"
-                AsPlainText = $true
-                Force       = $true
-            }
-            $casePassword = ConvertTo-SecureString @splatCasePassword
-
-            # A local account can log in only on its own computer, see the context above.
-            $splatCaseUser = @{
-                ComputerName = $caseInstance
-                ArgumentList = $caseUserName, $casePassword
-                ScriptBlock  = {
-                    $splatNewCaseUser = @{
-                        Name        = $args[0]
-                        Password    = $args[1]
-                        ErrorAction = "Stop"
-                    }
-                    $null = New-LocalUser @splatNewCaseUser
-                    $env:COMPUTERNAME
+                $caseRandom = Get-Random
+                $caseInstance = $TestConfig.InstanceCaseSensitive
+                $caseUpperDb = "dbatoolsci_SspiDb_$caseRandom"
+                $caseLowerDb = $caseUpperDb.ToLowerInvariant()
+                $caseRenameDb = "dbatoolsci_sspirename_$caseRandom"
+                $caseUserName = "dbasspi$([guid]::NewGuid().ToString("N").Substring(0, 8))"
+                $splatCasePassword = @{
+                    String      = "Dba!$(New-Guid)9x"
+                    AsPlainText = $true
+                    Force       = $true
                 }
-                Raw          = $true
-            }
-            $casePrincipal = "$(Invoke-Command2 @splatCaseUser)\$caseUserName"
-            $caseCredential = New-Object -TypeName System.Management.Automation.PSCredential -ArgumentList $casePrincipal, $casePassword
+                $casePassword = ConvertTo-SecureString @splatCasePassword
 
-            $caseAdmin = Connect-DbaInstance -SqlInstance $caseInstance
-            $null = $caseAdmin.Query("CREATE LOGIN [$casePrincipal] FROM WINDOWS; ALTER SERVER ROLE [sysadmin] ADD MEMBER [$casePrincipal]", "master")
-
-            # The file names that New-DbaDatabase derives from the two names would differ only in case, which the file
-            # system does not tell apart. So the database in lower case is created under a name of its own and renamed.
-            $null = New-DbaDatabase -SqlInstance $caseAdmin -Name $caseUpperDb
-            $null = New-DbaDatabase -SqlInstance $caseAdmin -Name $caseRenameDb
-            $null = $caseAdmin.Query("ALTER DATABASE [$caseRenameDb] MODIFY NAME = [$caseLowerDb]", "master")
-
-            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
-        }
-
-        AfterAll {
-            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
-            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
-
-            try {
-                # By the name of the instance: the server object of BeforeAll does not know the database by its new name.
-                $null = Get-DbaDatabase -SqlInstance $caseInstance -Database $caseUpperDb, $caseLowerDb, $caseRenameDb | Remove-DbaDatabase
-                if ($casePrincipal) {
-                    $null = $caseAdmin.Query("IF SUSER_ID(N'$casePrincipal') IS NOT NULL DROP LOGIN [$casePrincipal]", "master")
-                }
-            } finally {
-                $splatRemoveCaseUser = @{
+                # A local account can log in only on its own computer, see the context above.
+                $splatCaseUser = @{
                     ComputerName = $caseInstance
-                    ArgumentList = $caseUserName
-                    ScriptBlock  = { Remove-LocalUser -Name $args[0] -ErrorAction SilentlyContinue }
+                    ArgumentList = $caseUserName, $casePassword
+                    ScriptBlock  = {
+                        $splatNewCaseUser = @{
+                            Name        = $args[0]
+                            Password    = $args[1]
+                            ErrorAction = "Stop"
+                        }
+                        $null = New-LocalUser @splatNewCaseUser
+                        $env:COMPUTERNAME
+                    }
+                    Raw          = $true
                 }
-                Invoke-Command2 @splatRemoveCaseUser
+                $casePrincipal = "$(Invoke-Command2 @splatCaseUser)\$caseUserName"
+                $caseCredential = New-Object -TypeName System.Management.Automation.PSCredential -ArgumentList $casePrincipal, $casePassword
+
+                $caseAdmin = Connect-DbaInstance -SqlInstance $caseInstance
+                $null = $caseAdmin.Query("CREATE LOGIN [$casePrincipal] FROM WINDOWS; ALTER SERVER ROLE [sysadmin] ADD MEMBER [$casePrincipal]", "master")
+
+                # The file names that New-DbaDatabase derives from the two names would differ only in case, which the file
+                # system does not tell apart. So the database in lower case is created under a name of its own and renamed.
+                $null = New-DbaDatabase -SqlInstance $caseAdmin -Name $caseUpperDb
+                $null = New-DbaDatabase -SqlInstance $caseAdmin -Name $caseRenameDb
+                $null = $caseAdmin.Query("ALTER DATABASE [$caseRenameDb] MODIFY NAME = [$caseLowerDb]", "master")
+
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
             }
 
-            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
-        }
+            AfterAll {
+                # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
-        It "runs Invoke-DbaQuery in the piped database after the connection was moved to the other one" {
-            $splatConnect = @{
-                SqlInstance            = $caseInstance
-                SqlCredential          = $caseCredential
-                NonPooledConnection    = $true
-                TrustServerCertificate = $true
-                ErrorAction            = "Stop"
+                try {
+                    # By the name of the instance: the server object of BeforeAll does not know the database by its new name.
+                    $null = Get-DbaDatabase -SqlInstance $caseInstance -Database $caseUpperDb, $caseLowerDb, $caseRenameDb | Remove-DbaDatabase
+                    if ($casePrincipal) {
+                        $null = $caseAdmin.Query("IF SUSER_ID(N'$casePrincipal') IS NOT NULL DROP LOGIN [$casePrincipal]", "master")
+                    }
+                } finally {
+                    $splatRemoveCaseUser = @{
+                        ComputerName = $caseInstance
+                        ArgumentList = $caseUserName
+                        ScriptBlock  = { Remove-LocalUser -Name $args[0] -ErrorAction SilentlyContinue }
+                    }
+                    Invoke-Command2 @splatRemoveCaseUser
+                }
+
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
             }
-            $server = Connect-DbaInstance @splatConnect
 
-            try {
-                $upperDatabase = $server.Databases[$caseUpperDb]
-                $upperDatabase.Name | Should -BeExactly $caseUpperDb
-                $null = $server.ConnectionContext.ExecuteNonQuery("USE [$caseLowerDb]")
-                $server.ConnectionContext.CurrentDatabase | Should -BeExactly $caseLowerDb
+            It "runs Invoke-DbaQuery in the piped database after the connection was moved to the other one" {
+                $splatConnect = @{
+                    SqlInstance            = $caseInstance
+                    SqlCredential          = $caseCredential
+                    NonPooledConnection    = $true
+                    TrustServerCertificate = $true
+                    ErrorAction            = "Stop"
+                }
+                $server = Connect-DbaInstance @splatConnect
 
-                $queryLogin = $upperDatabase | Invoke-DbaQuery -Query "SELECT ORIGINAL_LOGIN() AS OriginalLogin, DB_NAME() AS DatabaseName"
-                $WarnVar | Should -BeNullOrEmpty
-                $queryLogin.DatabaseName | Should -BeExactly $caseUpperDb
-                $queryLogin.OriginalLogin | Should -Be $casePrincipal
-                $server.ConnectionContext.CurrentDatabase | Should -BeExactly $caseLowerDb
-            } finally {
-                # Connections with the provider are kept out of the connection hash, so they are released by hand.
-                $sspiConnection = $server.ConnectionContext.SqlConnectionObject
-                $sspiProvider = $sspiConnection.SspiContextProvider
-                $server.ConnectionContext.Disconnect()
-                $sspiConnection.Dispose()
-                if ($sspiProvider) {
-                    $sspiProvider.Dispose()
+                try {
+                    $upperDatabase = $server.Databases[$caseUpperDb]
+                    $upperDatabase.Name | Should -BeExactly $caseUpperDb
+                    $null = $server.ConnectionContext.ExecuteNonQuery("USE [$caseLowerDb]")
+                    $server.ConnectionContext.CurrentDatabase | Should -BeExactly $caseLowerDb
+
+                    $queryLogin = $upperDatabase | Invoke-DbaQuery -Query "SELECT ORIGINAL_LOGIN() AS OriginalLogin, DB_NAME() AS DatabaseName"
+                    $WarnVar | Should -BeNullOrEmpty
+                    $queryLogin.DatabaseName | Should -BeExactly $caseUpperDb
+                    $queryLogin.OriginalLogin | Should -Be $casePrincipal
+                    $server.ConnectionContext.CurrentDatabase | Should -BeExactly $caseLowerDb
+                } finally {
+                    # Connections with the provider are kept out of the connection hash, so they are released by hand.
+                    $sspiConnection = $server.ConnectionContext.SqlConnectionObject
+                    $sspiProvider = $sspiConnection.SspiContextProvider
+                    $server.ConnectionContext.Disconnect()
+                    $sspiConnection.Dispose()
+                    if ($sspiProvider) {
+                        $sspiProvider.Dispose()
+                    }
                 }
             }
         }
