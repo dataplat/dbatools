@@ -285,4 +285,101 @@ Describe $CommandName -Tag IntegrationTests {
             $results.Owner | Should -BeExactly $csLogin
         }
     }
+
+    # The two servers of this context need logins with the ID 1 of different names. No CI lane of this file has a second
+    # instance, so the instance of InstanceCaseSensitive from the lab gets another name for its sa while the context runs.
+    Context "When the databases come from two servers whose sa has different names" -Skip:(-not $hasCaseSensitive) {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $saRandom = Get-Random
+            $renamedSaName = "dbatoolsci_sa_$saRandom"
+            $saOwnerDb = "dbatoolsci_saownerdb_$saRandom"
+            $saNameQuery = "SELECT name FROM sys.server_principals WHERE principal_id = 1"
+            $saOwnerQuery = "SELECT SUSER_SNAME(owner_sid) AS Owner FROM sys.databases WHERE name = N'$saOwnerDb'"
+            # Gives sa (principal 1) the name @NewName, whatever its name is now.
+            $renameSaQuery = @"
+DECLARE @saName sysname = (SELECT name FROM sys.server_principals WHERE principal_id = 1);
+DECLARE @renameSa nvarchar(max) = N'ALTER LOGIN ' + QUOTENAME(@saName) + N' WITH NAME = ' + QUOTENAME(@NewName);
+IF @saName <> @NewName EXEC (@renameSa);
+"@
+
+            $renamedSaServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCaseSensitive -NonPooledConnection
+            $plainSaServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle -NonPooledConnection
+            $originalSaName = $renamedSaServer.Query($saNameQuery, "master").name
+            $plainSaName = $plainSaServer.Query($saNameQuery, "master").name
+
+            $null = New-DbaDatabase -SqlInstance $renamedSaServer -Name $saOwnerDb
+            $null = New-DbaDatabase -SqlInstance $plainSaServer -Name $saOwnerDb
+            # An ordinary login of the other server carries the name of the renamed sa. It must not become the owner there.
+            $splatSaNameLogin = @{
+                SqlInstance = $plainSaServer
+                Login       = $renamedSaName
+                Password    = ("Password1234!" | ConvertTo-SecureString -AsPlainText -Force)
+            }
+            $null = New-DbaLogin @splatSaNameLogin
+            $splatRenameSa = @{
+                SqlInstance  = $renamedSaServer
+                Database     = "master"
+                Query        = $renameSaQuery
+                SqlParameter = @{
+                    NewName = $renamedSaName
+                }
+            }
+            Invoke-DbaQuery @splatRenameSa
+
+            # The server objects have not read their logins yet, so they read the new name of sa.
+            $saOwnerDatabases = @(
+                Get-DbaDatabase -SqlInstance $renamedSaServer -Database $saOwnerDb
+                Get-DbaDatabase -SqlInstance $plainSaServer -Database $saOwnerDb
+            )
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $saOwnerResults = Set-DbaDbOwner -InputObject $saOwnerDatabases
+            $saOwnerWarnings = $WarnVar
+            $renamedSaOwner = $renamedSaServer.Query($saOwnerQuery, "master").Owner
+            $plainSaOwner = $plainSaServer.Query($saOwnerQuery, "master").Owner
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            try {
+                # sa gets its name back first, whatever else fails.
+                $splatRestoreSa = @{
+                    SqlInstance  = $renamedSaServer
+                    Database     = "master"
+                    Query        = $renameSaQuery
+                    SqlParameter = @{
+                        NewName = $originalSaName
+                    }
+                }
+                Invoke-DbaQuery @splatRestoreSa
+            } finally {
+                # The databases first, because the login could own one.
+                $null = Remove-DbaDatabase -SqlInstance $renamedSaServer -Database $saOwnerDb
+                $null = Remove-DbaDatabase -SqlInstance $plainSaServer -Database $saOwnerDb
+                $null = $plainSaServer.Query("IF SUSER_ID(N'$renamedSaName') IS NOT NULL DROP LOGIN [$renamedSaName]", "master")
+                $null = $renamedSaServer, $plainSaServer | Disconnect-DbaInstance
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "runs on two servers whose sa has different names" {
+            # Otherwise the test below would pass without proving anything.
+            $renamedSaServer.Query($saNameQuery, "master").name | Should -BeExactly $renamedSaName
+            $plainSaName | Should -Not -Be $renamedSaName
+        }
+
+        It "gives the database of each server the sa of that server" {
+            $saOwnerWarnings | Should -BeNullOrEmpty
+            @($saOwnerResults).Count | Should -Be 2
+            $renamedSaOwner | Should -BeExactly $renamedSaName
+            $plainSaOwner | Should -BeExactly $plainSaName
+        }
+    }
 }

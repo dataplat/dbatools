@@ -130,8 +130,11 @@ function Set-DbaDbOwner {
             $instance = $server.Name
 
             # dynamic sa name for orgs who have changed their sa name
-            if (!$TargetLogin) {
-                $TargetLogin = ($server.logins | Where-Object { $_.id -eq 1 }).Name
+            # For every database from its own server, because the databases can come from servers whose sa has another name.
+            # -TargetLogin itself stays as it was given: a name set here was taken for the databases of every later server.
+            $ownerName = $TargetLogin
+            if (!$ownerName) {
+                $ownerName = ($server.logins | Where-Object { $_.id -eq 1 }).Name
             }
 
             # The login is looked up as the server compares the names. On a case sensitive server dbatoolsci_Ops and
@@ -145,27 +148,27 @@ function Set-DbaDbOwner {
             $splatTargetLogin = @{
                 Property = "Name"
                 Eq       = $true
-                Value    = $TargetLogin
+                Value    = $ownerName
                 Comparer = $loginComparer
             }
             $TargetLoginObject = $server.Logins | Compare-DbaCollationSensitiveObject @splatTargetLogin | Select-Object -Property Name, LoginType
 
             #Validate login
             if (-not $TargetLoginObject) {
-                Stop-Function -Message "$TargetLogin is not a valid login on $instance. Moving on." -Continue -EnableException $EnableException
+                Stop-Function -Message "$ownerName is not a valid login on $instance. Moving on." -Continue -EnableException $EnableException
             }
             # The name as the server spells it, which a server that ignores case also takes in another case.
             $targetLoginName = $TargetLoginObject.Name
 
             #Owner cannot be a group
             if ($TargetLoginObject.LoginType -eq 'WindowsGroup') {
-                Stop-Function -Message "$TargetLogin is a group, therefore can't be set as owner. Moving on." -Continue -EnableException $EnableException
+                Stop-Function -Message "$ownerName is a group, therefore can't be set as owner. Moving on." -Continue -EnableException $EnableException
             }
 
             $dbName = $db.name
-            if ($PSCmdlet.ShouldProcess($instance, "Setting database owner for $dbName to $TargetLogin")) {
+            if ($PSCmdlet.ShouldProcess($instance, "Setting database owner for $dbName to $ownerName")) {
                 try {
-                    Write-Message -Level Verbose -Message "Setting database owner for $dbName to $TargetLogin on $instance."
+                    Write-Message -Level Verbose -Message "Setting database owner for $dbName to $ownerName on $instance."
                     # Set database owner to $TargetLogin (default 'sa')
                     # Ownership validations checks
 
@@ -181,7 +184,7 @@ function Set-DbaDbOwner {
                     # and then failed in SetOwner, and a user named like the login can belong to another login, which was
                     # refused. dbo, ID 1, is the owner itself.
                     elseif ($db.Users | Where-Object { $PSItem.ID -ne 1 -and $loginComparer.Compare([string]$PSItem.Login, $targetLoginName) -eq 0 }) {
-                        Write-Message -Level Warning -Message "$dbName on $instance has $TargetLogin as a mapped user. Mapped users can not be database owners."
+                        Write-Message -Level Warning -Message "$dbName on $instance has $ownerName as a mapped user. Mapped users can not be database owners."
                     } else {
                         # Make sure the Owner property in the SMO is filled befor the change. See #8528 for details.
                         $null = $db.Owner
