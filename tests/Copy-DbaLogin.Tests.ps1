@@ -3663,13 +3663,28 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
-    Context "Nothing is exported for a login that does not exist" {
+    BeforeDiscovery {
+        # A login that does not exist, and the number 0, which -Login takes as an object that is false, while Get-DbaLogin
+        # filters by the name "0".
+        $missingLoginCases = @(
+            @{
+                CaseName     = "a login that does not exist"
+                MissingLogin = "dbatoolsci_missinglogin_$(Get-Random)"
+            },
+            @{
+                CaseName     = "the login 0, which does not exist"
+                MissingLogin = 0
+            }
+        )
+    }
+
+    Context "Nothing is exported for <CaseName>" -ForEach $missingLoginCases {
         BeforeAll {
             $missingFile = Join-Path -Path $TestConfig.Temp -ChildPath "dbatoolsci_missinglogin_$(Get-Random).sql"
             $splatMissingExport = @{
                 Source        = $TestConfig.InstanceCopy1
                 OutFile       = $missingFile
-                Login         = "dbatoolsci_missinglogin_$(Get-Random)"
+                Login         = $MissingLogin
                 WarningAction = "SilentlyContinue"
             }
             $missingExportResult = Copy-DbaLogin @splatMissingExport
@@ -3683,7 +3698,7 @@ Describe $CommandName -Tag IntegrationTests {
         It "Warns and does not write the other logins to the file" {
             $missingExportResult | Should -BeNullOrEmpty
             @($missingExportWarning).Count | Should -Be 1
-            "$missingExportWarning" | Should -BeLike "*not found on source instance*"
+            "$missingExportWarning" | Should -BeLike "*'$MissingLogin' not found on source instance*"
             Test-Path -Path $missingFile | Should -BeFalse
         }
     }

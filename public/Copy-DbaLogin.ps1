@@ -895,8 +895,11 @@ function Copy-DbaLogin {
         }
 
         # Warn if specific logins were requested but not found
-        if ($Login -and -not $InputObject) {
+        # By the presence of -Login, not by its value: a name such as the number 0 is false, but Get-DbaLogin filters by it.
+        if ((Test-Bound -ParameterName "Login") -and -not $InputObject) {
             foreach ($requestedLogin in $Login) {
+                # An empty name is no filter for Get-DbaLogin, so it cannot be missing.
+                if ([string]::IsNullOrEmpty([string]$requestedLogin)) { continue }
                 # Most names are given as the source spells them. Any other spelling is compared as the source compares it.
                 if ($requestedLogin -cin $loginsCollection.Name) { continue }
                 $foundLogin = $loginsCollection | Where-Object { $PSItem.Parent.GetStringComparer().Compare($PSItem.Name, [string]$requestedLogin) -eq 0 }
@@ -907,8 +910,9 @@ function Copy-DbaLogin {
         }
 
         if ($OutFile) {
-            # Export-DbaLogin takes an empty -Login for no filter and would write every other login to the file.
-            if ($Login -and -not $loginsCollection) { return }
+            # Export-DbaLogin takes an empty -Login for no filter and would write every other login to the file. Without
+            # -Login the collection holds every login of the source, so it is empty only when nothing that was asked for exists.
+            if (-not $loginsCollection) { return }
 
             $splatExportLogin = @{
                 SqlInstance     = $Source
