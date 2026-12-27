@@ -36,7 +36,7 @@ emit_stop_block "QUALITY GATE — PowerShell files changed this session. Perform
 ## 2. DBATOOLS PATTERNS
 - SMO first, T-SQL only for DMVs/stored procs/version-specific logic
 - Pipeline output emitted immediately — no ArrayList, no \$results = @()
-- No backticks (hook-enforced); splats for 3+ params with \$splat<Purpose> naming (Stop-Function and Add-Member stay one line)
+- No backticks (hook-enforced); splats for 3+ params with \$splat<Purpose> naming (Stop-Function, Write-Message, Write-ProgressHelper and Add-Member stay one line)
 - Hashtable = signs vertically aligned; double quotes throughout
 
 ## 3. NEW COMMAND (if you created a public/*.ps1)
