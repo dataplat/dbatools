@@ -391,21 +391,25 @@ WHERE s.name LIKE N'LOGSHIPLINK%' AND l.remote_name = $loginLiteral
             } finally {
                 # The login is a sysadmin, so it is removed in any case. SQL Server keeps the linked server to
                 # the monitor server, with an open connection of the login.
-                foreach ($monitorLink in $monitorServer.Query($linkQuery).name) {
-                    $splatRemoveLink = @{
-                        SqlInstance  = $TestConfig.InstanceHadr
-                        LinkedServer = $monitorLink
-                        Force        = $true
+                try {
+                    foreach ($monitorLink in $monitorServer.Query($linkQuery).name) {
+                        $splatRemoveLink = @{
+                            SqlInstance  = $TestConfig.InstanceHadr
+                            LinkedServer = $monitorLink
+                            Force        = $true
+                        }
+                        $null = Remove-DbaLinkedServer @splatRemoveLink
                     }
-                    $null = Remove-DbaLinkedServer @splatRemoveLink
+                } finally {
+                    # Also when a linked server could not be found or removed, which throws here.
+                    Remove-Item -Path $monitorPath -Recurse -Force -ErrorAction SilentlyContinue
+                    $splatRemoveLogin = @{
+                        SqlInstance = $TestConfig.InstanceHadr
+                        Login       = $monitorLogin
+                        Force       = $true
+                    }
+                    $null = Remove-DbaLogin @splatRemoveLogin
                 }
-                $splatRemoveLogin = @{
-                    SqlInstance = $TestConfig.InstanceHadr
-                    Login       = $monitorLogin
-                    Force       = $true
-                }
-                $null = Remove-DbaLogin @splatRemoveLogin
-                Remove-Item -Path $monitorPath -Recurse -Force -ErrorAction SilentlyContinue
             }
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
