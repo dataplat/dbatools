@@ -83,6 +83,25 @@ $databases = Get-DbaDatabase @splatUserDatabase
 
 **Names of new parameters.** Use the names Get-DbaDatabase uses: -ExcludeSystem and -ExcludeUser, not a ninth spelling. A -Pattern parameter is a regular expression, not SQL LIKE and not a wildcard.
 
+## How do I handle a filter that names nothing?
+
+**Rule.** A filter the caller gave limits the work, whatever its value. Tell "not given" from "given" with Test-Bound, not by the value. When a given filter names nothing, a command that changes something changes nothing and warns.
+
+```powershell
+begin {
+    if ((Test-Bound -ParameterName ServerRole) -and -not ($ServerRole | Where-Object { $PSItem })) {
+        Stop-Function -Message "-ServerRole names no server role, so no membership is changed"
+        return
+    }
+}
+process {
+    if (Test-FunctionInterrupt) { return }
+    # the work
+}
+```
+
+**Why.** `if ($ServerRole)` is false for `$null`, an empty string, an empty list and a list that holds only `$null`, and also for the number 0 in an `[object[]]` parameter. The Get commands read such a value as no filter, because every command passes its own -Login or -Database on, whether the user gave it or not: Get-DbaLogin, Get-DbaServerRole, Get-DbaAgentJob and Get-DbaDatabase then return every object. A variable that a lookup left empty is the usual way in. Add-DbaServerRoleMember and Remove-DbaServerRoleMember with an empty -ServerRole changed the membership of every server role, sysadmin included ([#10997](https://github.com/dataplat/dbatools/issues/10997)). Copy-DbaLogin -OutFile with -Login 0, or with a login that does not exist, wrote every other login with its password hash to the file ([#10994](https://github.com/dataplat/dbatools/issues/10994)). A first version of the Stop-DbaProcess fix killed every other user session for an empty -ExcludeSpid ([#10986](https://github.com/dataplat/dbatools/issues/10986)).
+
 ## How do I compare names?
 
 **Rule.** Compare names of SQL Server objects the way the server compares them: with the comparer of the server. Filter the enumerated collection, and skip the instance when there is no comparer.
