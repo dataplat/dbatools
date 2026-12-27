@@ -241,7 +241,14 @@ WHERE j.job_id = @jobId"
                 # On the same server the destination is the source job itself when the server takes both names for the same:
                 # always without -NewName, and for a -NewName in another case on a server that ignores case. -Force would then
                 # drop the source. A -NewName of another job, such as one in another case on a case sensitive server, is a copy.
-                if ($sourceserver.Name -eq $destServer.Name) {
+                # Name is the name the connection was opened with, so sql01 and tcp:sql01 are two names of one instance. The name the
+                # instance has for itself is the same for both, but two servers in separate networks can share that one. The
+                # job with the id of the source job tells them apart.
+                $isSameInstance = $sourceserver.Name -eq $destServer.Name
+                if (-not $isSameInstance -and $sourceserver.DomainInstanceName -eq $destServer.DomainInstanceName) {
+                    $isSameInstance = $destJobs.JobID -contains $jobId
+                }
+                if ($isSameInstance) {
                     $destJobNameComparer = $destServer.JobServer.GetStringComparer()
                     if ((Test-Bound -Not -ParameterName "NewName") -or $destJobNameComparer.Compare($destJobName, $jobName) -eq 0) {
                         Stop-Function -Message "Source and destination are the same server ($($destServer.Name)). Use -NewName to copy job [$jobName] with a different name on the same server." -Continue

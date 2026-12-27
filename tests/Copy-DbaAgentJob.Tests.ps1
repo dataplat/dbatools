@@ -520,6 +520,32 @@ WHERE a.name = '$testAlertName'
             (Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1 -Job $sourceNewNameJob).JobID | Should -Be $sourceJobId
         }
 
+        It "keeps the source job when the destination is another name of the same instance, <Description>" -ForEach @(
+            @{ Description = "without -NewName"; UseNewName = $false }
+            @{ Description = "with its own name as -NewName"; UseNewName = $true }
+        ) {
+            # The two connections have different names, so the names alone do not show that it is the same instance.
+            $sourceServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy1
+            $otherNameServer = Connect-DbaInstance -SqlInstance "tcp:$($TestConfig.InstanceCopy1)"
+            $otherNameServer.Name | Should -Not -Be $sourceServer.Name
+            $sourceJobId = (Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1 -Job $sourceNewNameJob).JobID
+            $splatOtherName = @{
+                Source        = $sourceServer
+                Destination   = $otherNameServer
+                Job           = $sourceNewNameJob
+                Force         = $true
+                WarningAction = "SilentlyContinue"
+            }
+            if ($UseNewName) {
+                $splatOtherName["NewName"] = $sourceNewNameJob
+            }
+            $result = Copy-DbaAgentJob @splatOtherName
+
+            $result | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*Source and destination are the same server*"
+            (Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1 -Job $sourceNewNameJob).JobID | Should -Be $sourceJobId
+        }
+
         It "copies job to different server with new name" {
             $splatDiffServer = @{
                 Source      = $TestConfig.InstanceCopy1
