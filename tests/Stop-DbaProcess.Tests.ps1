@@ -64,6 +64,28 @@ Describe $CommandName -Tag IntegrationTests {
     }
 
     Context "When sessions are protected with -ExcludeSpid" {
+        BeforeDiscovery {
+            # What a lookup of the sessions to protect gives when it found none. Each binds to [int[]] as no spid or as spid 0.
+            $emptyExcludeCases = @(
+                @{
+                    CaseName     = "empty"
+                    ExcludeValue = @()
+                },
+                @{
+                    CaseName     = "as an empty string"
+                    ExcludeValue = ""
+                },
+                @{
+                    CaseName     = "as an array holding `$null"
+                    ExcludeValue = @($null)
+                },
+                @{
+                    CaseName     = "as 0"
+                    ExcludeValue = 0
+                }
+            )
+        }
+
         BeforeAll {
             # The sessions of these tests. The connections are not pooled, so each keeps its session until the test closes it.
             $splatProtectedSession = @{
@@ -106,12 +128,12 @@ Describe $CommandName -Tag IntegrationTests {
             }
         }
 
-        It "kills no session for an empty -ExcludeSpid without another filter" {
+        It "kills no session for -ExcludeSpid <CaseName> without another filter" -ForEach $emptyExcludeCases {
             # With -WhatIf, because a regression would kill every user session of the instance, the sessions of this test
             # run included. -WhatIf keeps it to the message, and the missing warning fails the test.
             $splatEmptyExclude = @{
                 SqlInstance   = $TestConfig.InstanceSingle
-                ExcludeSpid   = @()
+                ExcludeSpid   = $ExcludeValue
                 WhatIf        = $true
                 WarningAction = "SilentlyContinue"
             }

@@ -38,7 +38,7 @@ function Stop-DbaProcess {
 
     .PARAMETER ExcludeSpid
         Protects specific session IDs from termination even if they match other filter criteria. Use this to preserve important connections like monitoring tools or critical application sessions when killing processes by login, hostname, or database. This exclusion is applied last, overriding all other matching filters, and it also protects the sessions passed through the pipeline.
-        Given without another filter, every other user session is killed, as without any filter. Given empty and without another filter, no session is killed.
+        Given without another filter, every other user session is killed, as without any filter. Given without another filter and without a session ID above 0 - empty, an empty string or 0 - no session is killed.
 
     .PARAMETER InputObject
         Accepts process objects from Get-DbaProcess through the pipeline. Use this approach to first identify and review problematic sessions before terminating them, providing better control and verification of which processes will be killed.
@@ -143,8 +143,9 @@ function Stop-DbaProcess {
         if (-not $InputObject) {
             # -ExcludeSpid alone kills every other user session. Empty, as from a lookup of the sessions to protect that found
             # none, it would kill every user session.
-            $excludesNoSession = $null -eq $ExcludeSpid -or $ExcludeSpid.Count -eq 0
-            if ((Test-Bound -ParameterName "ExcludeSpid") -and $excludesNoSession -and (Test-Bound -Not -ParameterName "Spid", "Login", "Hostname", "Program", "Database")) {
+            # An empty string, $null in an array and 0 all bind to [int[]] as spid 0, which names no session either.
+            $protectedSpids = @($ExcludeSpid | Where-Object { $PSItem -gt 0 })
+            if ((Test-Bound -ParameterName "ExcludeSpid") -and $protectedSpids.Count -eq 0 -and (Test-Bound -Not -ParameterName "Spid", "Login", "Hostname", "Program", "Database")) {
                 Stop-Function -Message "-ExcludeSpid names no session, and without another filter every user session would be killed, so no session is killed." -Target $SqlInstance
                 return
             }
