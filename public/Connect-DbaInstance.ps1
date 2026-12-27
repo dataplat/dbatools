@@ -797,7 +797,18 @@ function Connect-DbaInstance {
                         }
                         Write-Message -Level Debug -Message "ConnectionContext.CurrentDatabase was [$inputObjectCurrentDatabase]"
                     }
-                    if ($inputObjectCurrentDatabase -ne $Database) {
+                    # On a case sensitive server appdb and AppDb are two databases, and -ne took them for one: a
+                    # server object of the caller on appdb was returned unchanged for -Database AppDb. The comparer
+                    # of the server compares the names as the server does, and on any other server a name in
+                    # another case still finds the connection of the caller. Without that comparer only the same
+                    # spelling is surely the same database, and a copy on the database asked for is right anyway.
+                    try {
+                        $databaseNameComparer = $inputObject.GetStringComparer()
+                    } catch {
+                        Write-Message -Level Debug -Message "The server gave no string comparer, so the database names are compared exactly: $PSItem"
+                        $databaseNameComparer = [System.StringComparer]::Ordinal
+                    }
+                    if ($databaseNameComparer.Compare($inputObjectCurrentDatabase, $Database) -ne 0) {
                         Write-Message -Level Verbose -Message "Database [$Database] provided. Does not match ConnectionContext.CurrentDatabase [$inputObjectCurrentDatabase], copying ConnectionContext and setting the CurrentDatabase"
                         $copyContext = $true
                         if ($inputObject.ConnectionContext.ConnectAsUserName -ne '') {
@@ -1033,7 +1044,7 @@ function Connect-DbaInstance {
                         }
                         $server = New-Object -TypeName Microsoft.SqlServer.Management.Smo.Server -ArgumentList $connContext
                         $connContextTransferred = $true
-                        if ($Database -and $server.ConnectionContext.CurrentDatabase -ne $Database) {
+                        if ($Database -and $databaseNameComparer.Compare($server.ConnectionContext.CurrentDatabase, $Database) -ne 0) {
                             Write-Message -Level Warning -Message "Changing connection context to database $Database was not successful. Current database is $($server.ConnectionContext.CurrentDatabase). Please open an issue on https://github.com/dataplat/dbatools/issues."
                         }
                     } finally {
@@ -1050,6 +1061,11 @@ function Connect-DbaInstance {
                     }
                 } else {
                     $server = $inputObject
+                    if ($server.ConnectionContext.SqlConnectionObject.SspiContextProvider) {
+                        # A server with the provider is kept out of the connection cache, also when it is used again. A
+                        # non-pooled one is appended there, so every query on a piped database added it once more.
+                        $usesCredentialSspiProvider = $true
+                    }
                 }
             } elseif ($inputObjectType -eq 'SqlConnection') {
                 $server = New-Object -TypeName Microsoft.SqlServer.Management.Smo.Server -ArgumentList $inputObject
