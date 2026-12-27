@@ -53,6 +53,7 @@ process {
             EnableException = $EnableException
         }
         $InputObject += Get-DbaDatabase @splatGetDatabase
+        $SqlInstance = $null
     }
     foreach ($db in $InputObject) {
         # the work, one object at a time
@@ -60,7 +61,7 @@ process {
 }
 ```
 
-**Why.** `+=` keeps what came through the pipeline; `=` drops it silently when both are given. The guard sits in process, because piped input is not bound yet in begin. Without a guard, a call with neither returns nothing and says nothing.
+**Why.** `+=` keeps what came through the pipeline; `=` drops it silently when both are given. The guard sits in process, because piped input is not bound yet in begin. Without a guard, a call with neither returns nothing and says nothing. Process runs once per piped object, but PowerShell sets a -SqlInstance given by name only once, so the `$null` after the lookup keeps it to one lookup per call. Without it, two piped databases would have the databases of -SqlInstance processed twice.
 
 **EnableException.** The fold-in passes the caller's choice on and does not force it. Get-DbaDatabase gets the whole -SqlInstance list and handles each instance itself: without -EnableException it warns about an unreachable instance and goes on with the next one, with it it throws at the first failure, just as the command's own Stop-Function would. Forced to `$true`, the first unreachable instance would end Get-DbaDatabase and lose the databases of every following instance, and a catch in process has no loop to continue with (see [How do I report an error and stop?](#how-do-i-report-an-error-and-stop)).
 
@@ -262,22 +263,26 @@ Select-DefaultView -InputObject $job -Property ComputerName, InstanceName, SqlIn
 function Remove-DbaExample {
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = "High")]
     param (
-        [DbaInstanceParameter[]]$SqlInstance,
-        [PSCredential]$SqlCredential,
-        [string[]]$Job,
+        [Parameter(Mandatory, ValueFromPipeline)]
+        [Microsoft.SqlServer.Management.Smo.Agent.Job[]]$InputObject,
         [switch]$EnableException
     )
     process {
-        foreach ($agentJob in $jobs) {
+        foreach ($agentJob in $InputObject) {
+            $server = $agentJob.Parent.Parent
             if ($Pscmdlet.ShouldProcess($server.Name, "Dropping job $($agentJob.Name)")) {
-                $agentJob.Drop()
+                try {
+                    $agentJob.Drop()
+                } catch {
+                    Stop-Function -Message "Failed to drop job $($agentJob.Name) on $($server.Name)" -ErrorRecord $_ -Target $agentJob -Continue
+                }
             }
         }
     }
 }
 ```
 
-**Why.** A user tries -WhatIf before a change on production. A command that ignores it acts for real. And under -WhatIf, a housekeeping disconnect without `-WhatIf:$false` is skipped, so the connection leaks.
+**Why.** A user tries -WhatIf before a change on production. A command that ignores it acts for real. The prompt names the server of the object itself, so it cannot name another server than the one that is changed. And under -WhatIf, a housekeeping disconnect without `-WhatIf:$false` is skipped, so the connection leaks.
 
 **Invoke-DbaQuery.** It is the exception and has no -WhatIf. A command that changes something through Invoke-DbaQuery asks before the call.
 
@@ -341,7 +346,7 @@ It "Returns one row for the database and does not warn" {
 - **No warnings.** `$WarnVar` holds every warning of a dbatools command; assert it is empty, or that it holds the expected one.
 - **Count the output itself.** `@($results).Count` also counts a null that leaked into the output.
 - **Leave the instance as you found it.** Clean up in AfterAll, and restore machine state in a finally inside the It when AfterAll cannot.
-- **Both editions.** CI runs Pester on Windows PowerShell 5.1 only, so a run on PowerShell 7 is the author's job. The same holds for case sensitive instances and Azure SQL Database: name the lab run in the pull request.
+- **Both editions.** The main CI suite on Windows runs Pester on Windows PowerShell 5.1. Only a few tests run on PowerShell 7 in CI, so for any other test that run is the author's job. The same holds for case sensitive instances and Azure SQL Database: name the lab run in the pull request.
 
 **Why.** Tests that cannot fail are worse than none: the help tests ran 0 assertions over 720 commands until [#10519](https://github.com/dataplat/dbatools/issues/10519), and mocks hid a real bug until [#10455](https://github.com/dataplat/dbatools/issues/10455).
 
