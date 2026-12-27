@@ -563,17 +563,23 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
-            # A staging file takes 64 MB. Each of the two batches is about 40 MB of comment lines and one row, so the second
-            # one does not fit into the room that the first one leaves.
-            $largeCount = 2
+            # A staging file takes 64 MB. The first 60 batches are a little more than 1 MB of comment lines and one row each,
+            # which leaves less than 4 MB of the first staging file. The last batch has about 4 MB and does not fit into that
+            # room. Small batches, because sqlcmd takes minutes for a single batch of tens of MB.
+            $largeCount = 61
             $largeTable = "dbatoolsci_replay_large_$(Get-Random)"
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "CREATE TABLE dbo.$largeTable (Id int IDENTITY(1, 1) NOT NULL, Batch int NOT NULL);"
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
 
-            $largePadding = ("-- $("x" * 1000)`r`n") * 40000
+            $largeLine = "-- $("x" * 1000)`r`n"
             $largeSource = {
                 foreach ($batchNumber in 1..$largeCount) {
+                    if ($batchNumber -lt $largeCount) {
+                        $largePadding = $largeLine * 1050
+                    } else {
+                        $largePadding = $largeLine * 4000
+                    }
                     [PSCustomObject]@{
                         Name       = "sql_batch_completed"
                         batch_text = "$($largePadding)INSERT INTO tempdb.dbo.$largeTable (Batch) VALUES ($batchNumber);"
