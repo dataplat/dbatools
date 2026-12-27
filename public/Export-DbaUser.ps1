@@ -67,6 +67,8 @@ function Export-DbaUser {
     .PARAMETER Template
         Replaces actual usernames and login names with placeholders {templateUser} and {templateLogin} in the generated script.
         Use this when creating reusable deployment scripts that can be parameterized for different environments or applications.
+        Only the names of the user and of its login are replaced. A role or a schema keeps its name, also when it has the name of the user or of the login.
+        The placeholders stand between brackets, as in [{templateUser}], or in string literals, as in N'{templateUser}'. When you fill them in, double a ] of the name between brackets and a ' of the name in string literals.
 
     .PARAMETER WhatIf
         Shows what would happen if the command were to run. No actions are actually performed.
@@ -396,16 +398,21 @@ function Export-DbaUser {
                             }
                             $permissionScript = $dbUserPermissionScript.ToString()
                             if ($Template) {
-                                # SMO doubles a ] between brackets and a ' in a string literal, so the names are looked for in that form.
-                                $escapedUsername = [regex]::Escape($dbuser.Name.Replace("]", "]]"))
-                                $permissionScript = $permissionScript -replace "\`[$escapedUsername\`]", '[{templateUser}]'
-                                $escapedUsername = [regex]::Escape($dbuser.Name.Replace("'", "''"))
-                                $permissionScript = $permissionScript -replace "'$escapedUsername'", "'{templateUser}'"
+                                # Only where SMO writes the name of the user or of its login: a role or a schema can have the same name,
+                                # and the login can have the name of the user. SMO doubles a ] between brackets and a ' in a string literal.
+                                $userIdentifier = "[" + $dbuser.Name.Replace("]", "]]") + "]"
+                                $userLiteral = "N'" + $dbuser.Name.Replace("'", "''") + "'"
+                                foreach ($userPrefix in "CREATE USER ", "DROP USER ", "DROP USER IF EXISTS ", "ADD MEMBER ") {
+                                    $permissionScript = $permissionScript.Replace($userPrefix + $userIdentifier, $userPrefix + "[{templateUser}]")
+                                }
+                                foreach ($userPrefix in "WHERE name = ", "@membername = ", "@name_in_db = ", "sp_revokedbaccess ") {
+                                    $permissionScript = $permissionScript.Replace($userPrefix + $userLiteral, $userPrefix + "N'{templateUser}'")
+                                }
                                 if ($dbuser.Login) {
-                                    $escapedLogin = [regex]::Escape($dbuser.Login.Replace("]", "]]"))
-                                    $permissionScript = $permissionScript -replace "\`[$escapedLogin\`]", '[{templateLogin}]'
-                                    $escapedLogin = [regex]::Escape($dbuser.Login.Replace("'", "''"))
-                                    $permissionScript = $permissionScript -replace "'$escapedLogin'", "'{templateLogin}'"
+                                    $loginIdentifier = "[" + $dbuser.Login.Replace("]", "]]") + "]"
+                                    $loginLiteral = "N'" + $dbuser.Login.Replace("'", "''") + "'"
+                                    $permissionScript = $permissionScript.Replace("FOR LOGIN " + $loginIdentifier, "FOR LOGIN [{templateLogin}]")
+                                    $permissionScript = $permissionScript.Replace("@loginame = " + $loginLiteral, "@loginame = N'{templateLogin}'")
                                 }
 
                             }

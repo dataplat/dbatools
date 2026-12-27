@@ -547,7 +547,11 @@ function Update-SqlPermission {
                     $scriptOptions.IncludeDatabaseContext = $false
                     $scriptOptions.IncludeIfNotExists = $true
                     $userScript = Export-DbaUser -SqlInstance $SourceServer -Database $dbName -User $dbUsername -Passthru -Template -ScriptingOptionsObject $scriptOptions -EnableException:$EnableException
-                    $userScript = $userScript.Replace('{templateUser}', $newDbUsername)
+                    # The placeholders stand between brackets and in string literals, so each name is quoted for both.
+                    $userScript = $userScript.Replace("[{templateUser}]", "[" + $newDbUsername.Replace("]", "]]") + "]")
+                    $userScript = $userScript.Replace("'{templateUser}'", "'" + $newDbUsername.Replace("'", "''") + "'")
+                    $userScript = $userScript.Replace("[{templateLogin}]", "[" + $newLoginName.Replace("]", "]]") + "]")
+                    $userScript = $userScript.Replace("'{templateLogin}'", "'" + $newLoginName.Replace("'", "''") + "'")
                     # See the comment above: the Invoke script method puts the database back afterwards.
                     $destDb.Invoke($userScript)
                 }

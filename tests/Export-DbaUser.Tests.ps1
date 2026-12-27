@@ -522,4 +522,139 @@ WHERE dp.name = @userName
             $databaseCheck.SelectGrantor | Should -Be $quoteGrantor
         }
     }
+
+    Context "Templates replayed for another user and login" {
+        BeforeDiscovery {
+            # SQL Server 2008 has no ALTER ROLE ... ADD MEMBER, so that template adds the user to the role with sp_addrolemember.
+            $templateVersionCases = @(
+                @{ DestinationVersion = "SQLServer2022" },
+                @{ DestinationVersion = "SQLServer2008/2008R2" }
+            )
+        }
+
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Only the names of the user and of its login may become placeholders. The first user has the name of its
+            # login. The login of the second user has the name of a database role, of which both users are members.
+            # The template of each user is filled in with new names that need quoting between brackets and in string
+            # literals, and the filled in script has to create a user of the new login with the roles and permissions.
+            $templateRandom = Get-Random
+            $templateDb = "dbatoolsci_template_$templateRandom"
+            $sameNameLogin = "dbatoolsci_tpl_a'b]$templateRandom"
+            $roleNameLogin = "dbatoolsci_tpl_ops'east]$templateRandom"
+            $roleNameLoginUser = "dbatoolsci_tpl_alice_$templateRandom"
+            $templateTable = "dbatoolsci_tpl_table"
+            $templateCases = @(
+                @{
+                    User     = $sameNameLogin
+                    NewUser  = "dbatoolsci_tpl_new'user]1_$templateRandom"
+                    NewLogin = "dbatoolsci_tpl_new'login]1_$templateRandom"
+                },
+                @{
+                    User     = $roleNameLoginUser
+                    NewUser  = "dbatoolsci_tpl_new'user]2_$templateRandom"
+                    NewLogin = "dbatoolsci_tpl_new'login]2_$templateRandom"
+                }
+            )
+            $templateLogins = @($sameNameLogin, $roleNameLogin) + @($templateCases | ForEach-Object { $PSItem.NewLogin })
+
+            foreach ($templateLogin in $templateLogins) {
+                $templateLoginIdentifier = "[" + $templateLogin.Replace("]", "]]") + "]"
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "CREATE LOGIN $templateLoginIdentifier WITH PASSWORD = N'GoodPass1234!';"
+            }
+
+            $sameNameIdentifier = "[" + $sameNameLogin.Replace("]", "]]") + "]"
+            $roleNameIdentifier = "[" + $roleNameLogin.Replace("]", "]]") + "]"
+            $templateSetupQuery = @"
+CREATE USER $sameNameIdentifier FOR LOGIN $sameNameIdentifier;
+CREATE USER [$roleNameLoginUser] FOR LOGIN $roleNameIdentifier;
+CREATE ROLE $roleNameIdentifier;
+ALTER ROLE $roleNameIdentifier ADD MEMBER $sameNameIdentifier;
+ALTER ROLE $roleNameIdentifier ADD MEMBER [$roleNameLoginUser];
+CREATE TABLE dbo.$templateTable (C1 INT);
+GRANT SELECT ON OBJECT::dbo.$templateTable TO $sameNameIdentifier;
+GRANT SELECT ON OBJECT::dbo.$templateTable TO [$roleNameLoginUser];
+"@
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "CREATE DATABASE [$templateDb];"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $templateDb -Query $templateSetupQuery
+
+            $templateCheckQuery = @"
+SELECT CASE WHEN dp.sid = SUSER_SID(@loginName) THEN 1 ELSE 0 END AS IsUserOfLogin,
+       (SELECT COUNT(*) FROM sys.database_role_members AS rm WHERE rm.member_principal_id = dp.principal_id AND rm.role_principal_id = DATABASE_PRINCIPAL_ID(@roleName)) AS RoleMembershipCount,
+       (SELECT COUNT(*) FROM sys.database_permissions AS p WHERE p.grantee_principal_id = dp.principal_id AND p.state = 'G' AND p.class = 1 AND p.permission_name = 'SELECT' AND p.major_id = OBJECT_ID(@tableName)) AS SelectCount,
+       (SELECT COUNT(*) FROM sys.database_principals AS r WHERE r.name IN (@roleName, @loginName) AND r.type = 'R') AS RoleCount
+FROM sys.database_principals AS dp
+WHERE dp.name = @userName
+"@
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $templateDb
+            $templateCleanupQuery = "DECLARE @dropLogin nvarchar(max) = N'DROP LOGIN ' + QUOTENAME(@loginName); IF SUSER_ID(@loginName) IS NOT NULL EXEC (@dropLogin);"
+            foreach ($templateLogin in $templateLogins) {
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query $templateCleanupQuery -SqlParameter @{ loginName = $templateLogin }
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Puts the placeholders only in place of the user and its login" {
+            $sameNameTemplate = Export-DbaUser -SqlInstance $TestConfig.InstanceSingle -Database $templateDb -User $sameNameLogin -Template -Passthru
+            $sameNameTemplate | Should -Match ([regex]::Escape("IF NOT EXISTS (SELECT * FROM sys.database_principals WHERE name = N'{templateUser}')"))
+            $sameNameTemplate | Should -Match ([regex]::Escape("CREATE USER [{templateUser}] FOR LOGIN [{templateLogin}]"))
+            $sameNameTemplate | Should -Match ([regex]::Escape("ALTER ROLE $roleNameIdentifier ADD MEMBER [{templateUser}]"))
+
+            $roleNameTemplate = Export-DbaUser -SqlInstance $TestConfig.InstanceSingle -Database $templateDb -User $roleNameLoginUser -Template -Passthru
+            $roleNameTemplate | Should -Match ([regex]::Escape("CREATE ROLE $roleNameIdentifier"))
+            $roleNameTemplate | Should -Match ([regex]::Escape("CREATE USER [{templateUser}] FOR LOGIN [{templateLogin}]"))
+            $roleNameTemplate | Should -Match ([regex]::Escape("ALTER ROLE $roleNameIdentifier ADD MEMBER [{templateUser}]"))
+        }
+
+        It "Creates a user of the new login with the roles and permissions from the template filled in for <DestinationVersion>" -ForEach $templateVersionCases {
+            foreach ($templateCase in $templateCases) {
+                $splatTemplate = @{
+                    SqlInstance        = $TestConfig.InstanceSingle
+                    Database           = $templateDb
+                    User               = $templateCase.User
+                    DestinationVersion = $DestinationVersion
+                    Template           = $true
+                    Passthru           = $true
+                }
+                $templateScript = Export-DbaUser @splatTemplate
+                $filledScript = $templateScript.Replace("[{templateUser}]", "[" + $templateCase.NewUser.Replace("]", "]]") + "]")
+                $filledScript = $filledScript.Replace("'{templateUser}'", "'" + $templateCase.NewUser.Replace("'", "''") + "'")
+                $filledScript = $filledScript.Replace("[{templateLogin}]", "[" + $templateCase.NewLogin.Replace("]", "]]") + "]")
+                $filledScript = $filledScript.Replace("'{templateLogin}'", "'" + $templateCase.NewLogin.Replace("'", "''") + "'")
+                $filledScript | Should -Not -Match "\{template"
+
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query $filledScript -EnableException
+
+                $splatTemplateCheck = @{
+                    SqlInstance  = $TestConfig.InstanceSingle
+                    Database     = $templateDb
+                    Query        = $templateCheckQuery
+                    SqlParameter = @{
+                        userName  = $templateCase.NewUser
+                        loginName = $templateCase.NewLogin
+                        roleName  = $roleNameLogin
+                        tableName = "dbo.$templateTable"
+                    }
+                }
+                $templateCheck = Invoke-DbaQuery @splatTemplateCheck
+                @($templateCheck).Count | Should -Be 1
+                $templateCheck.IsUserOfLogin | Should -Be 1
+                $templateCheck.RoleMembershipCount | Should -Be 1
+                $templateCheck.SelectCount | Should -Be 1
+                $templateCheck.RoleCount | Should -Be 1
+
+                $newUserIdentifier = "[" + $templateCase.NewUser.Replace("]", "]]") + "]"
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $templateDb -Query "DROP USER $newUserIdentifier;" -EnableException
+            }
+        }
+    }
 }
