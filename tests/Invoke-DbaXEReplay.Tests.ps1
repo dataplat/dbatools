@@ -559,6 +559,63 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
         }
     }
 
+    Context "When a statement is larger than the room left in a staging file" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A staging file takes 64 MB. Each of the two batches is about 40 MB of comment lines and one row, so the second
+            # one does not fit into the room that the first one leaves.
+            $largeCount = 2
+            $largeTable = "dbatoolsci_replay_large_$(Get-Random)"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "CREATE TABLE dbo.$largeTable (Id int IDENTITY(1, 1) NOT NULL, Batch int NOT NULL);"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $largePadding = ("-- $("x" * 1000)`r`n") * 40000
+            $largeSource = {
+                foreach ($batchNumber in 1..$largeCount) {
+                    [PSCustomObject]@{
+                        Name       = "sql_batch_completed"
+                        batch_text = "$($largePadding)INSERT INTO tempdb.dbo.$largeTable (Batch) VALUES ($batchNumber);"
+                    }
+                }
+            }
+            $null = & $largeSource | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle
+            $largeWarnings = $WarnVar
+            $largeMessage = (Get-DbatoolsLog | Where-Object { $PSItem.FunctionName -eq $CommandName -and "$($PSItem.Message)" -like "Writing the replay file*" } | Select-Object -Last 1).Message
+            $splatLargeRows = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = "tempdb"
+                Query           = "SELECT Batch FROM dbo.$largeTable ORDER BY Id"
+                EnableException = $true
+            }
+            $largeRows = (Invoke-DbaQuery @splatLargeRows).Batch
+            $largeFilesLeft = @(Get-ChildItem -Path ([System.IO.Path]::GetTempPath()) -Filter "dbatools-replay-*" | Where-Object { Test-OwnReplayFile -Path $PSItem.FullName -Name $largeTable })
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "IF OBJECT_ID(N'dbo.$largeTable') IS NOT NULL DROP TABLE dbo.$largeTable;"
+            if ($largeFilesLeft) {
+                Remove-Item -Path $largeFilesLeft.FullName -ErrorAction SilentlyContinue
+            }
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "splits it across two staging files" {
+            $largeMessage | Should -BeLike "* from 2 staging file(s)"
+        }
+
+        It "replays every statement once and in order" {
+            $largeWarnings | Should -BeNullOrEmpty
+            $largeRows | Should -Be (1..$largeCount)
+        }
+
+        It "leaves no file with the statements" {
+            $largeFilesLeft | Should -BeNullOrEmpty
+        }
+    }
+
     Context "Reporting a replay that sqlcmd cannot run" {
         BeforeAll {
             # Connect-DbaInstance does not open the database, sqlcmd does, so a database that does not exist lets the

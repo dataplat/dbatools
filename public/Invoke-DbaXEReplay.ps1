@@ -10,6 +10,8 @@ function Invoke-DbaXEReplay {
 
         While the events arrive, the queries are staged in the temp folder in files that lose their name as soon as they are created, so nobody else can open them, and nothing is left behind when the command that sends the events fails. When the last event has arrived, they are moved into the SQL file for sqlcmd, which is removed after the replay, also when the replay fails. A query that cannot be staged stops the command before anything is replayed.
 
+        The temp folder needs the space of the replay and of one staging file of 64 MB. Every staging file stays open until the replay, so on a system that allows a process 1024 open files, as Linux and macOS often do, a capture of about 64 GB reaches that limit.
+
         By default, it processes sql_batch_completed and rpc_completed events, but you can filter to specific event types. The replay maintains the original SQL structure while allowing you to redirect the workload to different databases or instances as needed.
 
     .PARAMETER SqlInstance
@@ -221,15 +223,22 @@ function Invoke-DbaXEReplay {
                 return
             }
 
-            if (-not $stagingStream -or $stagingStream.Position -ge $stagingFileSize) {
-                if ($stagingStream) {
-                    $stagingStream.Flush()
-                }
-                $stagingStream = New-StagingStream
-                $stagingStreams.Enqueue($stagingStream)
-            }
+            # The bytes are split where a staging file is full, so that no staging file grows beyond its size, also for a
+            # statement that is larger than the room that is left. The end block puts them together again in the same order.
             $statementBytes = $fileEncoding.GetBytes("$statementText`r`nGO`r`n")
-            $stagingStream.Write($statementBytes, 0, $statementBytes.Length)
+            $statementOffset = 0
+            while ($statementOffset -lt $statementBytes.Length) {
+                if (-not $stagingStream -or $stagingStream.Position -ge $stagingFileSize) {
+                    if ($stagingStream) {
+                        $stagingStream.Flush()
+                    }
+                    $stagingStream = New-StagingStream
+                    $stagingStreams.Enqueue($stagingStream)
+                }
+                $chunkLength = [int][Math]::Min($stagingFileSize - $stagingStream.Position, $statementBytes.Length - $statementOffset)
+                $stagingStream.Write($statementBytes, $statementOffset, $chunkLength)
+                $statementOffset += $chunkLength
+            }
         } catch {
             # Closed here, because the end block does not run when Stop-Function throws under -EnableException. The target is
             # only the name of the event: dbatools keeps it in its error log, where the statement does not belong.
