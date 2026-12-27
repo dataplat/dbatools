@@ -238,8 +238,14 @@ WHERE j.job_id = @jobId"
                 $skipCreate = $false
                 $destJobName = if (Test-Bound "NewName") { $NewName } else { $jobName }
 
-                if ($sourceserver.Name -eq $destServer.Name -and $destJobName -eq $jobName) {
-                    Stop-Function -Message "Source and destination are the same server ($($destServer.Name)). Use -NewName to copy job [$jobName] with a different name on the same server." -Continue
+                # On the same server the destination is the source job itself when the server takes both names for the same:
+                # always without -NewName, and for a -NewName in another case on a server that ignores case. -Force would then
+                # drop the source. A -NewName of another job, such as one in another case on a case sensitive server, is a copy.
+                if ($sourceserver.Name -eq $destServer.Name) {
+                    $destJobNameComparer = $destServer.JobServer.GetStringComparer()
+                    if ((Test-Bound -Not -ParameterName "NewName") -or $destJobNameComparer.Compare($destJobName, $jobName) -eq 0) {
+                        Stop-Function -Message "Source and destination are the same server ($($destServer.Name)). Use -NewName to copy job [$jobName] with a different name on the same server." -Continue
+                    }
                 }
 
                 $copyJobStatus = [PSCustomObject]@{

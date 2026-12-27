@@ -502,6 +502,24 @@ WHERE a.name = '$testAlertName'
             (Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1 -Job $sourceNewNameJob).JobID | Should -Be $sourceJobId
         }
 
+        It "keeps the source job when -NewName is its own name in another case on the same server" {
+            # The instance ignores case, so the new name is the name of the source job, and -Force would drop it.
+            $sourceJobId = (Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1 -Job $sourceNewNameJob).JobID
+            $splatOtherCase = @{
+                Source        = $TestConfig.InstanceCopy1
+                Destination   = $TestConfig.InstanceCopy1
+                Job           = $sourceNewNameJob
+                NewName       = $sourceNewNameJob.ToUpper()
+                Force         = $true
+                WarningAction = "SilentlyContinue"
+            }
+            $result = Copy-DbaAgentJob @splatOtherCase
+
+            $result | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*Source and destination are the same server*"
+            (Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1 -Job $sourceNewNameJob).JobID | Should -Be $sourceJobId
+        }
+
         It "copies job to different server with new name" {
             $splatDiffServer = @{
                 Source      = $TestConfig.InstanceCopy1
@@ -515,6 +533,95 @@ WHERE a.name = '$testAlertName'
             $result.Status | Should -Be "Successful"
             $renamedJob = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job "dbatoolsci_newname_renamed"
             $renamedJob | Should -Not -BeNullOrEmpty
+        }
+    }
+
+    BeforeDiscovery {
+        # Two jobs whose names differ only in case exist on a case sensitive instance only. No CI environment has one, so
+        # InstanceCaseSensitive comes from a lab configuration, as for the tests of Copy-DbaLogin, and these tests skip
+        # themselves everywhere else. The value decides a Skip, so it has to exist at discovery time.
+        $hasCaseSensitive = -not [string]::IsNullOrWhiteSpace($TestConfig.InstanceCaseSensitive)
+    }
+
+    Context "When -NewName is another job in another case on a case sensitive instance" -Skip:(-not $hasCaseSensitive) {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $caseSourceName = "dbatoolsci_CaseJob_$(Get-Random)"
+            $caseTargetName = $caseSourceName.ToLower()
+            # The jobs are created with T-SQL, because New-DbaAgentJob and New-DbaAgentJobStep compare job names without case.
+            $newCaseJobQuery = @"
+DECLARE @job_id uniqueidentifier;
+EXEC dbo.sp_add_job @job_name = @jobName, @job_id = @job_id OUTPUT;
+EXEC dbo.sp_add_jobstep @job_id = @job_id, @step_name = N'step1', @subsystem = N'TSQL', @command = @stepCommand;
+EXEC dbo.sp_add_jobserver @job_id = @job_id;
+"@
+            $caseJobs = @(
+                @{
+                    jobName     = $caseSourceName
+                    stepCommand = "SELECT 1 AS source_step"
+                },
+                @{
+                    jobName     = $caseTargetName
+                    stepCommand = "SELECT 1 AS target_step"
+                }
+            )
+            foreach ($caseJob in $caseJobs) {
+                $splatNewCaseJob = @{
+                    SqlInstance  = $TestConfig.InstanceCaseSensitive
+                    Database     = "msdb"
+                    Query        = $newCaseJobQuery
+                    SqlParameter = $caseJob
+                }
+                Invoke-DbaQuery @splatNewCaseJob
+            }
+            $caseJobStepQuery = "SELECT j.name AS JobName, j.job_id AS JobId, s.command AS StepCommand FROM dbo.sysjobs AS j INNER JOIN dbo.sysjobsteps AS s ON s.job_id = j.job_id WHERE j.name IN (@sourceName, @targetName)"
+            $caseJobNames = @{
+                sourceName = $caseSourceName
+                targetName = $caseTargetName
+            }
+
+            # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $splatRemoveCaseJobs = @{
+                SqlInstance  = $TestConfig.InstanceCaseSensitive
+                Database     = "msdb"
+                Query        = "DECLARE @job_id uniqueidentifier; WHILE 1 = 1 BEGIN SELECT TOP (1) @job_id = job_id FROM dbo.sysjobs WHERE name IN (@sourceName, @targetName); IF @@ROWCOUNT = 0 BREAK; EXEC dbo.sp_delete_job @job_id = @job_id; END"
+                SqlParameter = $caseJobNames
+            }
+            Invoke-DbaQuery @splatRemoveCaseJobs
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "copies the source over the job of the new name and leaves the source as it is" {
+            $caseServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCaseSensitive
+            $sourceJob = $caseServer.JobServer.Jobs[$caseSourceName]
+            $sourceJobId = $sourceJob.JobID
+            $splatCaseCopy = @{
+                InputObject = $sourceJob
+                Destination = $TestConfig.InstanceCaseSensitive
+                NewName     = $caseTargetName
+                Force       = $true
+            }
+            $result = Copy-DbaAgentJob @splatCaseCopy
+
+            $WarnVar | Should -BeNullOrEmpty
+            $result.Name | Should -BeExactly $caseTargetName
+            $result.Status | Should -Be "Successful"
+            $caseJobSteps = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCaseSensitive -Database msdb -Query $caseJobStepQuery -SqlParameter $caseJobNames
+            @($caseJobSteps).Count | Should -Be 2
+            $sourceStep = $caseJobSteps | Where-Object { $PSItem.JobName -ceq $caseSourceName }
+            $sourceStep.JobId | Should -Be $sourceJobId
+            $sourceStep.StepCommand | Should -Be "SELECT 1 AS source_step"
+            ($caseJobSteps | Where-Object { $PSItem.JobName -ceq $caseTargetName }).StepCommand | Should -Be "SELECT 1 AS source_step"
         }
     }
 
