@@ -115,6 +115,13 @@ function Remove-DbaServerRoleMember {
         if (Test-Bound SqlInstance) {
             $InputObject = $SqlInstance
         }
+
+        # Get-DbaServerRole returns every server role for an empty -ServerRole, as it comes from a lookup that found no role.
+        # -ServerRole takes nothing from the pipeline, so it is bound here when it is given.
+        if ((Test-Bound ServerRole) -and -not ($ServerRole | Where-Object { $PSItem })) {
+            Stop-Function -Message "-ServerRole names no server role, so no membership is changed."
+            return
+        }
     }
     process {
         if (Test-FunctionInterrupt) { return }

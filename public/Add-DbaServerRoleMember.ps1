@@ -116,6 +116,13 @@ function Add-DbaServerRoleMember {
         if (Test-Bound SqlInstance) {
             $InputObject = $SqlInstance
         }
+
+        # Get-DbaServerRole returns every server role for an empty -ServerRole, as it comes from a lookup that found no role.
+        # Only a -ServerRole given with the call is bound here, a piped role name is never empty.
+        if ((Test-Bound ServerRole) -and -not ($ServerRole | Where-Object { $PSItem })) {
+            Stop-Function -Message "-ServerRole names no server role, so no membership is changed."
+            return
+        }
     }
     process {
         if (Test-FunctionInterrupt) { return }

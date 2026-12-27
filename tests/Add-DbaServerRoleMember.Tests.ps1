@@ -175,4 +175,46 @@ Describe $CommandName -Tag IntegrationTests {
             $roleAfter.EnumMemberNames() | Should -Contain $login3
         }
     }
+
+    Context "When -ServerRole names no server role" {
+        BeforeDiscovery {
+            # What a lookup of the server roles to change gives when it found none. Get-DbaServerRole takes each of them for
+            # every server role.
+            $emptyRoleCases = @(
+                @{
+                    CaseName  = "empty"
+                    RoleValue = @()
+                },
+                @{
+                    CaseName  = "an empty string"
+                    RoleValue = ""
+                },
+                @{
+                    CaseName  = "`$null"
+                    RoleValue = $null
+                }
+            )
+        }
+
+        # With -WhatIf, because a regression would add the login to every server role, sysadmin included. -WhatIf keeps it to
+        # the message, and the missing warning fails the test.
+        It "changes no membership for -ServerRole <CaseName> and a piped instance name" -ForEach $emptyRoleCases {
+            "$($TestConfig.InstanceSingle)" | Add-DbaServerRoleMember -ServerRole $RoleValue -Login $login1 -WhatIf -WarningAction SilentlyContinue
+
+            ($WarnVar -join " ") | Should -BeLike "*-ServerRole names no server role*"
+        }
+
+        It "changes no membership for -ServerRole <CaseName> and -SqlInstance" -ForEach $emptyRoleCases {
+            $splatEmptyRole = @{
+                SqlInstance   = $TestConfig.InstanceSingle
+                ServerRole    = $RoleValue
+                Login         = $login1
+                WhatIf        = $true
+                WarningAction = "SilentlyContinue"
+            }
+            Add-DbaServerRoleMember @splatEmptyRole
+
+            ($WarnVar -join " ") | Should -BeLike "*-ServerRole names no server role*"
+        }
+    }
 }
