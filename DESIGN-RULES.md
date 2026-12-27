@@ -104,7 +104,7 @@ process {
 
 ## How do I compare names?
 
-**Rule.** Compare names of SQL Server objects the way the server compares them: with the comparer of the server. Filter the enumerated collection, and skip the instance when there is no comparer.
+**Rule.** Compare names of SQL Server objects the way the server compares them: with the comparer of the server, and for the objects inside a database with the comparer of that database. Filter the enumerated collection, and skip the instance when there is no comparer.
 
 ```powershell
 try {
@@ -127,6 +127,8 @@ if ($Login) {
 **Why.** On a server with a case sensitive collation, Sales and sales are two databases. PowerShell's -eq, -in, -contains and hashtables ignore case, so a command matched both, or the wrong one: Get-DbaLogin returned dbatoolsci_CaseOps and dbatoolsci_caseops for one name ([#10982](https://github.com/dataplat/dbatools/issues/10982)). -ceq is no fix either: on a case-insensitive server it misses names the server finds. The SMO indexer finds the right object but keeps the caller's spelling, so `$server.Databases["MASTER"].Name` is MASTER ([#10964](https://github.com/dataplat/dbatools/issues/10964)).
 
 **Fail closed.** Without a comparer the command cannot know which object was meant, so it skips the instance with a warning rather than act on objects nobody asked for.
+
+**Names inside a database.** Schemas, tables, users and the other objects of a database follow the collation of the database, which can differ from the collation of the server. `$db.GetStringComparer()` compares as the database does: on a server that ignores case, a database with a case sensitive collation holds the schemas Sales and sales side by side.
 
 **Not every name.** Names that SQL Server does not own, such as computer names and file paths, keep PowerShell's comparison.
 
@@ -276,6 +278,8 @@ function Remove-DbaExample {
 ```
 
 **Why.** A user tries -WhatIf before a change on production. A command that ignores it acts for real. And under -WhatIf, a housekeeping disconnect without `-WhatIf:$false` is skipped, so the connection leaks.
+
+**Invoke-DbaQuery.** It is the exception and has no -WhatIf. A command that changes something through Invoke-DbaQuery asks before the call.
 
 ## How do I handle connections I open?
 
