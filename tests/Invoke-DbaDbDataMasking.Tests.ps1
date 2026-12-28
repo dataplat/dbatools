@@ -608,11 +608,15 @@ INSERT INTO dbo.GeneratedCode (PlainCode, CombinedCode, Letters) VALUES ('ABCD',
             $splatActionConfig = @{
                 SqlInstance = $TestConfig.InstanceSingle
                 Database    = $dbName
-                Table       = "people"
+                Table       = @("people", "people2")
                 Path        = $actionPath
             }
             $actionConfigFile = New-DbaDbMaskingConfig @splatActionConfig
             $actionConfig = Get-Content -Path $actionConfigFile.FullName -Raw | ConvertFrom-Json
+            # One value for every row shows which updates SQL Server took.
+            foreach ($actionTable in $actionConfig.Tables) {
+                ($actionTable.Columns | Where-Object Name -eq "lname").StaticValue = "action"
+            }
             # A division by zero makes the UPDATE of the action fail on the server.
             $actionColumn = $actionConfig.Tables[0].Columns | Where-Object Name -eq "percenttest"
             $actionColumn.Action = [PSCustomObject]@{
@@ -622,6 +626,12 @@ INSERT INTO dbo.GeneratedCode (PlainCode, CombinedCode, Letters) VALUES ('ABCD',
             }
             $actionConfigPath = "$actionPath\action.json"
             $actionConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $actionConfigPath
+            $splatActionData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT percenttest FROM dbo.people ORDER BY percenttest"
+            }
+            $actionDataBefore = @(Invoke-DbaQuery @splatActionData)
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
 
             # The failed UPDATE statements used to be written to the pipeline, and the -Continue after the warning skipped
@@ -636,9 +646,24 @@ INSERT INTO dbo.GeneratedCode (PlainCode, CombinedCode, Letters) VALUES ('ABCD',
             $actionWarning = $WarnVar
         }
 
-        It "Warns about the failed update and returns nothing" {
-            ($actionWarning -join " ") | Should -BeLike "*Error updating dbo.people*"
-            $actionResults | Should -BeNullOrEmpty
+        It "Warns about the failed update and reports the table as failed" {
+            # The standard updates were committed before the action failed, but the table was missing from the output.
+            @($actionWarning | Where-Object { "$PSItem" -like "*Error updating dbo.people:*" }).Count | Should -Be 1
+            @($actionResults | Where-Object Table -eq "people").Count | Should -Be 1
+            ($actionResults | Where-Object Table -eq "people").Status | Should -Be "Failed"
+        }
+
+        It "Keeps the committed updates of the table and leaves the column of the action as it was" {
+            @((Invoke-DbaQuery @splatActionData).percenttest) | Should -Be @($actionDataBefore.percenttest)
+            $splatActionData.Query = "SELECT DISTINCT lname FROM dbo.people"
+            @((Invoke-DbaQuery @splatActionData).lname) | Should -BeExactly @("action")
+        }
+
+        It "Goes on with the next table" {
+            $actionResults.Count | Should -Be 2
+            ($actionResults | Where-Object Table -eq "people2").Status | Should -Be "Successful"
+            $splatActionData.Query = "SELECT DISTINCT lname FROM dbo.people2"
+            @((Invoke-DbaQuery @splatActionData).lname) | Should -BeExactly @("action")
         }
 
         It "Removes the identity column and the index it added" {
@@ -648,6 +673,77 @@ INSERT INTO dbo.GeneratedCode (PlainCode, CombinedCode, Letters) VALUES ('ABCD',
                 Query       = "SELECT (SELECT COUNT(*) FROM sys.columns WHERE name = N'MaskingID') + (SELECT COUNT(*) FROM sys.indexes WHERE name LIKE N'NIX[_][_]%[_]Masking') AS Leftovers"
             }
             (Invoke-DbaQuery @splatActionLeftover).Leftovers | Should -Be 0
+        }
+    }
+
+    Context "When a composite of the config fails" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $failedCompositePath = "$tempPath\failedcomposite"
+            $null = New-Item -Path $failedCompositePath -ItemType Directory
+            $splatFailedCompositeConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Table       = @("people", "people2")
+                Path        = $failedCompositePath
+            }
+            $failedCompositeConfigFile = New-DbaDbMaskingConfig @splatFailedCompositeConfig
+            $failedCompositeConfig = Get-Content -Path $failedCompositeConfigFile.FullName -Raw | ConvertFrom-Json
+            # One value for every row shows which updates SQL Server took.
+            foreach ($failedCompositeTable in $failedCompositeConfig.Tables) {
+                ($failedCompositeTable.Columns | Where-Object Name -eq "lname").StaticValue = "composite"
+            }
+            # The value does not fit into the 50 characters of the column, so the UPDATE of the composite fails on the server.
+            $failedCompositeColumn = $failedCompositeConfig.Tables[0].Columns | Where-Object Name -eq "fname"
+            $failedCompositeColumn.Composite = @(
+                [PSCustomObject]@{ Type = "Static"; Value = ("x" * 60) }
+            )
+            $failedCompositeConfigPath = "$failedCompositePath\failedcomposite.json"
+            $failedCompositeConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $failedCompositeConfigPath
+            $splatFailedCompositeData = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT fname FROM dbo.people ORDER BY fname"
+            }
+            $failedCompositeDataBefore = @(Invoke-DbaQuery @splatFailedCompositeData)
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatFailedCompositeMasking = @{
+                SqlInstance   = $TestConfig.InstanceSingle
+                Database      = $dbName
+                FilePath      = $failedCompositeConfigPath
+                WarningAction = "SilentlyContinue"
+            }
+            $failedCompositeResults = @(Invoke-DbaDbDataMasking @splatFailedCompositeMasking)
+            $failedCompositeWarning = $WarnVar
+        }
+
+        It "Warns about the failed update and reports the table as failed" {
+            @($failedCompositeWarning | Where-Object { "$PSItem" -like "*Error updating dbo.people:*" }).Count | Should -Be 1
+            @($failedCompositeResults | Where-Object Table -eq "people").Count | Should -Be 1
+            ($failedCompositeResults | Where-Object Table -eq "people").Status | Should -Be "Failed"
+        }
+
+        It "Keeps the committed updates of the table and leaves the column of the composite as it was" {
+            @((Invoke-DbaQuery @splatFailedCompositeData).fname) | Should -BeExactly @($failedCompositeDataBefore.fname)
+            $splatFailedCompositeData.Query = "SELECT DISTINCT lname FROM dbo.people"
+            @((Invoke-DbaQuery @splatFailedCompositeData).lname) | Should -BeExactly @("composite")
+        }
+
+        It "Goes on with the next table" {
+            $failedCompositeResults.Count | Should -Be 2
+            ($failedCompositeResults | Where-Object Table -eq "people2").Status | Should -Be "Successful"
+            $splatFailedCompositeData.Query = "SELECT DISTINCT lname FROM dbo.people2"
+            @((Invoke-DbaQuery @splatFailedCompositeData).lname) | Should -BeExactly @("composite")
+        }
+
+        It "Removes the identity column and the index it added" {
+            $splatFailedCompositeLeftover = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT (SELECT COUNT(*) FROM sys.columns WHERE name = N'MaskingID') + (SELECT COUNT(*) FROM sys.indexes WHERE name LIKE N'NIX[_][_]%[_]Masking') AS Leftovers"
+            }
+            (Invoke-DbaQuery @splatFailedCompositeLeftover).Leftovers | Should -Be 0
         }
     }
 
@@ -2489,6 +2585,7 @@ INSERT INTO dbo.WideCopy (Code) VALUES (REPLICATE('B', 900));
                     ($WarnVar -join " ") | Should -BeLike "*Could not save a deterministic value*WideCode*SQL Server error*"
                     if ($FailAction) {
                         ($WarnVar -join " ") | Should -BeLike "*Error updating dbo.WideCopy*"
+                        ($earlierResults | Where-Object Table -eq "WideCopy").Status | Should -Be "Failed"
                     } else {
                         ($earlierResults | Where-Object Table -eq "WideCopy").Status | Should -Be "Successful"
                     }
