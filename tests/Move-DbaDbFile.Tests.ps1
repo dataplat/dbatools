@@ -314,25 +314,28 @@ LOG ON (NAME = [$($oddLogName.Replace("]", "]]"))], FILENAME = N'$physicalPathFo
         AfterAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
+            # A failed move leaves the database offline, and dropping it then would leave its files behind
+            $null = $server.Query("ALTER DATABASE [$oddDbName] SET ONLINE")
             $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
 
-        It "Should move the files with the file structure the command returned" {
+        It "Should return a file structure that PowerShell can run" {
             $structure = Move-DbaDbFile -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -FileStructureOnly
             $WarnVar | Should -BeNullOrEmpty
             # The structure is meant to be run as PowerShell, it creates the variable $fileToMove
             . ([scriptblock]::Create($structure))
             $fileToMove.Keys | Sort-Object | Should -Be (@($oddDataName, $oddLogName) | Sort-Object)
             $fileToMove[$oddDataName] | Should -Be $physicalPathFolder
+        }
 
-            $fileToMove[$oddDataName] = $physicalPathNewFolder
-            $fileToMove[$oddLogName] = $physicalPathNewFolder
+        It "Should move the files" {
             $splatMoveOdd = @{
                 SqlInstance     = $TestConfig.InstanceSingle
                 Database        = $oddDbName
-                FileToMove      = $fileToMove
+                FileType        = "Both"
+                FileDestination = $physicalPathNewFolder
                 DeleteAfterMove = $true
             }
             $oddResults = @(Move-DbaDbFile @splatMoveOdd)
