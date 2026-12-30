@@ -292,4 +292,57 @@ Describe $CommandName -Tag IntegrationTests {
             (Get-DbaDbState -SqlInstance $TestConfig.InstanceSingle -Database "dbatoolsci_MoveDbFile").Status | Should -Be "ONLINE"
         }
     }
+
+    Context "Names with an apostrophe or a closing bracket" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddDbName = "dbatoolsci_MoveDbFile_odd's"
+            $oddDataName = "dbatoolsci_odd's]data$([char]0x2019)"
+            $oddLogName = "dbatoolsci_odd's]log"
+            $server = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            $createOddDatabase = @"
+CREATE DATABASE [$oddDbName]
+ON (NAME = [$($oddDataName.Replace("]", "]]"))], FILENAME = N'$physicalPathFolder\dbatoolsci_odd''s_data.mdf')
+LOG ON (NAME = [$($oddLogName.Replace("]", "]]"))], FILENAME = N'$physicalPathFolder\dbatoolsci_odd''s_log.ldf')
+"@
+            $null = $server.Query($createOddDatabase)
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Should move the files with the file structure the command returned" {
+            $structure = Move-DbaDbFile -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -FileStructureOnly
+            $WarnVar | Should -BeNullOrEmpty
+            # The structure is meant to be run as PowerShell, it creates the variable $fileToMove
+            . ([scriptblock]::Create($structure))
+            $fileToMove.Keys | Sort-Object | Should -Be (@($oddDataName, $oddLogName) | Sort-Object)
+            $fileToMove[$oddDataName] | Should -Be $physicalPathFolder
+
+            $fileToMove[$oddDataName] = $physicalPathNewFolder
+            $fileToMove[$oddLogName] = $physicalPathNewFolder
+            $splatMoveOdd = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = $oddDbName
+                FileToMove      = $fileToMove
+                DeleteAfterMove = $true
+            }
+            $oddResults = @(Move-DbaDbFile @splatMoveOdd)
+            $WarnVar | Should -BeNullOrEmpty
+            $oddResults | Should -HaveCount 2
+            $oddResults.Result | Select-Object -Unique | Should -Be "Success"
+
+            (Get-DbaDbState -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName).Status | Should -Be "ONLINE"
+            $newPaths = (Get-DbaDbFile -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName).PhysicalName | Sort-Object
+            $newPaths | Should -Be @("$physicalPathNewFolder\dbatoolsci_odd's_data.mdf", "$physicalPathNewFolder\dbatoolsci_odd's_log.ldf")
+        }
+    }
 }

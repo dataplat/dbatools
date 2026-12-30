@@ -194,7 +194,10 @@ function Move-DbaDbFile {
                 if ($FileStructureOnly) {
                     $fileStructure = "`$fileToMove=@{`n"
                     foreach ($file in $DataFiles) {
-                        $fileStructure += "`t'$($file.LogicalName)'='$(Split-Path -Path $file.PhysicalName -Parent)'`n"
+                        # PowerShell also takes the typographic apostrophes as the end of a string in single quotes
+                        $structureName = $file.LogicalName -replace "(['\u2018-\u201B])", "`$1`$1"
+                        $structurePath = (Split-Path -Path $file.PhysicalName -Parent) -replace "(['\u2018-\u201B])", "`$1`$1"
+                        $fileStructure += "`t'$structureName'='$structurePath'`n"
                     }
                     $fileStructure += "}"
                     Write-Output $fileStructure
@@ -371,7 +374,7 @@ function Move-DbaDbFile {
                         }
                         if (-not $failed) {
 
-                            $query = "ALTER DATABASE [$Database] MODIFY FILE (NAME=[$LogicalName], FILENAME='$destination'); "
+                            $query = "ALTER DATABASE [$($Database.Replace("]", "]]"))] MODIFY FILE (NAME=[$("$LogicalName".Replace("]", "]]"))], FILENAME=N'$($destination.Replace("'", "''"))'); "
 
                             if ($PSCmdlet.ShouldProcess($Database, "Executing ALTER DATABASE query - $query")) {
                                 # Change database file path
