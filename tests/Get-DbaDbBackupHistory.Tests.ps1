@@ -261,4 +261,54 @@ Describe $CommandName -Tag IntegrationTests {
             $results[0].Type | Should -Be "Full"
         }
     }
+
+    Context "Database name with an apostrophe, a closing bracket and a character outside of the code page" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddDbName = "dbatoolsci_odd's]history_$([char]0x4E2D)_$random"
+            $quotedDbName = "[$($oddDbName.Replace("]", "]]"))]"
+            $null = $server.Query("CREATE DATABASE $quotedDbName")
+            $null = $server.Query("ALTER DATABASE $quotedDbName SET RECOVERY FULL")
+            # The history is all that is needed here, so the backups go to the NUL device.
+            $null = $server.Query("BACKUP DATABASE $quotedDbName TO DISK = N'NUL'")
+            $null = $server.Query("BACKUP DATABASE $quotedDbName TO DISK = N'NUL' WITH DIFFERENTIAL")
+            $null = $server.Query("BACKUP LOG $quotedDbName TO DISK = N'NUL'")
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Should return all backups of the database" {
+            $results = @(Get-DbaDbBackupHistory -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName, $dbname)
+            $WarnVar | Should -BeNullOrEmpty
+            @($results | Where-Object Database -eq $oddDbName) | Should -HaveCount 3
+            $results.Database | Should -Contain $dbname
+        }
+
+        It "Should return the backup chain with Last" {
+            $results = @(Get-DbaDbBackupHistory -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -Last)
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Type | Should -Be @("Full", "Differential", "Log")
+        }
+
+        It "Should return the last full backup when all databases are read" {
+            $results = @(Get-DbaDbBackupHistory -SqlInstance $TestConfig.InstanceSingle -LastFull)
+            @($results | Where-Object Database -eq $oddDbName) | Should -HaveCount 1
+            $results.Database | Should -Contain $dbname
+        }
+
+        It "Should return the backups when another database is excluded" {
+            $results = @(Get-DbaDbBackupHistory -SqlInstance $TestConfig.InstanceSingle -ExcludeDatabase $dbname)
+            @($results | Where-Object Database -eq $oddDbName) | Should -HaveCount 3
+            $results.Database | Should -Not -Contain $dbname
+        }
+    }
 }

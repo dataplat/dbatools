@@ -377,6 +377,7 @@ function Get-DbaDbBackupHistory {
 
             if ($last) {
                 foreach ($db in $databases) {
+                    $dbNameLiteral = $db.Name -replace "'", "''"
                     if ($sinceDate) {
                         $sinceSqlFilter = "AND backupset.backup_finish_date >= CONVERT(datetime,'$($sinceDate.ToString("yyyy-MM-ddTHH:mm:ss", [System.Globalization.CultureInfo]::InvariantCulture))',126)"
                     }
@@ -394,7 +395,7 @@ function Get-DbaDbBackupHistory {
                                     last_recovery_fork_guid 'RecFork',
                                     COUNT(1) AS 'backupcount'
                                 FROM msdb.dbo.backupset
-                                WHERE database_name='$($db.name)'
+                                WHERE database_name = N'$dbNameLiteral'
                                 $sinceSqlFilter
                                 $recoveryForkSqlFilter
                                 GROUP BY database_name, last_recovery_fork_guid
@@ -464,6 +465,7 @@ function Get-DbaDbBackupHistory {
                 $sql = ""
                 foreach ($db in $databases) {
                     Write-Message -Level Verbose -Message "Processing $($db.name)" -Target $db
+                    $dbNameLiteral = $db.Name -replace "'", "''"
                     if ($sinceDate) {
                         $sinceSqlFilter = "AND backupset.backup_finish_date >= CONVERT(datetime,'$($sinceDate.ToString("yyyy-MM-ddTHH:mm:ss", [System.Globalization.CultureInfo]::InvariantCulture))',126)"
                     }
@@ -481,7 +483,7 @@ function Get-DbaDbBackupHistory {
                                 last_recovery_fork_guid 'RecFork',
                                 COUNT(1) AS 'backupcount'
                             FROM msdb.dbo.backupset
-                            WHERE database_name='$($db.name)'
+                            WHERE database_name = N'$dbNameLiteral'
                             $sinceSqlFilter
                             $recoveryForkSqlFilter
                             GROUP BY database_name, last_recovery_fork_guid
@@ -610,7 +612,7 @@ function Get-DbaDbBackupHistory {
                         JOIN (
                             SELECT TOP 1 database_name, database_guid, last_recovery_fork_guid
                             FROM msdb..backupset
-                            WHERE database_name = '$($db.Name)'
+                            WHERE database_name = N'$dbNameLiteral'
                             ORDER BY backup_finish_date DESC
                             ) AS last_guids ON last_guids.database_name = backupset.database_name AND last_guids.database_guid = backupset.database_guid AND last_guids.last_recovery_fork_guid = backupset.last_recovery_fork_guid
                     WHERE (type = '$first' OR type = '$second')
@@ -691,8 +693,8 @@ function Get-DbaDbBackupHistory {
                 $whereArray = @()
 
                 if ($Database.length -gt 0 -or $ExcludeDatabase.length -gt 0) {
-                    $dbList = $databases.Name -join "','"
-                    $whereArray += "database_name IN ('$dbList')"
+                    $dbList = ($databases.Name -replace "'", "''") -join "', N'"
+                    $whereArray += "database_name IN (N'$dbList')"
                 }
 
                 if ($true -ne $IncludeCopyOnly) {
