@@ -30,6 +30,7 @@ function Stop-DbaDbEncryption {
         Enables parallel processing of databases using runspace pools with 1-10 concurrent threads.
         Use this when disabling encryption on multiple databases to improve performance.
         Without this switch, databases are processed sequentially.
+        Asks for confirmation for every encrypted database before the first one is processed. Use -Confirm:$false in scripts that run unattended.
 
     .PARAMETER EnableException
         By default, when something goes wrong we try to catch it, interpret it and give you a friendly warning message.
@@ -193,6 +194,15 @@ function Stop-DbaDbEncryption {
                 }
             }
 
+            # The threads know nothing about -WhatIf and -Confirm, so every encrypted database is confirmed here, before
+            # the first thread starts: a prompt that is answered with a stop cannot interrupt a running decryption.
+            # A database that is not encrypted is only read, so its thread needs no confirmation.
+            $confirmedDatabases = foreach ($db in $InputObject) {
+                if (-not $db.EncryptionEnabled -or $PSCmdlet.ShouldProcess($db.Parent.Name, "Disabling encryption on $($db.Name)")) {
+                    $db
+                }
+            }
+
             # Create runspace pool with dbatools module imported
             $initialSessionState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
             $dbatools = Get-Module -Name dbatools
@@ -211,7 +221,7 @@ function Stop-DbaDbEncryption {
             # The finally disposes the threads and closes the pool also when Stop-Function throws under
             # EnableException and when the pipeline stops early (Ctrl+C, Select-Object -First).
             try {
-                foreach ($db in $InputObject) {
+                foreach ($db in $confirmedDatabases) {
                     $splatRunspace = @{
                         ServerName      = $db.Parent.Name
                         DatabaseName    = $db.Name
