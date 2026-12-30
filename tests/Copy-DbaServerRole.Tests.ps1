@@ -116,6 +116,10 @@ Describe $CommandName -Tag IntegrationTests {
             $quotedOddRole = "[$($oddRoleName.Replace("]", "]]"))]"
             $sameRoleName = "dbatoolsci_samename_$(Get-Random)"
             $denyRoleName = "dbatoolsci_deny_$(Get-Random)"
+            $securableRoleName = "dbatoolsci_securable_$(Get-Random)"
+            $securableLogin = "dbatoolsci_login_$(Get-Random)"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Query "CREATE LOGIN $securableLogin WITH PASSWORD = N'$(New-Guid)aA1!'"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query "CREATE SERVER ROLE $securableRoleName; DENY IMPERSONATE ON LOGIN::$securableLogin TO $securableRoleName; GRANT CONNECT ON ENDPOINT::[TSQL Default TCP] TO $securableRoleName"
             $permissionDbName = "dbatoolsci_serverrole_$(Get-Random)"
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query "CREATE SERVER ROLE $quotedOddRole; GRANT CONNECT ANY DATABASE TO $quotedOddRole"
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query "CREATE SERVER ROLE $sameRoleName; GRANT CONNECT ANY DATABASE TO $sameRoleName"
@@ -135,10 +139,11 @@ Describe $CommandName -Tag IntegrationTests {
 
             $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceCopy1 -Database $permissionDbName
             foreach ($instance in $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2) {
-                foreach ($quotedRole in $quotedOddRole, "[$sameRoleName]", "[$denyRoleName]") {
+                foreach ($quotedRole in $quotedOddRole, "[$sameRoleName]", "[$denyRoleName]", "[$securableRoleName]") {
                     $dropQuery = "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE QUOTENAME(name) = N'$($quotedRole.Replace("'", "''"))') DROP SERVER ROLE $quotedRole"
                     $null = Invoke-DbaQuery -SqlInstance $instance -Query $dropQuery
                 }
+                $null = Invoke-DbaQuery -SqlInstance $instance -Query "DROP LOGIN $securableLogin"
             }
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
@@ -159,6 +164,17 @@ Describe $CommandName -Tag IntegrationTests {
             $stateQuery = "SELECT state_desc + ' ' + permission_name AS permission FROM sys.server_permissions WHERE SUSER_NAME(grantee_principal_id) = @role ORDER BY permission_name"
             $permissions = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $stateQuery -SqlParameter @{ role = $denyRoleName }
             $permissions.permission | Should -Be @("DENY ALTER ANY LOGIN", "GRANT VIEW SERVER STATE")
+        }
+
+        It "Should copy the permissions on a login and on an endpoint" {
+            $results = Copy-DbaServerRole -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 -ServerRole $securableRoleName
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Status | Should -Be "Successful"
+            $securableQuery = "SELECT state_desc, permission_name, CASE class WHEN 101 THEN SUSER_NAME(major_id) ELSE (SELECT name FROM sys.endpoints WHERE endpoint_id = major_id) END AS securable FROM sys.server_permissions WHERE SUSER_NAME(grantee_principal_id) = @role ORDER BY permission_name"
+            $permissions = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $securableQuery -SqlParameter @{ role = $securableRoleName }
+            $permissions.permission_name | Should -Be @("CONNECT", "IMPERSONATE")
+            $permissions.state_desc | Should -Be @("GRANT", "DENY")
+            $permissions.securable | Should -Be @("TSQL Default TCP", $securableLogin)
         }
 
         It "Should not use the permissions of a database role with the same name" {

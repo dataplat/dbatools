@@ -201,7 +201,15 @@ Describe $CommandName -Tag IntegrationTests {
 
             $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $oddDbName
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "CREATE SERVER ROLE $quotedRole; GRANT VIEW SERVER STATE TO $quotedRole; DENY ALTER ANY LOGIN TO $quotedRole; GRANT VIEW ANY DEFINITION TO $quotedRole WITH GRANT OPTION"
-            foreach ($setupQuery in "CREATE ROLE $quotedRole", "CREATE SCHEMA $quotedSchema", "CREATE TABLE $quotedTable (id INT)", "GRANT SELECT ON $quotedTable TO $quotedRole", "GRANT EXECUTE ON SCHEMA::$quotedSchema TO $quotedRole") {
+
+            # The securables that a server permission can be granted on
+            $oddLogin = "dbatoolsci_odd's]login_$(Get-Random)"
+            $quotedLogin = "[$($oddLogin.Replace("]", "]]"))]"
+            $oddSecurableRole = "dbatoolsci_odd's]securable_$(Get-Random)"
+            $quotedSecurableRole = "[$($oddSecurableRole.Replace("]", "]]"))]"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "CREATE LOGIN $quotedLogin WITH PASSWORD = N'$(New-Guid)aA1!'; CREATE SERVER ROLE $quotedSecurableRole"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "DENY IMPERSONATE ON LOGIN::$quotedLogin TO $quotedRole; GRANT ALTER ON SERVER ROLE::$quotedSecurableRole TO $quotedRole; GRANT CONNECT ON ENDPOINT::[TSQL Default TCP] TO $quotedRole"
+            foreach ($setupQuery in "CREATE ROLE $quotedRole", "CREATE SCHEMA $quotedSchema", "CREATE TABLE $quotedTable (id INT)", "GRANT SELECT ON $quotedTable TO $quotedRole", "GRANT EXECUTE ON SCHEMA::$quotedSchema TO $quotedRole", "GRANT UPDATE ON $quotedTable TO $quotedRole WITH GRANT OPTION", "GRANT DELETE ON SCHEMA::$quotedSchema TO $quotedRole WITH GRANT OPTION") {
                 $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -Query $setupQuery
             }
 
@@ -216,13 +224,16 @@ Describe $CommandName -Tag IntegrationTests {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
             $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName
-            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "DROP SERVER ROLE $quotedRole"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "DROP SERVER ROLE $quotedRole; DROP SERVER ROLE $quotedSecurableRole; DROP LOGIN $quotedLogin"
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
 
         It "quotes the names in the statements for <Name>" -ForEach @(
             @{ Name = "a server permission"; Permission = "VIEW SERVER STATE" }
+            @{ Name = "a login"; Permission = "IMPERSONATE" }
+            @{ Name = "a server role"; Permission = "ALTER" }
+            @{ Name = "an endpoint"; Permission = "CONNECT" }
             @{ Name = "a table"; Permission = "SELECT" }
             @{ Name = "a schema"; Permission = "EXECUTE" }
         ) {
@@ -243,6 +254,25 @@ Describe $CommandName -Tag IntegrationTests {
             (Invoke-DbaQuery @splatStatement -Query $countQuery -SqlParameter $parameters).permissions | Should -Be 0
             Invoke-DbaQuery @splatStatement -Query $permissionRow[0].GrantStatement
             (Invoke-DbaQuery @splatStatement -Query $countQuery -SqlParameter $parameters).permissions | Should -Be 1
+        }
+
+        It "returns a valid statement for a permission with grant option on <Name>" -ForEach @(
+            @{ Name = "a table"; Permission = "UPDATE" }
+            @{ Name = "a schema"; Permission = "DELETE" }
+        ) {
+            $permissionRow = @($oddPermissions | Where-Object PermissionName -eq $Permission)
+            $permissionRow | Should -HaveCount 1
+            $permissionRow[0].PermState | Should -Be "GRANT_WITH_GRANT_OPTION"
+
+            $splatGrantOption = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = $oddDbName
+                EnableException = $true
+            }
+            $stateQuery = "SELECT state_desc FROM sys.database_permissions WHERE USER_NAME(grantee_principal_id) = @role AND permission_name = @permission"
+            Invoke-DbaQuery @splatGrantOption -Query "$($permissionRow[0].RevokeStatement) CASCADE"
+            Invoke-DbaQuery @splatGrantOption -Query $permissionRow[0].GrantStatement
+            (Invoke-DbaQuery @splatGrantOption -Query $stateQuery -SqlParameter @{ role = $oddRole; permission = $Permission }).state_desc | Should -Be "GRANT_WITH_GRANT_OPTION"
         }
 
         It "keeps the state <State> of a server permission in the statement" -ForEach @(

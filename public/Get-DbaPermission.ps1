@@ -140,12 +140,18 @@ function Get-DbaPermission {
                             END
                         , [Grantee] = SUSER_NAME(grantee_principal_id)
                         , [GranteeType] = pr.type_desc
-                        , [revokeStatement] = 'REVOKE ' + permission_name + ' ' + COALESCE(QUOTENAME(OBJECT_NAME(major_id)),'') + ' FROM ' + QUOTENAME(SUSER_NAME(grantee_principal_id))
-                        , [grantStatement] = CASE WHEN sp.state_desc = 'DENY' THEN 'DENY ' ELSE 'GRANT ' END + permission_name + ' ' + COALESCE(QUOTENAME(OBJECT_NAME(major_id)),'') + ' TO ' + QUOTENAME(SUSER_NAME(grantee_principal_id))
+                        , [revokeStatement] = 'REVOKE ' + permission_name + ' ' + onClause.sqlText + ' FROM ' + QUOTENAME(SUSER_NAME(grantee_principal_id))
+                        , [grantStatement] = CASE WHEN sp.state_desc = 'DENY' THEN 'DENY ' ELSE 'GRANT ' END + permission_name + ' ' + onClause.sqlText + ' TO ' + QUOTENAME(SUSER_NAME(grantee_principal_id))
                             + CASE WHEN sp.state_desc = 'GRANT_WITH_GRANT_OPTION' THEN ' WITH GRANT OPTION' ELSE '' END
                     FROM sys.server_permissions sp
                         JOIN sys.server_principals pr ON pr.principal_id = sp.grantee_principal_id
                         LEFT OUTER JOIN sys.all_objects o ON o.object_id = sp.major_id
+                        CROSS APPLY (SELECT CASE
+                            WHEN class = 101 THEN (SELECT CASE WHEN securable.type = 'R' THEN 'ON SERVER ROLE::' ELSE 'ON LOGIN::' END + QUOTENAME(securable.name) COLLATE DATABASE_DEFAULT FROM sys.server_principals securable WHERE securable.principal_id = major_id)
+                            WHEN class = 105 THEN (SELECT TOP (1) 'ON ENDPOINT::' + QUOTENAME(name) COLLATE DATABASE_DEFAULT FROM sys.endpoints WHERE endpoint_id = major_id)
+                            WHEN class = 108 THEN (SELECT TOP (1) 'ON AVAILABILITY GROUP::' + QUOTENAME(ag.name) COLLATE DATABASE_DEFAULT FROM sys.availability_replicas ar JOIN sys.availability_groups ag ON ar.group_id = ag.group_id WHERE ar.replica_metadata_id = major_id)
+                            ELSE ''
+                            END AS sqlText) onClause
 
                     $ExcludeSystemObjectssql
 
@@ -199,8 +205,8 @@ function Get-DbaPermission {
                     , [RevokeStatement] = CASE WHEN class = 3 THEN 'REVOKE ' + permission_name + ' ON Schema::' + QUOTENAME(ISNULL(SCHEMA_NAME(dp.major_id) COLLATE DATABASE_DEFAULT,'')) + ' FROM ' + QUOTENAME(USER_NAME(grantee_principal_id))
                                             ELSE 'REVOKE ' + permission_name + ' ON ' + ISNULL(QUOTENAME(SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT) + '.','') + QUOTENAME(OBJECT_NAME(major_id)) + ' FROM ' + QUOTENAME(USER_NAME(grantee_principal_id))
                                             END
-                    , [GrantStatement] = CASE WHEN class = 3 THEN state_desc + ' ' + permission_name + ' ON Schema::' + QUOTENAME(ISNULL(SCHEMA_NAME(dp.major_id) COLLATE DATABASE_DEFAULT,'')) + ' TO ' + QUOTENAME(USER_NAME(grantee_principal_id))
-                                            ELSE state_desc + ' ' + permission_name + ' ON ' + ISNULL(QUOTENAME(SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT) + '.','') + QUOTENAME(OBJECT_NAME(major_id)) + ' TO ' + QUOTENAME(USER_NAME(grantee_principal_id))
+                    , [GrantStatement] = CASE WHEN dp.state_desc = 'GRANT_WITH_GRANT_OPTION' THEN 'GRANT' ELSE dp.state_desc END + ' ' + CASE WHEN class = 3 THEN permission_name + ' ON Schema::' + QUOTENAME(ISNULL(SCHEMA_NAME(dp.major_id) COLLATE DATABASE_DEFAULT,'')) + ' TO ' + QUOTENAME(USER_NAME(grantee_principal_id))
+                                            ELSE permission_name + ' ON ' + ISNULL(QUOTENAME(SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT) + '.','') + QUOTENAME(OBJECT_NAME(major_id)) + ' TO ' + QUOTENAME(USER_NAME(grantee_principal_id))
                                             END
                         + CASE WHEN dp.state_desc = 'GRANT_WITH_GRANT_OPTION' THEN ' WITH GRANT OPTION' ELSE '' END
                     FROM sys.database_permissions dp
