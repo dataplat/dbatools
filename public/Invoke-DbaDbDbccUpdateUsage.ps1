@@ -162,6 +162,9 @@ function Invoke-DbaDbDbccUpdateUsage {
 
                 try {
                     $query = $StringBuilder.ToString()
+                    $dbNameLiteral = $db.Name -replace "'", "''"
+                    # DBCC takes the index as the plain name, brackets would be part of the name
+                    $indexLiteral = $Index -replace "'", "''"
                     if (Test-Bound -ParameterName Table) {
                         if ($Table -notmatch "^\d+$") {
                             $tableNameParts = Get-ObjectNameParts -ObjectName $Table
@@ -176,30 +179,31 @@ function Invoke-DbaDbDbccUpdateUsage {
                             } else {
                                 $tableIdentifier = $Table
                             }
+                            $tableLiteral = $tableIdentifier -replace "'", "''"
                         }
                         if (Test-Bound -ParameterName Index) {
                             if ($Table -match "^\d+$") {
                                 if ($Index -match "^\d+$") {
-                                    $query = $query.Replace('#options#', "'$($db.name)', $Table, $Index")
+                                    $query = $query.Replace("#options#", "N'$dbNameLiteral', $Table, $Index")
                                 } else {
-                                    $query = $query.Replace('#options#', "'$($db.name)', $Table, '$Index'")
+                                    $query = $query.Replace("#options#", "N'$dbNameLiteral', $Table, N'$indexLiteral'")
                                 }
                             } else {
                                 if ($Index -match "^\d+$") {
-                                    $query = $query.Replace('#options#', "'$($db.name)', '$tableIdentifier', $Index")
+                                    $query = $query.Replace("#options#", "N'$dbNameLiteral', N'$tableLiteral', $Index")
                                 } else {
-                                    $query = $query.Replace('#options#', "'$($db.name)', '$tableIdentifier', '$Index'")
+                                    $query = $query.Replace("#options#", "N'$dbNameLiteral', N'$tableLiteral', N'$indexLiteral'")
                                 }
                             }
                         } else {
                             if ($Table -match "^\d+$") {
-                                $query = $query.Replace('#options#', "'$($db.name)', $Table")
+                                $query = $query.Replace("#options#", "N'$dbNameLiteral', $Table")
                             } else {
-                                $query = $query.Replace('#options#', "'$($db.name)', '$tableIdentifier'")
+                                $query = $query.Replace("#options#", "N'$dbNameLiteral', N'$tableLiteral'")
                             }
                         }
                     } else {
-                        $query = $query.Replace('#options#', "'$($db.name)'")
+                        $query = $query.Replace("#options#", "N'$dbNameLiteral'")
                     }
 
                     if ($Pscmdlet.ShouldProcess($server.Name, "Execute the command $query against $instance")) {
