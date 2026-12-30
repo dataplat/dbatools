@@ -633,12 +633,23 @@ Describe $CommandName -Tag IntegrationTests {
             $quotedView = "[dbo].[$($oddView.Replace("]", "]]"))]"
             $null = $sourceDb.Query("CREATE TABLE $quotedTable (id INT); INSERT INTO $quotedTable VALUES (1), (2)")
             $null = $sourceDb.Query("CREATE VIEW $quotedView AS SELECT 1 AS id UNION ALL SELECT 2")
+
+            # A table that gets another schema and another name on the destination
+            $quotedSourceSchema = "[dbatoolsci_odd's]]`$1source]"
+            $quotedDestSchema = "[dbatoolsci_odd's]]`$1dest]"
+            $quotedSourceTable = "$quotedSourceSchema.[odd's]]`$1from]"
+            $quotedDestTable = "$quotedDestSchema.[odd's]]`$1to]"
+            $null = $sourceDb.Query("CREATE SCHEMA $quotedSourceSchema")
+            $null = $sourceDb.Query("CREATE TABLE $quotedSourceTable (id INT); INSERT INTO $quotedSourceTable VALUES (1), (2)")
+            $null = $destinationDb.Query("CREATE SCHEMA $quotedDestSchema")
         }
 
         AfterAll {
             $orderTables = "dbo.dbatoolsci_odd_clustered, dbo.dbatoolsci_odd_nonclustered, dbo.dbatoolsci_odd_identity"
             $null = $sourceDb.Query("DROP VIEW $quotedView; DROP TABLE IF EXISTS $quotedTable, $orderTables")
             $null = $destinationDb.Query("DROP TABLE IF EXISTS $quotedTable, $quotedView, $orderTables")
+            $null = $sourceDb.Query("DROP TABLE IF EXISTS $quotedSourceTable; DROP SCHEMA IF EXISTS $quotedSourceSchema")
+            $null = $destinationDb.Query("DROP TABLE IF EXISTS $quotedDestTable; DROP SCHEMA IF EXISTS $quotedDestSchema")
         }
 
         It "Copies a table that is ordered by <Kind>" -ForEach $orderCases {
@@ -675,6 +686,21 @@ Describe $CommandName -Tag IntegrationTests {
             $WarnVar | Should -BeNullOrEmpty
             $result.DestinationTable | Should -Be $oddTable
             $destinationDb.Query("SELECT COUNT(*) AS rows FROM $quotedTable").rows | Should -Be 2
+        }
+
+        It "Creates the table with another schema and another name on the destination and copies the rows" {
+            $splatRenameCopy = @{
+                SqlInstance      = $TestConfig.InstanceCopy1
+                Destination      = $TestConfig.InstanceCopy2
+                Database         = "tempdb"
+                Table            = $quotedSourceTable
+                DestinationTable = $quotedDestTable
+                AutoCreateTable  = $true
+            }
+            $result = Copy-DbaDbTableData @splatRenameCopy
+            $WarnVar | Should -BeNullOrEmpty
+            $result.RowsCopied | Should -Be 2
+            $destinationDb.Query("SELECT COUNT(*) AS rows FROM $quotedDestTable").rows | Should -Be 2
         }
 
         It "Creates a table for a view on the destination and copies the rows" {
