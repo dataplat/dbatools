@@ -309,7 +309,7 @@ Describe $CommandName -Tag IntegrationTests {
             # This replacement for SqlPackage returns its command line and the content of the response file
             $null = New-Item -Path $testFolder -ItemType Directory -Force
             $fakeSqlPackage = "$testFolder\fakesqlpackage.cmd"
-            $fakeContent = "@echo off", "echo commandline: %*", "set file=%~3", "type `"%file:~1%`""
+            $fakeContent = "@echo off", "echo commandline: %*", "set file=%~3", "type `"%file:~1%`" 2>nul", "exit /b 0"
             Set-Content -Path $fakeSqlPackage -Value $fakeContent -Encoding Ascii
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
