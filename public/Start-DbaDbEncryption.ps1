@@ -86,7 +86,7 @@ function Start-DbaDbEncryption {
         Use this when enabling encryption on multiple databases to improve performance.
         Shared resources (master keys and certificates) are created sequentially before parallel processing begins.
         Without this switch, databases are processed sequentially.
-        Asks for confirmation for every database of an instance before the first one is encrypted. Use -Confirm:$false in scripts that run unattended.
+        Asks for confirmation for every database of an instance before anything is changed on the instance. Use -Confirm:$false in scripts that run unattended.
 
     .PARAMETER WhatIf
         Shows what would happen if the command were to run. No actions are actually performed.
@@ -410,6 +410,20 @@ function Start-DbaDbEncryption {
                     }
                 }
 
+                # The threads know nothing about -WhatIf and -Confirm, so every database is confirmed here. This is done before
+                # the keys and the certificate are created, so that nothing is changed for a database that is not confirmed,
+                # and before the first thread starts: a prompt that is answered with a stop cannot interrupt a running thread.
+                $confirmedDatabases = foreach ($db in $databases) {
+                    if ($PSCmdlet.ShouldProcess($servername, "Enabling encryption on $($db.Name)")) {
+                        $db
+                    }
+                }
+
+                if (-not $confirmedDatabases) {
+                    Write-Message -Level Verbose -Message "No database was confirmed on $servername"
+                    continue
+                }
+
                 Write-Message -Level Verbose -Message "Pre-creating shared resources for $servername"
 
                 try {
@@ -506,7 +520,7 @@ function Start-DbaDbEncryption {
                 # Step 3: Create a database encryption key in the target database if needed
                 # This has to be done before parallel processing as New-DbaDbEncryptionKey uses Get-DbaDatabase internally
                 # which uses the custom method .Query() that is not present in runspaces due to the way dbatools is loaded there.
-                foreach ($db in $databases) {
+                foreach ($db in $confirmedDatabases) {
                     try {
                         if ($db.HasDatabaseEncryptionKey) {
                             Write-Message -Level Verbose -Message "$($db.Name) on $($db.Parent.Name) already has a database encryption key"
@@ -567,14 +581,6 @@ function Start-DbaDbEncryption {
                         }
                     } finally {
                         $null = $server | Disconnect-DbaInstance -WhatIf:$false
-                    }
-                }
-
-                # The threads know nothing about -WhatIf and -Confirm, so every database is confirmed here, before the first
-                # thread starts: a prompt that is answered with a stop cannot interrupt a thread that is already running.
-                $confirmedDatabases = foreach ($db in $databases) {
-                    if ($PSCmdlet.ShouldProcess($servername, "Enabling encryption on $($db.Name)")) {
-                        $db
                     }
                 }
 

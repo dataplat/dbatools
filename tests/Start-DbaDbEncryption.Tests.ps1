@@ -215,16 +215,18 @@ Describe $CommandName -Tag IntegrationTests {
             } finally {
                 $askRunspace.Dispose()
             }
-            $splatEncryptedDatabases = @{
+            # A database that is encrypted has a key as well, so this covers both
+            $splatKeysAfterQuestion = @{
                 SqlInstance = $TestConfig.InstanceSingle
                 Database    = "master"
-                Query       = "SELECT name FROM sys.databases WHERE is_encrypted = 1"
+                Query       = "SELECT DB_NAME(database_id) AS DatabaseName FROM sys.dm_database_encryption_keys"
             }
-            $encryptedNames = (Invoke-DbaQuery @splatEncryptedDatabases).name
+            $namesWithKey = (Invoke-DbaQuery @splatKeysAfterQuestion).DatabaseName
             foreach ($parallelDb in $parallelTestDatabases) {
                 @($askErrors | Where-Object { $PSItem -like "*Enabling encryption on $($parallelDb.Name)*" }) | Should -HaveCount 1
-                $encryptedNames | Should -Not -Contain $parallelDb.Name
+                $namesWithKey | Should -Not -Contain $parallelDb.Name
             }
+            Get-ChildItem -Path $parallelBackupPath | Should -BeNullOrEmpty
         }
 
         It "should enable encryption with -Parallel switch" {
