@@ -158,6 +158,23 @@ Describe $CommandName -Tag IntegrationTests {
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
 
+        It "should warn and change nothing with -Parallel and an EncryptorName that does not exist" {
+            $splatMasterCertificate = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = "master"
+                Query       = "SELECT name FROM sys.certificates ORDER BY name"
+            }
+            $certificatesBefore = (Invoke-DbaQuery @splatMasterCertificate).name
+            $missingName = "dbatoolsci_missing_$(Get-Random)"
+            $missingResults = Start-DbaDbEncryption @splatParallelEncryption -EncryptorName $missingName -WarningAction SilentlyContinue
+            $WarnVar | Should -HaveCount 1
+            $WarnVar | Should -BeLike "*EncryptorName specified but no matching certificate found*"
+            $missingResults | Should -BeNullOrEmpty
+            (Invoke-DbaQuery @splatMasterCertificate).name | Should -Be $certificatesBefore
+            Get-ChildItem -Path $parallelBackupPath | Should -BeNullOrEmpty
+            Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $parallelTestDatabases.Name | Where-Object EncryptionEnabled | Should -BeNullOrEmpty
+        }
+
         It "should change nothing with -Parallel and -WhatIf" {
             $whatIfResults = Start-DbaDbEncryption @splatParallelEncryption -WhatIf
             $WarnVar | Should -BeNullOrEmpty

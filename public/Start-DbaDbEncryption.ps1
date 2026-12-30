@@ -402,6 +402,14 @@ function Start-DbaDbEncryption {
                     continue
                 }
 
+                # before doing anything, see if the master cert is in order
+                if ($EncryptorType -eq "Certificate" -and $EncryptorName -and -not $Force) {
+                    $mastercert = Get-DbaDbCertificate -SqlInstance $server -Database master | Where-Object Name -eq $EncryptorName
+                    if (-not $mastercert) {
+                        Stop-Function -Message "EncryptorName specified but no matching certificate found on $servername" -Target $server -Continue
+                    }
+                }
+
                 Write-Message -Level Verbose -Message "Pre-creating shared resources for $servername"
 
                 try {
@@ -437,6 +445,10 @@ function Start-DbaDbEncryption {
                             $mastercert = Get-DbaDbCertificate -SqlInstance $server -Database master | Where-Object Name -eq $EncryptorName
                             if (-not $mastercert -and $Force) {
                                 $mastercert = New-DbaDbCertificate -SqlInstance $server -Database master -Name $EncryptorName
+                            }
+                            # Never go on with a certificate of another name than the one that was asked for
+                            if (-not $mastercert) {
+                                Stop-Function -Message "Certificate $EncryptorName was not created on $servername, so no database is encrypted there" -Target $server -Continue
                             }
                         } else {
                             $mastercert = Get-DbaDbCertificate -SqlInstance $server -Database master | Where-Object Name -NotMatch "##"
