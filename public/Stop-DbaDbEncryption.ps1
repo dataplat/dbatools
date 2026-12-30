@@ -122,6 +122,7 @@ function Stop-DbaDbEncryption {
                 param (
                     $ServerName,
                     $DatabaseName,
+                    $Confirmed,
                     $SqlCredential,
                     $EnableException
                 )
@@ -137,6 +138,10 @@ function Stop-DbaDbEncryption {
 
                     if (-not $db) {
                         throw "Database $DatabaseName not found on $ServerName"
+                    }
+
+                    if ($db.EncryptionEnabled -and -not $Confirmed) {
+                        throw "The encryption was enabled after the command had read the state of the database, so it was not confirmed and nothing was changed"
                     }
 
                     if ($db.EncryptionEnabled) {
@@ -196,10 +201,19 @@ function Stop-DbaDbEncryption {
 
             # The threads know nothing about -WhatIf and -Confirm, so every encrypted database is confirmed here, before
             # the first thread starts: a prompt that is answered with a stop cannot interrupt a running decryption.
-            # A database that is not encrypted is only read, so its thread needs no confirmation.
-            $confirmedDatabases = foreach ($db in $InputObject) {
-                if (-not $db.EncryptionEnabled -or $PSCmdlet.ShouldProcess($db.Parent.Name, "Disabling encryption on $($db.Name)")) {
-                    $db
+            # A database that is not encrypted is only read, so its thread needs no confirmation. The thread reads the state
+            # again, so it is told whether it may change the database.
+            $databasesToProcess = foreach ($db in $InputObject) {
+                if (-not $db.EncryptionEnabled) {
+                    [PSCustomObject]@{
+                        Database  = $db
+                        Confirmed = $false
+                    }
+                } elseif ($PSCmdlet.ShouldProcess($db.Parent.Name, "Disabling encryption on $($db.Name)")) {
+                    [PSCustomObject]@{
+                        Database  = $db
+                        Confirmed = $true
+                    }
                 }
             }
 
@@ -221,10 +235,12 @@ function Stop-DbaDbEncryption {
             # The finally disposes the threads and closes the pool also when Stop-Function throws under
             # EnableException and when the pipeline stops early (Ctrl+C, Select-Object -First).
             try {
-                foreach ($db in $confirmedDatabases) {
+                foreach ($databaseToProcess in $databasesToProcess) {
+                    $db = $databaseToProcess.Database
                     $splatRunspace = @{
                         ServerName      = $db.Parent.Name
                         DatabaseName    = $db.Name
+                        Confirmed       = $databaseToProcess.Confirmed
                         SqlCredential   = $SqlCredential
                         EnableException = $EnableException
                     }

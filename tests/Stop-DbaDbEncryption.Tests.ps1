@@ -204,6 +204,21 @@ Describe $CommandName -Tag IntegrationTests {
             }
         }
 
+        It "should not decrypt a database with -Parallel that was encrypted after its state was read" {
+            # The command gets the old state from the mock, its thread reads the current one from the server
+            $lateDatabase = [PSCustomObject]@{
+                Name              = $parallelDatabases[0].Name
+                EncryptionEnabled = $false
+                Parent            = [PSCustomObject]@{ Name = $parallelDatabases[0].Parent.Name }
+            }
+            Mock -CommandName Get-DbaDatabase -ModuleName $ModuleName -MockWith { $lateDatabase }
+            $lateResults = Stop-DbaDbEncryption -SqlInstance $TestConfig.InstanceSingle -Parallel -WhatIf -WarningAction SilentlyContinue
+            $WarnVar | Should -HaveCount 1
+            $WarnVar | Should -BeLike "*Failed to disable encryption for $($lateDatabase.Name)*not confirmed*"
+            $lateResults | Should -BeNullOrEmpty
+            (Invoke-DbaQuery @splatParallelState).DatabaseName | Should -Contain $lateDatabase.Name
+        }
+
         It "should disable encryption with -Parallel switch" {
             $results = Stop-DbaDbEncryption -SqlInstance $TestConfig.InstanceSingle -Parallel -WarningVariable warn
             $warn | Should -BeNullOrEmpty
