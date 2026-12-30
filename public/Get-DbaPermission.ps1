@@ -140,8 +140,8 @@ function Get-DbaPermission {
                             END
                         , [Grantee] = SUSER_NAME(grantee_principal_id)
                         , [GranteeType] = pr.type_desc
-                        , [revokeStatement] = 'REVOKE ' + permission_name + ' ' + COALESCE(OBJECT_NAME(major_id),'') + ' FROM [' + SUSER_NAME(grantee_principal_id) + ']'
-                        , [grantStatement] = 'GRANT ' + permission_name + ' ' + COALESCE(OBJECT_NAME(major_id),'') + ' TO [' + SUSER_NAME(grantee_principal_id) + ']'
+                        , [revokeStatement] = 'REVOKE ' + permission_name + ' ' + COALESCE(QUOTENAME(OBJECT_NAME(major_id)),'') + ' FROM ' + QUOTENAME(SUSER_NAME(grantee_principal_id))
+                        , [grantStatement] = 'GRANT ' + permission_name + ' ' + COALESCE(QUOTENAME(OBJECT_NAME(major_id)),'') + ' TO ' + QUOTENAME(SUSER_NAME(grantee_principal_id))
                             + CASE WHEN sp.state_desc = 'GRANT_WITH_GRANT_OPTION' THEN ' WITH GRANT OPTION' ELSE '' END
                     FROM sys.server_permissions sp
                         JOIN sys.server_principals pr ON pr.principal_id = sp.grantee_principal_id
@@ -196,11 +196,11 @@ function Get-DbaPermission {
                                             END
                     , [Grantee] = USER_NAME(grantee_principal_id)
                     , [GranteeType] = pr.type_desc
-                    , [RevokeStatement] = CASE WHEN class = 3 THEN 'REVOKE ' + permission_name + ' ON Schema::[' + ISNULL(SCHEMA_NAME(dp.major_id) COLLATE DATABASE_DEFAULT,'') + '] FROM [' + USER_NAME(grantee_principal_id) +']'
-                                            ELSE 'REVOKE ' + permission_name + ' ON [' + ISNULL(SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT+'].[','')+OBJECT_NAME(major_id)+ '] FROM [' + USER_NAME(grantee_principal_id) +']'
+                    , [RevokeStatement] = CASE WHEN class = 3 THEN 'REVOKE ' + permission_name + ' ON Schema::' + QUOTENAME(ISNULL(SCHEMA_NAME(dp.major_id) COLLATE DATABASE_DEFAULT,'')) + ' FROM ' + QUOTENAME(USER_NAME(grantee_principal_id))
+                                            ELSE 'REVOKE ' + permission_name + ' ON ' + ISNULL(QUOTENAME(SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT) + '.','') + QUOTENAME(OBJECT_NAME(major_id)) + ' FROM ' + QUOTENAME(USER_NAME(grantee_principal_id))
                                             END
-                    , [GrantStatement] = CASE WHEN class = 3 THEN state_desc + ' ' + permission_name + ' ON Schema::[' + ISNULL(SCHEMA_NAME(dp.major_id) COLLATE DATABASE_DEFAULT,'') + '] TO [' + USER_NAME(grantee_principal_id) + ']'
-                                            ELSE state_desc + ' ' + permission_name + ' ON [' + ISNULL(SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT+'].[','')+OBJECT_NAME(major_id)+ '] TO [' + USER_NAME(grantee_principal_id) + ']'
+                    , [GrantStatement] = CASE WHEN class = 3 THEN state_desc + ' ' + permission_name + ' ON Schema::' + QUOTENAME(ISNULL(SCHEMA_NAME(dp.major_id) COLLATE DATABASE_DEFAULT,'')) + ' TO ' + QUOTENAME(USER_NAME(grantee_principal_id))
+                                            ELSE state_desc + ' ' + permission_name + ' ON ' + ISNULL(QUOTENAME(SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT) + '.','') + QUOTENAME(OBJECT_NAME(major_id)) + ' TO ' + QUOTENAME(USER_NAME(grantee_principal_id))
                                             END
                         + CASE WHEN dp.state_desc = 'GRANT_WITH_GRANT_OPTION' THEN ' WITH GRANT OPTION' ELSE '' END
                     FROM sys.database_permissions dp

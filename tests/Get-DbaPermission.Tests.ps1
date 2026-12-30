@@ -186,3 +186,63 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 }
+
+Describe $CommandName -Tag IntegrationTests {
+    Context "Statements for names with a closing bracket" {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddDbName = "dbatoolsci_permission_$(Get-Random)"
+            $oddRole = "dbatoolsci_odd's]role_$(Get-Random)"
+            $quotedRole = "[$($oddRole.Replace("]", "]]"))]"
+            $quotedSchema = "[odd's]]schema]"
+            $quotedTable = "$quotedSchema.[odd's]]table]"
+
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $oddDbName
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "CREATE SERVER ROLE $quotedRole; GRANT VIEW SERVER STATE TO $quotedRole"
+            foreach ($setupQuery in "CREATE ROLE $quotedRole", "CREATE SCHEMA $quotedSchema", "CREATE TABLE $quotedTable (id INT)", "GRANT SELECT ON $quotedTable TO $quotedRole", "GRANT EXECUTE ON SCHEMA::$quotedSchema TO $quotedRole") {
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -Query $setupQuery
+            }
+
+            # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $oddPermissions = Get-DbaPermission -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -IncludeServerLevel | Where-Object Grantee -eq $oddRole
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "DROP SERVER ROLE $quotedRole"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "quotes the names in the statements for <Name>" -ForEach @(
+            @{ Name = "a server permission"; Permission = "VIEW SERVER STATE" }
+            @{ Name = "a table"; Permission = "SELECT" }
+            @{ Name = "a schema"; Permission = "EXECUTE" }
+        ) {
+            $permissionRow = @($oddPermissions | Where-Object PermissionName -eq $Permission)
+            $permissionRow | Should -HaveCount 1
+
+            # The statements are run, so the server decides whether they are right
+            $splatStatement = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = if ($permissionRow[0].Database) { $oddDbName } else { "master" }
+                EnableException = $true
+            }
+            $countQuery = "SELECT (SELECT COUNT(*) FROM sys.database_permissions WHERE USER_NAME(grantee_principal_id) = @role AND permission_name = @permission)"
+            $countQuery += " + (SELECT COUNT(*) FROM sys.server_permissions WHERE SUSER_NAME(grantee_principal_id) = @role AND permission_name = @permission) AS permissions"
+            $parameters = @{ role = $oddRole; permission = $Permission }
+
+            Invoke-DbaQuery @splatStatement -Query $permissionRow[0].RevokeStatement
+            (Invoke-DbaQuery @splatStatement -Query $countQuery -SqlParameter $parameters).permissions | Should -Be 0
+            Invoke-DbaQuery @splatStatement -Query $permissionRow[0].GrantStatement
+            (Invoke-DbaQuery @splatStatement -Query $countQuery -SqlParameter $parameters).permissions | Should -Be 1
+        }
+    }
+}
