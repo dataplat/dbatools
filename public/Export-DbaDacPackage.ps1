@@ -347,6 +347,7 @@ WHERE database_id > 4  -- Exclude system databases (master=1, tempdb=2, model=3,
                     # Inside a quoted argument of the command line a " is written as \", and the backslashes in front of a " are doubled
                     $cmdFilePath = $FilePath -replace "(\\*)`"", "`$1`$1\`"" -replace "(\\+)$", "`$1`$1"
 
+                    $responseFile = $null
                     try {
                         # Other users can see the command line of a process, and the connection string can contain a password.
                         # So SqlPackage reads it from a response file. GetTempFileName creates a file that only the current user can read on Linux and macOS,
@@ -380,8 +381,12 @@ WHERE database_id > 4  -- Exclude system databases (master=1, tempdb=2, model=3,
                         Stop-Function -Message "SQLPackage Failure" -ErrorRecord $_ -Continue
                     } finally {
                         if ($responseFile) {
-                            Remove-Item -LiteralPath $responseFile -ErrorAction SilentlyContinue
-                            $responseFile = $null
+                            # Remove-Item would leave the file, and with it the password, when $WhatIfPreference is set
+                            try {
+                                [System.IO.File]::Delete($responseFile)
+                            } catch {
+                                Write-Message -Level Warning -Message "Could not remove the temporary file $responseFile, which can contain a password. Please remove it: $($_.Exception.Message)"
+                            }
                         }
                     }
 

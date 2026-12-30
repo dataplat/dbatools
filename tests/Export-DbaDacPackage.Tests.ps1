@@ -312,6 +312,12 @@ Describe $CommandName -Tag IntegrationTests {
             $fakeContent = "@echo off", "echo commandline: %*", "set file=%~3", "type `"%file:~1%`" 2>nul", "exit /b 0"
             Set-Content -Path $fakeSqlPackage -Value $fakeContent -Encoding Ascii
 
+            # These replacements write down the name of the response file, one of them fails afterwards
+            foreach ($exitCode in 0, 1) {
+                $exitContent = "@echo off", "echo %~3> `"%~dp0responsefile$exitCode.txt`"", "exit /b $exitCode"
+                Set-Content -Path "$testFolder\fakesqlpackage$exitCode.cmd" -Value $exitContent -Encoding Ascii
+            }
+
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
 
@@ -342,6 +348,35 @@ Describe $CommandName -Tag IntegrationTests {
 
             $commandLine -match '"@([^"]+)"' | Should -BeTrue
             Test-Path -LiteralPath $Matches[1] | Should -BeFalse
+        }
+
+        It "is not left in a file with WhatIfPreference when the exit code of SqlPackage is <ExitCode>" -ForEach @(
+            @{ ExitCode = 0; WarningCount = 0 }
+            @{ ExitCode = 1; WarningCount = 1 }
+        ) {
+            $exitSqlPackage = "$testFolder\fakesqlpackage$ExitCode.cmd"
+            Mock -CommandName Get-DbaSqlPackagePath -ModuleName dbatools -MockWith { $exitSqlPackage }
+            $splatExitExport = @{
+                SqlInstance        = $TestConfig.InstanceSingle
+                SqlCredential      = $sqlCredential
+                Database           = $dbname
+                Path               = $testFolder
+                ExtendedProperties = "/p:ExtractAllTableData=True"
+                WarningAction      = "SilentlyContinue"
+            }
+            # The command has no -WhatIf, but a module sees the global preference
+            $previousPreference = $global:WhatIfPreference
+            try {
+                $global:WhatIfPreference = $true
+                $null = Export-DbaDacPackage @splatExitExport
+            } finally {
+                $global:WhatIfPreference = $previousPreference
+            }
+            @($WarnVar).Count | Should -Be $WarningCount
+
+            $responseFileName = (Get-Content -Path "$testFolder\responsefile$ExitCode.txt").Trim().TrimStart("@")
+            $responseFileName | Should -Not -BeNullOrEmpty
+            Test-Path -LiteralPath $responseFileName | Should -BeFalse
         }
     }
 }
