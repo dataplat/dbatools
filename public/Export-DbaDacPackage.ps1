@@ -275,10 +275,12 @@ WHERE database_id > 4  -- Exclude system databases (master=1, tempdb=2, model=3,
             foreach ($db in $dbs) {
                 $resultstime = [diagnostics.stopwatch]::StartNew()
                 $dbName = $db.name
-                $connstring = $server.ConnectionContext.ConnectionString | Convert-ConnectionString
-                if ($connstring -notmatch 'Database=') {
-                    $connstring = "$connstring;Database=$dbName"
-                }
+                # The builder quotes the name of the database where the syntax of a connection string needs it
+                $connStringBuilder = New-Object -TypeName System.Data.Common.DbConnectionStringBuilder
+                $connStringBuilder.set_ConnectionString(($server.ConnectionContext.ConnectionString | Convert-ConnectionString))
+                $null = $connStringBuilder.Remove("Database")
+                $connStringBuilder.set_Item("Initial Catalog", $dbName)
+                $connstring = $connStringBuilder.get_ConnectionString()
                 Write-Message -Level Verbose -Message "Using DacFx connection to $instance for database $dbName"
 
                 if ($Type -eq 'Dacpac') {
@@ -334,9 +336,11 @@ WHERE database_id > 4  -- Exclude system databases (master=1, tempdb=2, model=3,
                 } elseif ($PsCmdlet.ParameterSetName -eq 'CMD') {
                     if ($Type -eq 'Dacpac') { $action = 'Extract' }
                     elseif ($Type -eq 'Bacpac') { $action = 'Export' }
-                    $cmdConnString = $connstring.Replace('"', "'")
+                    # Inside a quoted argument a " is written as \", and the backslashes in front of a " are doubled
+                    $cmdConnString = $connstring -replace "(\\*)`"", "`$1`$1\`"" -replace "(\\+)$", "`$1`$1"
+                    $cmdFilePath = $FilePath -replace "(\\*)`"", "`$1`$1\`"" -replace "(\\+)$", "`$1`$1"
 
-                    $sqlPackageArgs = "/action:$action /tf:""$FilePath"" /SourceConnectionString:""$cmdConnString"" $ExtendedParameters $ExtendedProperties"
+                    $sqlPackageArgs = "/action:$action /tf:""$cmdFilePath"" /SourceConnectionString:""$cmdConnString"" $ExtendedParameters $ExtendedProperties"
 
                     try {
                         $startprocess = New-Object System.Diagnostics.ProcessStartInfo

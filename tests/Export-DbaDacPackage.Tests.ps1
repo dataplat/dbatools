@@ -255,4 +255,44 @@ Describe $CommandName -Tag IntegrationTests {
             ($WarnVar -join " ") | Should -BeLike "*Either -Database or -AllUserDatabases should be specified*"
         }
     }
+
+    Context "Database name with characters that have a meaning in a connection string" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddDbName = "dbatoolsci_odd's;Connect Timeout=x`"_$(Get-Random)"
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $oddDbName
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -Query $createTableSql
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "exports a dacpac" {
+            $results = Export-DbaDacPackage -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -Path $testFolder
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Database | Should -Be $oddDbName
+            Test-Path -LiteralPath $results.Path | Should -BeTrue
+        }
+
+        It "uses EXE to extract dacpac" {
+            $splatOddExtended = @{
+                SqlInstance        = $TestConfig.InstanceSingle
+                Database           = $oddDbName
+                Path               = $testFolder
+                ExtendedProperties = "/p:ExtractAllTableData=True"
+            }
+            $results = Export-DbaDacPackage @splatOddExtended
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Database | Should -Be $oddDbName
+            Test-Path -LiteralPath $results.Path | Should -BeTrue
+        }
+    }
 }
