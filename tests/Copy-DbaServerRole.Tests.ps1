@@ -107,4 +107,55 @@ Describe $CommandName -Tag IntegrationTests {
             $roleResults.Name | Should -Contain $testRoleName
         }
     }
+
+    Context "When copying the permissions of server roles" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddRoleName = "dbatoolsci_odd's]role_$(Get-Random)"
+            $quotedOddRole = "[$($oddRoleName.Replace("]", "]]"))]"
+            $sameRoleName = "dbatoolsci_samename_$(Get-Random)"
+            $permissionDbName = "dbatoolsci_serverrole_$(Get-Random)"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query "CREATE SERVER ROLE $quotedOddRole; GRANT CONNECT ANY DATABASE TO $quotedOddRole"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query "CREATE SERVER ROLE $sameRoleName; GRANT CONNECT ANY DATABASE TO $sameRoleName"
+
+            # A database role with the name of the server role, and a permission that only makes sense in this database
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceCopy1 -Name $permissionDbName
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Database $permissionDbName -Query "CREATE ROLE $sameRoleName; CREATE TABLE dbo.dbatoolsci_table (id INT); GRANT SELECT ON dbo.dbatoolsci_table TO $sameRoleName"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $permissionQuery = "SELECT permission_name FROM sys.server_permissions WHERE SUSER_NAME(grantee_principal_id) = @role"
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceCopy1 -Database $permissionDbName
+            foreach ($instance in $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2) {
+                foreach ($quotedRole in $quotedOddRole, "[$sameRoleName]") {
+                    $dropQuery = "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE QUOTENAME(name) = N'$($quotedRole.Replace("'", "''"))') DROP SERVER ROLE $quotedRole"
+                    $null = Invoke-DbaQuery -SqlInstance $instance -Query $dropQuery
+                }
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Should copy the permission of a role with a closing bracket in its name" {
+            $results = Copy-DbaServerRole -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 -ServerRole $oddRoleName
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Status | Should -Be "Successful"
+            $permissions = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $permissionQuery -SqlParameter @{ role = $oddRoleName }
+            $permissions.permission_name | Should -Be "CONNECT ANY DATABASE"
+        }
+
+        It "Should not use the permissions of a database role with the same name" {
+            $results = Copy-DbaServerRole -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 -ServerRole $sameRoleName
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Status | Should -Be "Successful"
+            $permissions = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $permissionQuery -SqlParameter @{ role = $sameRoleName }
+            $permissions.permission_name | Should -Be "CONNECT ANY DATABASE"
+        }
+    }
 }
