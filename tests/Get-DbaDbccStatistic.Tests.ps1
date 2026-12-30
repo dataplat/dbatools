@@ -195,4 +195,57 @@ Describe $CommandName -Tag IntegrationTests {
             $result.Count | Should -BeGreaterThan 0
         }
     }
+
+    Context "Names with an apostrophe or a closing bracket" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddSchema = "dbatoolsci_odd's]schema"
+            $oddTable = "dbatoolsci_odd's].table"
+            $oddStatistic = "dbatoolsci_odd's]statistic"
+            $oddObject = "$oddSchema.$oddTable"
+            $quotedSchema = "[$($oddSchema.Replace("]", "]]"))]"
+            $quotedObject = "$quotedSchema.[$($oddTable.Replace("]", "]]"))]"
+            $null = $server.Query("CREATE SCHEMA $quotedSchema", $dbname)
+            $null = $server.Query("CREATE TABLE $quotedObject (id INT); INSERT INTO $quotedObject VALUES (1), (2)", $dbname)
+            $null = $server.Query("CREATE STATISTICS [$($oddStatistic.Replace("]", "]]"))] ON $quotedObject (id)", $dbname)
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = $server.Query("DROP TABLE $quotedObject; DROP SCHEMA $quotedSchema", $dbname)
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "returns the statistic when all statistics of the database are read" {
+            $results = @(Get-DbaDbccStatistic -SqlInstance $TestConfig.InstanceSingle -Database $dbname)
+            $WarnVar | Should -BeNullOrEmpty
+            $results | Should -HaveCount 4
+            $oddResult = @($results | Where-Object Object -eq $oddObject)
+            $oddResult | Should -HaveCount 1
+            $oddResult[0].Target | Should -Be $oddStatistic
+            $oddResult[0].Name | Should -Be $oddStatistic
+            $oddResult[0].Rows | Should -Be 2
+        }
+
+        It "finds the table by its name with and without the schema" {
+            foreach ($objectName in $oddObject, $oddTable) {
+                $results = @(Get-DbaDbccStatistic -SqlInstance $TestConfig.InstanceSingle -Database $dbname -Object $objectName)
+                $WarnVar | Should -BeNullOrEmpty
+                $results | Should -HaveCount 1
+                $results[0].Name | Should -Be $oddStatistic
+            }
+        }
+
+        It "reads the statistic given with -Object and -Target" {
+            $results = @(Get-DbaDbccStatistic -SqlInstance $TestConfig.InstanceSingle -Database $dbname -Object $quotedObject -Target $oddStatistic)
+            $WarnVar | Should -BeNullOrEmpty
+            $results | Should -HaveCount 1
+            $results[0].Name | Should -Be $oddStatistic
+        }
+    }
 }
