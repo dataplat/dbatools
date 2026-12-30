@@ -386,7 +386,7 @@ function Copy-DbaDbTableData {
             $server = $sqlObject.Parent.Parent
 
             if ((Test-Bound -Not -ParameterName DestinationTable)) {
-                $DestinationTable = '[' + $sqlObject.Schema + '].[' + $sqlObject.Name + ']'
+                $DestinationTable = "[$($sqlObject.Schema.Replace("]", "]]"))].[$($sqlObject.Name.Replace("]", "]]"))]"
             }
 
             $newTableParts = Get-ObjectNameParts -ObjectName $DestinationTable
@@ -431,8 +431,8 @@ function Copy-DbaDbTableData {
                         }
                         if ( Test-Bound -ParameterName View ) {
                             #select view into tempdb to generate script
-                            $tempTableName = "$($sqlObject.Name)_table"
-                            $createquery = "SELECT * INTO tempdb..$tempTableName FROM [$($sqlObject.Schema)].[$($sqlObject.Name)] WHERE 1=2"
+                            $tempTableName = "[$($sqlObject.Name.Replace("]", "]]"))_table]"
+                            $createquery = "SELECT * INTO tempdb..$tempTableName FROM [$($sqlObject.Schema.Replace("]", "]]"))].[$($sqlObject.Name.Replace("]", "]]"))] WHERE 1=2"
                             Invoke-DbaQuery -SqlInstance $server -Database $Database -Query $createquery -EnableException
                             #refreshing table list to make sure get-dbadbtable will find the new table
                             $server.Databases['tempdb'].Tables.Refresh($true)
@@ -551,15 +551,21 @@ function Copy-DbaDbTableData {
                         }
 
                         if (-not $isExternalTableScript) {
+                            # The names in the script are quoted, so they are searched for and written with a doubled ].
+                            # A $ is doubled as well, because the replacement text of -replace gives it a meaning of its own.
+                            $schemaNameToReplace = $schemaNameToReplace.Replace("]", "]]")
+                            $tableNameToReplace = $tableNameToReplace.Replace("]", "]]")
                             #replacing table name
                             if ($newTableParts.Name) {
+                                $newTableName = $newTableParts.Name.Replace("]", "]]")
                                 $rX = "(CREATE|ALTER)( TABLE \[$([regex]::Escape($schemaNameToReplace))\]\.\[)$([regex]::Escape($tableNameToReplace))(\])"
-                                $tablescript = $tablescript -replace $rX, "`${1}`${2}$($newTableParts.Name)`${3}"
+                                $tablescript = $tablescript -replace $rX, "`${1}`${2}$($newTableName.Replace("`$", "`$`$"))`${3}"
                             }
                             #replacing table schema
                             if ($newTableParts.Schema) {
-                                $rX = "(CREATE|ALTER)( TABLE \[)$([regex]::Escape($schemaNameToReplace))(\]\.\[$([regex]::Escape($newTableParts.Name))\])"
-                                $tablescript = $tablescript -replace $rX, "`${1}`${2}$($newTableParts.Schema)`${3}"
+                                $newTableSchema = $newTableParts.Schema.Replace("]", "]]")
+                                $rX = "(CREATE|ALTER)( TABLE \[)$([regex]::Escape($schemaNameToReplace))(\]\.\[$([regex]::Escape($newTableName))\])"
+                                $tablescript = $tablescript -replace $rX, "`${1}`${2}$($newTableSchema.Replace("`$", "`$`$"))`${3}"
                             }
                         }
 
@@ -610,7 +616,7 @@ function Copy-DbaDbTableData {
                     $clusteredIndex = $sqlObject.Indexes | Where-Object IsClustered -eq $true | Select-Object -First 1
                     if ($clusteredIndex) {
                         $orderColumns = $clusteredIndex.IndexedColumns | Sort-Object IndexKeyPosition | ForEach-Object {
-                            $colName = $_.Name
+                            $colName = $_.Name.Replace("]", "]]")
                             $descending = if ($_.Descending) { " DESC" } else { "" }
                             "[$colName]$descending"
                         }
@@ -625,7 +631,7 @@ function Copy-DbaDbTableData {
                         $primaryKey = $sqlObject.Indexes | Where-Object IndexKeyType -eq "DriPrimaryKey" | Select-Object -First 1
                         if ($primaryKey) {
                             $orderColumns = $primaryKey.IndexedColumns | Sort-Object IndexKeyPosition | ForEach-Object {
-                                $colName = $_.Name
+                                $colName = $_.Name.Replace("]", "]]")
                                 $descending = if ($_.Descending) { " DESC" } else { "" }
                                 "[$colName]$descending"
                             }
@@ -640,7 +646,7 @@ function Copy-DbaDbTableData {
                     if (-not $orderByClause -and $KeepIdentity) {
                         $identityColumn = $sqlObject.Columns | Where-Object Identity -eq $true | Select-Object -First 1
                         if ($identityColumn) {
-                            $orderByClause = " ORDER BY [$($identityColumn.Name)]"
+                            $orderByClause = " ORDER BY [$($identityColumn.Name.Replace("]", "]]"))]"
                             Write-Message -Level Verbose -Message "Using identity column for ordering: $orderByClause"
                         }
                     }
