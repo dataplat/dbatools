@@ -180,7 +180,7 @@ function Get-DbaDbExtentDiff {
                         $sizeTotal = $sizeTotal + $results.size / 8
                         while ($extentID -lt $results.size) {
                             $pageID = $extentID + 6
-                            $DBCCPageQuery = "DBCC PAGE ('$($results.dbname)', $($results.file_id), $pageID, 3)  WITH TABLERESULTS, NO_INFOMSGS"
+                            $DBCCPageQuery = "DBCC PAGE ($($results.database_id), $($results.file_id), $pageID, 3)  WITH TABLERESULTS, NO_INFOMSGS"
                             $DBCCPageResults = $server.Query($DBCCPageQuery)
                             $dbExtents += $DBCCPageResults | Where-Object { $_.VALUE -eq '    CHANGED' -And $_.ParentObject -like 'DIFF_MAP*' }
                             $extentID = $extentID + 511232
