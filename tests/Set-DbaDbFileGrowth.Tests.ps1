@@ -87,4 +87,25 @@ Describe $CommandName -Tag IntegrationTests {
             $result.Database | Should -Be $testDbName
         }
     }
+
+    Context "Logical file name with an apostrophe and a closing bracket" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddFileName = "dbatoolsci_odd's]file"
+            $server = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            $null = $server.Query("ALTER DATABASE [$testDbName] MODIFY FILE (NAME = N'$testDbName', NEWNAME = N'$($oddFileName.Replace("'", "''"))')")
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "sets the growth of the file" {
+            $results = @(Set-DbaDbFileGrowth -SqlInstance $TestConfig.InstanceSingle -Database $testDbName -FileType Data -Growth 128)
+            $WarnVar | Should -BeNullOrEmpty
+            $results | Should -HaveCount 1
+            $results[0].File | Should -Be $oddFileName
+            # The growth is stored in pages of 8 KB
+            $server.Query("SELECT growth FROM sys.database_files WHERE type = 0", $testDbName).growth | Should -Be 16384
+        }
+    }
 }
