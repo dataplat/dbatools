@@ -57,9 +57,13 @@ Describe $CommandName -Tag UnitTests {
             $parallelBlockStart = $commandText.IndexOf("# Step 3: Create a database encryption key in the target database if needed")
             $parallelBlockLength = [Math]::Min(500, $commandText.Length - $parallelBlockStart)
             $parallelBlockText = $commandText.Substring($parallelBlockStart, $parallelBlockLength)
-            $expectedText = "foreach (" + [char]36 + "db in " + [char]36 + "databases)"
+            $expectedText = "foreach (" + [char]36 + "db in " + [char]36 + "confirmedDatabases)"
 
             $parallelBlockText | Should -Match ([regex]::Escape($expectedText))
+
+            # The confirmed databases are taken from the filtered list
+            $expectedSource = [char]36 + "confirmedDatabases = foreach (" + [char]36 + "db in " + [char]36 + "databases)"
+            $commandText | Should -Match ([regex]::Escape($expectedSource))
         }
     }
 }
