@@ -200,7 +200,7 @@ Describe $CommandName -Tag IntegrationTests {
             $quotedTable = "$quotedSchema.[odd's]]table]"
 
             $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $oddDbName
-            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "CREATE SERVER ROLE $quotedRole; GRANT VIEW SERVER STATE TO $quotedRole"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "CREATE SERVER ROLE $quotedRole; GRANT VIEW SERVER STATE TO $quotedRole; DENY ALTER ANY LOGIN TO $quotedRole; GRANT VIEW ANY DEFINITION TO $quotedRole WITH GRANT OPTION"
             foreach ($setupQuery in "CREATE ROLE $quotedRole", "CREATE SCHEMA $quotedSchema", "CREATE TABLE $quotedTable (id INT)", "GRANT SELECT ON $quotedTable TO $quotedRole", "GRANT EXECUTE ON SCHEMA::$quotedSchema TO $quotedRole") {
                 $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -Query $setupQuery
             }
@@ -243,6 +243,24 @@ Describe $CommandName -Tag IntegrationTests {
             (Invoke-DbaQuery @splatStatement -Query $countQuery -SqlParameter $parameters).permissions | Should -Be 0
             Invoke-DbaQuery @splatStatement -Query $permissionRow[0].GrantStatement
             (Invoke-DbaQuery @splatStatement -Query $countQuery -SqlParameter $parameters).permissions | Should -Be 1
+        }
+
+        It "keeps the state <State> of a server permission in the statement" -ForEach @(
+            @{ State = "DENY"; Permission = "ALTER ANY LOGIN" }
+            @{ State = "GRANT_WITH_GRANT_OPTION"; Permission = "VIEW ANY DEFINITION" }
+        ) {
+            $permissionRow = @($oddPermissions | Where-Object PermissionName -eq $Permission)
+            $permissionRow | Should -HaveCount 1
+            $permissionRow[0].PermState | Should -Be $State
+
+            $splatState = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                EnableException = $true
+            }
+            $stateQuery = "SELECT state_desc FROM sys.server_permissions WHERE SUSER_NAME(grantee_principal_id) = @role AND permission_name = @permission"
+            Invoke-DbaQuery @splatState -Query "REVOKE $Permission TO $quotedRole CASCADE"
+            Invoke-DbaQuery @splatState -Query $permissionRow[0].GrantStatement
+            (Invoke-DbaQuery @splatState -Query $stateQuery -SqlParameter @{ role = $oddRole; permission = $Permission }).state_desc | Should -Be $State
         }
     }
 }

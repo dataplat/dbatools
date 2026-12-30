@@ -115,9 +115,11 @@ Describe $CommandName -Tag IntegrationTests {
             $oddRoleName = "dbatoolsci_odd's]role_$(Get-Random)"
             $quotedOddRole = "[$($oddRoleName.Replace("]", "]]"))]"
             $sameRoleName = "dbatoolsci_samename_$(Get-Random)"
+            $denyRoleName = "dbatoolsci_deny_$(Get-Random)"
             $permissionDbName = "dbatoolsci_serverrole_$(Get-Random)"
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query "CREATE SERVER ROLE $quotedOddRole; GRANT CONNECT ANY DATABASE TO $quotedOddRole"
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query "CREATE SERVER ROLE $sameRoleName; GRANT CONNECT ANY DATABASE TO $sameRoleName"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query "CREATE SERVER ROLE $denyRoleName; DENY ALTER ANY LOGIN TO $denyRoleName; GRANT VIEW SERVER STATE TO $denyRoleName"
 
             # A database role with the name of the server role, and a permission that only makes sense in this database
             $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceCopy1 -Name $permissionDbName
@@ -133,7 +135,7 @@ Describe $CommandName -Tag IntegrationTests {
 
             $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceCopy1 -Database $permissionDbName
             foreach ($instance in $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2) {
-                foreach ($quotedRole in $quotedOddRole, "[$sameRoleName]") {
+                foreach ($quotedRole in $quotedOddRole, "[$sameRoleName]", "[$denyRoleName]") {
                     $dropQuery = "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE QUOTENAME(name) = N'$($quotedRole.Replace("'", "''"))') DROP SERVER ROLE $quotedRole"
                     $null = Invoke-DbaQuery -SqlInstance $instance -Query $dropQuery
                 }
@@ -148,6 +150,15 @@ Describe $CommandName -Tag IntegrationTests {
             $results.Status | Should -Be "Successful"
             $permissions = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $permissionQuery -SqlParameter @{ role = $oddRoleName }
             $permissions.permission_name | Should -Be "CONNECT ANY DATABASE"
+        }
+
+        It "Should copy a denied permission as denied" {
+            $results = Copy-DbaServerRole -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 -ServerRole $denyRoleName
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Status | Should -Be "Successful"
+            $stateQuery = "SELECT state_desc + ' ' + permission_name AS permission FROM sys.server_permissions WHERE SUSER_NAME(grantee_principal_id) = @role ORDER BY permission_name"
+            $permissions = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $stateQuery -SqlParameter @{ role = $denyRoleName }
+            $permissions.permission | Should -Be @("DENY ALTER ANY LOGIN", "GRANT VIEW SERVER STATE")
         }
 
         It "Should not use the permissions of a database role with the same name" {

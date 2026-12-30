@@ -77,7 +77,7 @@ function Get-DbaPermission {
         - Grantee: The name of the principal (login, user, or role) that has the permission (server-level) or the user/role in the database (database-level)
         - GranteeType: The type of principal - 'LOGIN', 'USER', 'APPLICATION ROLE', 'ROLE', 'DATABASE OWNER (dbo user)', 'DATABASE OWNER (db_owner role)', 'SCHEMA OWNER', or fixed role type
         - RevokeStatement: T-SQL REVOKE statement that can be used to revoke this permission; empty string for implicit permissions
-        - GrantStatement: T-SQL GRANT or GRANT WITH GRANT OPTION statement that can be used to grant this permission; empty string for implicit permissions and fixed role permissions
+        - GrantStatement: T-SQL GRANT, GRANT WITH GRANT OPTION or DENY statement, depending on PermState, that can be used to set this permission; empty string for implicit permissions and fixed role permissions
 
         Output Conditions:
         - Server-level permissions: Only included when -IncludeServerLevel switch is specified; Database column is empty
@@ -141,7 +141,7 @@ function Get-DbaPermission {
                         , [Grantee] = SUSER_NAME(grantee_principal_id)
                         , [GranteeType] = pr.type_desc
                         , [revokeStatement] = 'REVOKE ' + permission_name + ' ' + COALESCE(QUOTENAME(OBJECT_NAME(major_id)),'') + ' FROM ' + QUOTENAME(SUSER_NAME(grantee_principal_id))
-                        , [grantStatement] = 'GRANT ' + permission_name + ' ' + COALESCE(QUOTENAME(OBJECT_NAME(major_id)),'') + ' TO ' + QUOTENAME(SUSER_NAME(grantee_principal_id))
+                        , [grantStatement] = CASE WHEN sp.state_desc = 'DENY' THEN 'DENY ' ELSE 'GRANT ' END + permission_name + ' ' + COALESCE(QUOTENAME(OBJECT_NAME(major_id)),'') + ' TO ' + QUOTENAME(SUSER_NAME(grantee_principal_id))
                             + CASE WHEN sp.state_desc = 'GRANT_WITH_GRANT_OPTION' THEN ' WITH GRANT OPTION' ELSE '' END
                     FROM sys.server_permissions sp
                         JOIN sys.server_principals pr ON pr.principal_id = sp.grantee_principal_id
