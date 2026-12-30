@@ -213,10 +213,18 @@ Describe $CommandName -Tag IntegrationTests {
                 $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -Query $setupQuery
             }
 
+            # Permissions on single columns, for a role of their own
+            $columnTable = "$quotedSchema.columntable"
+            $bothColumns = "([odd's]]id], other)"
+            foreach ($columnSetupQuery in "CREATE ROLE columnrole", "CREATE TABLE $columnTable ([odd's]]id] INT, other INT)", "GRANT SELECT ON $columnTable $bothColumns TO columnrole", "GRANT UPDATE ON $columnTable $bothColumns TO columnrole WITH GRANT OPTION", "DENY REFERENCES ON $columnTable $bothColumns TO columnrole") {
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -Query $columnSetupQuery
+            }
+
             # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
 
             $oddPermissions = Get-DbaPermission -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -IncludeServerLevel | Where-Object Grantee -eq $oddRole
+            $columnPermissions = Get-DbaPermission -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName | Where-Object Grantee -eq "columnrole"
         }
 
         AfterAll {
@@ -273,6 +281,30 @@ Describe $CommandName -Tag IntegrationTests {
             Invoke-DbaQuery @splatGrantOption -Query "$($permissionRow[0].RevokeStatement) CASCADE"
             Invoke-DbaQuery @splatGrantOption -Query $permissionRow[0].GrantStatement
             (Invoke-DbaQuery @splatGrantOption -Query $stateQuery -SqlParameter @{ role = $oddRole; permission = $Permission }).state_desc | Should -Be "GRANT_WITH_GRANT_OPTION"
+        }
+
+        It "keeps the column in the statements for the state <State> of a column permission" -ForEach @(
+            @{ State = "GRANT"; Permission = "SELECT"; Cascade = "" }
+            @{ State = "GRANT_WITH_GRANT_OPTION"; Permission = "UPDATE"; Cascade = " CASCADE" }
+            @{ State = "DENY"; Permission = "REFERENCES"; Cascade = "" }
+        ) {
+            # Both columns have the permission, the statements are only for the first one
+            $columnRow = @($columnPermissions | Where-Object { $PSItem.PermissionName -eq $Permission -and $PSItem.GrantStatement.Contains("([odd's]]id])") })
+            $columnRow | Should -HaveCount 1
+            $columnRow[0].PermState | Should -Be $State
+
+            $splatColumn = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = $oddDbName
+                EnableException = $true
+            }
+            $columnQuery = "SELECT state_desc + ' ' + ISNULL(COL_NAME(major_id, minor_id), 'whole table') AS permission FROM sys.database_permissions"
+            $columnQuery += " WHERE USER_NAME(grantee_principal_id) = 'columnrole' AND permission_name = '$Permission' ORDER BY minor_id"
+
+            Invoke-DbaQuery @splatColumn -Query "$($columnRow[0].RevokeStatement)$Cascade"
+            (Invoke-DbaQuery @splatColumn -Query $columnQuery).permission | Should -Be "$State other"
+            Invoke-DbaQuery @splatColumn -Query $columnRow[0].GrantStatement
+            (Invoke-DbaQuery @splatColumn -Query $columnQuery).permission | Should -Be "$State odd's]id", "$State other"
         }
 
         It "returns the type of the securable of a server permission" {

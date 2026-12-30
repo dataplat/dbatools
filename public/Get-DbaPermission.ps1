@@ -202,10 +202,10 @@ function Get-DbaPermission {
                     , [Grantee] = USER_NAME(grantee_principal_id)
                     , [GranteeType] = pr.type_desc
                     , [RevokeStatement] = CASE WHEN class = 3 THEN 'REVOKE ' + permission_name + ' ON Schema::' + QUOTENAME(ISNULL(SCHEMA_NAME(dp.major_id) COLLATE DATABASE_DEFAULT,'')) + ' FROM ' + QUOTENAME(USER_NAME(grantee_principal_id))
-                                            ELSE 'REVOKE ' + permission_name + ' ON ' + ISNULL(QUOTENAME(SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT) + '.','') + QUOTENAME(OBJECT_NAME(major_id)) + ' FROM ' + QUOTENAME(USER_NAME(grantee_principal_id))
+                                            ELSE 'REVOKE ' + permission_name + ' ON ' + ISNULL(QUOTENAME(SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT) + '.','') + QUOTENAME(OBJECT_NAME(major_id)) + columnList.sqlText + ' FROM ' + QUOTENAME(USER_NAME(grantee_principal_id))
                                             END
                     , [GrantStatement] = CASE WHEN dp.state_desc = 'GRANT_WITH_GRANT_OPTION' THEN 'GRANT' ELSE dp.state_desc END + ' ' + CASE WHEN class = 3 THEN permission_name + ' ON Schema::' + QUOTENAME(ISNULL(SCHEMA_NAME(dp.major_id) COLLATE DATABASE_DEFAULT,'')) + ' TO ' + QUOTENAME(USER_NAME(grantee_principal_id))
-                                            ELSE permission_name + ' ON ' + ISNULL(QUOTENAME(SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT) + '.','') + QUOTENAME(OBJECT_NAME(major_id)) + ' TO ' + QUOTENAME(USER_NAME(grantee_principal_id))
+                                            ELSE permission_name + ' ON ' + ISNULL(QUOTENAME(SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT) + '.','') + QUOTENAME(OBJECT_NAME(major_id)) + columnList.sqlText + ' TO ' + QUOTENAME(USER_NAME(grantee_principal_id))
                                             END
                         + CASE WHEN dp.state_desc = 'GRANT_WITH_GRANT_OPTION' THEN ' WITH GRANT OPTION' ELSE '' END
                     FROM sys.database_permissions dp
@@ -213,6 +213,8 @@ function Get-DbaPermission {
                     LEFT OUTER JOIN sys.all_objects o ON (o.object_id = dp.major_id AND dp.class NOT IN (0, 3))
                     LEFT OUTER JOIN sys.schemas s ON s.schema_id = o.schema_id
                     LEFT OUTER JOIN sys.types t on t.user_type_id = dp.major_id
+                    -- Without the column the statement of a column permission would be for the whole table
+                    CROSS APPLY (SELECT CASE WHEN dp.class = 1 AND dp.minor_id > 0 THEN ' (' + QUOTENAME(COL_NAME(dp.major_id, dp.minor_id)) + ')' ELSE '' END AS sqlText) columnList
 
                 $ExcludeSystemObjectssql
 
