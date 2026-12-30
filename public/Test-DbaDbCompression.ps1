@@ -514,10 +514,6 @@ INTO @schema
 
 WHILE @@FETCH_STATUS = 0
 BEGIN
-    DECLARE @sqlcmd NVARCHAR(500)
-
-    SET @sqlcmd = 'EXEC sp_estimate_data_compression_savings ''' + @schema + ''', ''' + @tbname + ''', ''' + cast(@ixid AS VARCHAR) + ''', NULL, ''ROW''';
-
     INSERT INTO ##tmpEstimateRow (
         objname
         ,schname
@@ -528,9 +524,7 @@ BEGIN
         ,SampleCurrent
         ,SampleRequested
         )
-    EXECUTE sp_executesql @sqlcmd
-
-    SET @sqlcmd = 'EXEC sp_estimate_data_compression_savings ''' + @schema + ''', ''' + @tbname + ''', ''' + cast(@ixid AS VARCHAR) + ''', NULL, ''PAGE''';
+    EXEC sp_estimate_data_compression_savings @schema, @tbname, @ixid, NULL, N'ROW'
 
     INSERT INTO ##tmpEstimatePage (
         objname
@@ -542,7 +536,7 @@ BEGIN
         ,SampleCurrent
         ,SampleRequested
         )
-    EXECUTE sp_executesql @sqlcmd
+    EXEC sp_estimate_data_compression_savings @schema, @tbname, @ixid, NULL, N'PAGE'
 
     FETCH NEXT
     FROM cur
