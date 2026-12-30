@@ -133,6 +133,16 @@ Describe $CommandName -Tag IntegrationTests {
                 $parallelTestDatabases += New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle
             }
 
+            $passwd = ConvertTo-SecureString "dbatools.IO" -AsPlainText -Force
+            $splatParallelEncryption = @{
+                SqlInstance             = $TestConfig.InstanceSingle
+                Database                = $parallelTestDatabases.Name
+                MasterKeySecurePassword = $passwd
+                BackupSecurePassword    = $passwd
+                BackupPath              = $parallelBackupPath
+                Parallel                = $true
+            }
+
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
 
@@ -148,16 +158,59 @@ Describe $CommandName -Tag IntegrationTests {
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
 
-        It "should enable encryption with -Parallel switch" {
-            $passwd = ConvertTo-SecureString "dbatools.IO" -AsPlainText -Force
-            $splatParallelEncryption = @{
-                SqlInstance             = $TestConfig.InstanceSingle
-                Database                = $parallelTestDatabases.Name
-                MasterKeySecurePassword = $passwd
-                BackupSecurePassword    = $passwd
-                BackupPath              = $parallelBackupPath
-                Parallel                = $true
+        It "should change nothing with -Parallel and -WhatIf" {
+            $whatIfResults = Start-DbaDbEncryption @splatParallelEncryption -WhatIf
+            $WarnVar | Should -BeNullOrEmpty
+            $whatIfResults | Should -BeNullOrEmpty
+            # A database that is encrypted has a key as well, so this covers both
+            $splatEncryptionKeys = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = "master"
+                Query       = "SELECT DB_NAME(database_id) AS DatabaseName FROM sys.dm_database_encryption_keys"
             }
+            $databasesWithKey = (Invoke-DbaQuery @splatEncryptionKeys).DatabaseName
+            $databasesWithKey | Where-Object { $PSItem -in $parallelTestDatabases.Name } | Should -BeNullOrEmpty
+            Get-ChildItem -Path $parallelBackupPath | Should -BeNullOrEmpty
+        }
+
+        It "should ask for confirmation with -Parallel before it enables the encryption" {
+            # The command runs in a runspace of its own, created by the PowerShell API without a host. It has none of the
+            # default parameter values of the tests, so the command asks, and without a host the question is an error.
+            $askRunspace = [runspacefactory]::CreateRunspace()
+            $askRunspace.Open()
+            try {
+                $importShell = [powershell]::Create()
+                $importShell.Runspace = $askRunspace
+                $manifestPath = Join-Path -Path (Get-Module -Name $ModuleName | Where-Object ModuleType -eq "Script" | Select-Object -First 1).ModuleBase -ChildPath "$ModuleName.psd1"
+                $null = $importShell.AddCommand("Import-Module").AddParameter("Name", $manifestPath).Invoke()
+                $importShell.Dispose()
+
+                $splatAsk = $splatParallelEncryption.Clone()
+                if ($TestConfig.SqlCred) {
+                    $splatAsk.SqlCredential = $TestConfig.SqlCred
+                }
+                $askShell = [powershell]::Create()
+                $askShell.Runspace = $askRunspace
+                $null = $askShell.AddCommand("Start-DbaDbEncryption").AddParameters($splatAsk)
+                $null = $askShell.Invoke()
+                $askErrors = @($askShell.Streams.Error | ForEach-Object { "$PSItem" })
+                $askShell.Dispose()
+            } finally {
+                $askRunspace.Dispose()
+            }
+            $splatEncryptedDatabases = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = "master"
+                Query       = "SELECT name FROM sys.databases WHERE is_encrypted = 1"
+            }
+            $encryptedNames = (Invoke-DbaQuery @splatEncryptedDatabases).name
+            foreach ($parallelDb in $parallelTestDatabases) {
+                @($askErrors | Where-Object { $PSItem -like "*Enabling encryption on $($parallelDb.Name)*" }) | Should -HaveCount 1
+                $encryptedNames | Should -Not -Contain $parallelDb.Name
+            }
+        }
+
+        It "should enable encryption with -Parallel switch" {
             # Warnings during parallel execution are not catched in $WarnVar as they are in different runspaces
             $results = Start-DbaDbEncryption @splatParallelEncryption
             $WarnVar | Should -BeNullOrEmpty

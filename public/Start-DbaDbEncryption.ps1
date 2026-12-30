@@ -86,6 +86,7 @@ function Start-DbaDbEncryption {
         Use this when enabling encryption on multiple databases to improve performance.
         Shared resources (master keys and certificates) are created sequentially before parallel processing begins.
         Without this switch, databases are processed sequentially.
+        Asks for confirmation for every database of an instance before the first one is encrypted. Use -Confirm:$false in scripts that run unattended.
 
     .PARAMETER WhatIf
         Shows what would happen if the command were to run. No actions are actually performed.
@@ -557,6 +558,14 @@ function Start-DbaDbEncryption {
                     }
                 }
 
+                # The threads know nothing about -WhatIf and -Confirm, so every database is confirmed here, before the first
+                # thread starts: a prompt that is answered with a stop cannot interrupt a thread that is already running.
+                $confirmedDatabases = foreach ($db in $databases) {
+                    if ($PSCmdlet.ShouldProcess($servername, "Enabling encryption on $($db.Name)")) {
+                        $db
+                    }
+                }
+
                 # Create runspace pool with dbatools module imported
                 $initialSessionState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
                 $dbatools = Get-Module -Name dbatools
@@ -575,7 +584,7 @@ function Start-DbaDbEncryption {
                 # The finally disposes the threads and closes the pool also when Stop-Function throws under
                 # EnableException and when the pipeline stops early (Ctrl+C, Select-Object -First).
                 try {
-                    foreach ($db in $databases) {
+                    foreach ($db in $confirmedDatabases) {
                         $splatRunspace = @{
                             ServerName      = $servername
                             DatabaseName    = $db.Name
