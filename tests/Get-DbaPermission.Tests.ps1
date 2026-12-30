@@ -275,6 +275,15 @@ Describe $CommandName -Tag IntegrationTests {
             (Invoke-DbaQuery @splatGrantOption -Query $stateQuery -SqlParameter @{ role = $oddRole; permission = $Permission }).state_desc | Should -Be "GRANT_WITH_GRANT_OPTION"
         }
 
+        It "returns the type of the securable of a server permission" {
+            ($oddPermissions | Where-Object PermissionName -eq "IMPERSONATE").SecurableType | Should -Be "SERVER_PRINCIPAL"
+
+            # Every instance has these endpoints, and their ids are also ids of system tables
+            $endpointRows = @(Get-DbaPermission -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -IncludeServerLevel | Where-Object { $PSItem.Grantee -eq "public" -and $PSItem.Securable -in "TSQL Named Pipes", "TSQL Default VIA" })
+            $endpointRows | Should -Not -BeNullOrEmpty
+            $endpointRows.SecurableType | Select-Object -Unique | Should -Be "ENDPOINT"
+        }
+
         It "keeps the state <State> of a server permission in the statement" -ForEach @(
             @{ State = "DENY"; Permission = "ALTER ANY LOGIN" }
             @{ State = "GRANT_WITH_GRANT_OPTION"; Permission = "VIEW ANY DEFINITION" }

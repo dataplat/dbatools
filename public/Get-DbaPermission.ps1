@@ -130,7 +130,7 @@ function Get-DbaPermission {
                         , [Database] = ''
                         , [PermState] = state_desc
                         , [PermissionName] = permission_name
-                        , [SecurableType] = COALESCE(o.type_desc,sp.class_desc)
+                        , [SecurableType] = sp.class_desc
                         , [Securable] = CASE
                             WHEN class = 100 THEN @@SERVERNAME
                             WHEN class = 101 THEN SUSER_NAME(major_id)
@@ -145,7 +145,6 @@ function Get-DbaPermission {
                             + CASE WHEN sp.state_desc = 'GRANT_WITH_GRANT_OPTION' THEN ' WITH GRANT OPTION' ELSE '' END
                     FROM sys.server_permissions sp
                         JOIN sys.server_principals pr ON pr.principal_id = sp.grantee_principal_id
-                        LEFT OUTER JOIN sys.all_objects o ON o.object_id = sp.major_id
                         CROSS APPLY (SELECT CASE
                             WHEN class = 101 THEN (SELECT CASE WHEN securable.type = 'R' THEN 'ON SERVER ROLE::' ELSE 'ON LOGIN::' END + QUOTENAME(securable.name) COLLATE DATABASE_DEFAULT FROM sys.server_principals securable WHERE securable.principal_id = major_id)
                             WHEN class = 105 THEN (SELECT TOP (1) 'ON ENDPOINT::' + QUOTENAME(name) COLLATE DATABASE_DEFAULT FROM sys.endpoints WHERE endpoint_id = major_id)
