@@ -363,7 +363,7 @@ function Set-DbaDbCompression {
                                             if ($SortInTempDB) {
                                                 $withOptions += "SORT_IN_TEMPDB = ON"
                                             }
-                                            $query = "ALTER INDEX [$($index.Name)] ON $($index.Parent) REBUILD PARTITION = ALL WITH ($($withOptions -join ", "))"
+                                            $query = "ALTER INDEX [$($index.Name.Replace("]", "]]"))] ON $($index.Parent) REBUILD PARTITION = ALL WITH ($($withOptions -join ", "))"
                                             $null = $Server.Query($query, $db.Name)
                                         } else {
                                             $($index.PhysicalPartitions | Where-Object { $_.PartitionNumber -eq $P.PartitionNumber }).DataCompression = $CompressionType
@@ -414,7 +414,7 @@ function Set-DbaDbCompression {
                                         if ($SortInTempDB) {
                                             $withOptions += "SORT_IN_TEMPDB = ON"
                                         }
-                                        $query = "ALTER INDEX [$($index.Name)] ON $($index.Parent) REBUILD PARTITION = ALL WITH ($($withOptions -join ", "))"
+                                        $query = "ALTER INDEX [$($index.Name.Replace("]", "]]"))] ON $($index.Parent) REBUILD PARTITION = ALL WITH ($($withOptions -join ", "))"
                                         $null = $Server.Query($query, $db.Name)
                                     } else {
                                         $($index.PhysicalPartitions | Where-Object { $_.PartitionNumber -eq $P.PartitionNumber }).DataCompression = $CompressionType
