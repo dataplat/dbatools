@@ -295,4 +295,53 @@ Describe $CommandName -Tag IntegrationTests {
             Test-Path -LiteralPath $results.Path | Should -BeTrue
         }
     }
+
+    Context "Password of a SQL login" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $loginName = "dbatoolsci_dacpac_$(Get-Random)"
+            $plainPassword = "aA1!$(New-Guid)"
+            $securePassword = ConvertTo-SecureString -String $plainPassword -AsPlainText -Force
+            $sqlCredential = New-Object -TypeName System.Management.Automation.PSCredential -ArgumentList $loginName, $securePassword
+            $null = New-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $loginName -SecurePassword $securePassword
+
+            # This replacement for SqlPackage returns its command line and the content of the response file
+            $null = New-Item -Path $testFolder -ItemType Directory -Force
+            $fakeSqlPackage = "$testFolder\fakesqlpackage.cmd"
+            $fakeContent = "@echo off", "echo commandline: %*", "set file=%~3", "type `"%file:~1%`""
+            Set-Content -Path $fakeSqlPackage -Value $fakeContent -Encoding Ascii
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $loginName -Force
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "is not on the command line of SqlPackage and not left in a file" {
+            Mock -CommandName Get-DbaSqlPackagePath -ModuleName dbatools -MockWith { $fakeSqlPackage }
+            $splatFakeExport = @{
+                SqlInstance        = $TestConfig.InstanceSingle
+                SqlCredential      = $sqlCredential
+                Database           = $dbname
+                Path               = $testFolder
+                ExtendedProperties = "/p:ExtractAllTableData=True"
+            }
+            $results = Export-DbaDacPackage @splatFakeExport
+            $WarnVar | Should -BeNullOrEmpty
+
+            $commandLine, $responseContent = $results.Result -split "\r?\n", 2
+            $commandLine | Should -BeLike "commandline: */p:ExtractAllTableData=True*"
+            $commandLine | Should -Not -BeLike "*$plainPassword*"
+            $responseContent | Should -BeLike "*$plainPassword*"
+
+            $commandLine -match '"@([^"]+)"' | Should -BeTrue
+            Test-Path -LiteralPath $Matches[1] | Should -BeFalse
+        }
+    }
 }

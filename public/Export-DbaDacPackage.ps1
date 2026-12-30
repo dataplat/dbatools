@@ -336,13 +336,25 @@ WHERE database_id > 4  -- Exclude system databases (master=1, tempdb=2, model=3,
                 } elseif ($PsCmdlet.ParameterSetName -eq 'CMD') {
                     if ($Type -eq 'Dacpac') { $action = 'Extract' }
                     elseif ($Type -eq 'Bacpac') { $action = 'Export' }
-                    # Inside a quoted argument a " is written as \", and the backslashes in front of a " are doubled
-                    $cmdConnString = $connstring -replace "(\\*)`"", "`$1`$1\`"" -replace "(\\+)$", "`$1`$1"
+                    # SqlPackage has its own rules for a response file: \" is a " and also ends the quoted text, so the next " starts it again.
+                    # A backslash in front of any other character is only a backslash. The values are in single quotes, so a \" is only needed for a " in a value.
+                    $connStringParts = foreach ($key in $connStringBuilder.get_Keys()) {
+                        $connStringValue = "$($connStringBuilder.get_Item($key))".Replace("'", "''")
+                        "$key='$connStringValue'"
+                    }
+                    $cmdConnString = ($connStringParts -join ";").Replace("`"", "\`"`"")
+
+                    # Inside a quoted argument of the command line a " is written as \", and the backslashes in front of a " are doubled
                     $cmdFilePath = $FilePath -replace "(\\*)`"", "`$1`$1\`"" -replace "(\\+)$", "`$1`$1"
 
-                    $sqlPackageArgs = "/action:$action /tf:""$cmdFilePath"" /SourceConnectionString:""$cmdConnString"" $ExtendedParameters $ExtendedProperties"
-
                     try {
+                        # Other users can see the command line of a process, and the connection string can contain a password.
+                        # So SqlPackage reads it from a response file. GetTempFileName creates a file that only the current user can read on Linux and macOS,
+                        # on Windows the temp folder of the user protects it.
+                        $responseFile = [System.IO.Path]::GetTempFileName()
+                        [System.IO.File]::WriteAllText($responseFile, "/SourceConnectionString:""$cmdConnString""")
+                        $sqlPackageArgs = "/action:$action /tf:""$cmdFilePath"" ""@$responseFile"" $ExtendedParameters $ExtendedProperties"
+
                         $startprocess = New-Object System.Diagnostics.ProcessStartInfo
 
                         $sqlpackage = Get-DbaSqlPackagePath
@@ -366,6 +378,11 @@ WHERE database_id > 4  -- Exclude system databases (master=1, tempdb=2, model=3,
                         $finalResult = $stdout
                     } catch {
                         Stop-Function -Message "SQLPackage Failure" -ErrorRecord $_ -Continue
+                    } finally {
+                        if ($responseFile) {
+                            Remove-Item -LiteralPath $responseFile -ErrorAction SilentlyContinue
+                            $responseFile = $null
+                        }
                     }
 
                     if ($process.ExitCode -ne 0) {
