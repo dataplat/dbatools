@@ -163,4 +163,89 @@ Describe $CommandName -Tag IntegrationTests {
             $warn | Should -Match "You must pipe in a synonym, database, or server or specify a SqlInstance"
         }
     }
+
+    Context "Filters on piped databases and synonyms" {
+        BeforeDiscovery {
+            # Each of the two databases has dbo.syn20, dbo.syn21 and sch5.syn22. Kept lists what has to be left in each of them.
+            $filterCases = foreach ($inputKind in "database", "synonym") {
+                @{ InputKind = $inputKind; FilterName = "Synonym"; FilterValue = "syn20"; Kept = @("dbo.syn21", "sch5.syn22") }
+                @{ InputKind = $inputKind; FilterName = "ExcludeSynonym"; FilterValue = "syn20"; Kept = @("dbo.syn20") }
+                @{ InputKind = $inputKind; FilterName = "Schema"; FilterValue = "sch5"; Kept = @("dbo.syn20", "dbo.syn21") }
+                @{ InputKind = $inputKind; FilterName = "ExcludeSchema"; FilterValue = "dbo"; Kept = @("dbo.syn20", "dbo.syn21") }
+            }
+            $inputCases = @(
+                @{ InputKind = "database" }
+                @{ InputKind = "synonym" }
+            )
+        }
+
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            foreach ($pipedDbName in $dbname, $dbname2) {
+                $null = New-DbaDbSchema -SqlInstance $TestConfig.InstanceSingle -Database $pipedDbName -Schema "sch5"
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        BeforeEach {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Creates what the previous test removed.
+            $createQuery = @"
+IF OBJECT_ID('dbo.syn20', 'SN') IS NULL CREATE SYNONYM dbo.syn20 FOR dbo.obj20;
+IF OBJECT_ID('dbo.syn21', 'SN') IS NULL CREATE SYNONYM dbo.syn21 FOR dbo.obj21;
+IF OBJECT_ID('sch5.syn22', 'SN') IS NULL CREATE SYNONYM sch5.syn22 FOR dbo.obj22;
+"@
+            foreach ($pipedDbName in $dbname, $dbname2) {
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $pipedDbName -Query $createQuery
+            }
+
+            if ($InputKind -eq "database") {
+                $pipedInput = Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $dbname, $dbname2
+            } else {
+                $pipedInput = Get-DbaDbSynonym -SqlInstance $TestConfig.InstanceSingle -Database $dbname, $dbname2
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Respects -<FilterName> for a piped <InputKind>" -ForEach $filterCases {
+            $splatFilter = @{ $FilterName = $FilterValue }
+            $removed = $pipedInput | Remove-DbaDbSynonym @splatFilter
+
+            $WarnVar | Should -BeNullOrEmpty
+            @($removed).Count | Should -Be (2 * (3 - $Kept.Count))
+            foreach ($pipedDbName in $dbname, $dbname2) {
+                $left = Get-DbaDbSynonym -SqlInstance $TestConfig.InstanceSingle -Database $pipedDbName
+                $left | ForEach-Object { "$($PSItem.Schema).$($PSItem.Name)" } | Sort-Object | Should -Be $Kept
+            }
+        }
+
+        It "Respects -Database for a piped <InputKind>" -ForEach $inputCases {
+            $removed = $pipedInput | Remove-DbaDbSynonym -Database $dbname
+
+            $WarnVar | Should -BeNullOrEmpty
+            @($removed).Count | Should -Be 3
+            $removed.Database | Should -Not -Contain $dbname2
+            @(Get-DbaDbSynonym -SqlInstance $TestConfig.InstanceSingle -Database $dbname2).Count | Should -Be 3
+        }
+
+        It "Respects -ExcludeDatabase for a piped <InputKind>" -ForEach $inputCases {
+            $removed = $pipedInput | Remove-DbaDbSynonym -ExcludeDatabase $dbname
+
+            $WarnVar | Should -BeNullOrEmpty
+            @($removed).Count | Should -Be 3
+            $removed.Database | Should -Not -Contain $dbname
+            @(Get-DbaDbSynonym -SqlInstance $TestConfig.InstanceSingle -Database $dbname).Count | Should -Be 3
+        }
+
+        It "Removes every synonym of a piped <InputKind> without a filter" -ForEach $inputCases {
+            $removed = $pipedInput | Remove-DbaDbSynonym
+
+            $WarnVar | Should -BeNullOrEmpty
+            @($removed).Count | Should -Be 6
+        }
+    }
 }

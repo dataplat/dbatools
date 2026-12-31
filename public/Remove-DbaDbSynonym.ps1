@@ -43,6 +43,7 @@ function Remove-DbaDbSynonym {
     .PARAMETER InputObject
         Accepts piped input from Get-DbaDbSynonym, Get-DbaDatabase, or SQL Server instances.
         Use this to remove synonyms that were identified by Get-DbaDbSynonym or to process multiple server instances from pipeline input. This enables more precise control over which synonyms to remove.
+        The database, schema and synonym filters also apply to piped databases and synonyms.
 
     .PARAMETER WhatIf
         Shows what would happen if the command were to run. No actions are actually performed.
@@ -101,6 +102,11 @@ function Remove-DbaDbSynonym {
         PS C:\> $synonyms | Remove-DbaDbSynonym
 
         Removes synonym1, synonym2, synonym3 from db1 and db2 on the local and sql2016 SQL Server instances
+
+    .EXAMPLE
+        PS C:\> Get-DbaDatabase -SqlInstance localhost -Database db1, db2 | Remove-DbaDbSynonym -Synonym synonym1
+
+        Removes synonym1 from db1 and db2 on the local default SQL Server instance and keeps all other synonyms
     #>
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
     param (
@@ -150,6 +156,27 @@ function Remove-DbaDbSynonym {
                 default {
                     Stop-Function -Message "InputObject is not a server, database, or database synonym."
                     return
+                }
+            }
+
+            # Get-DbaDbSynonym applies the filters when it reads from an instance. A piped database or synonym gets them here.
+            if ($inputType -in "Microsoft.SqlServer.Management.Smo.Database", "Microsoft.SqlServer.Management.Smo.Synonym") {
+                $pipedDatabase = if ($inputType -eq "Microsoft.SqlServer.Management.Smo.Database") { $input } else { $input.Parent }
+
+                # The names of databases are compared as the server compares them, like Get-DbaDatabase does.
+                $nameComparer = $pipedDatabase.Parent.GetStringComparer()
+                if ($Database -and -not ($Database | Where-Object { $nameComparer.Compare($pipedDatabase.Name, $PSItem) -eq 0 })) {
+                    continue
+                }
+                if ($ExcludeDatabase | Where-Object { $nameComparer.Compare($pipedDatabase.Name, $PSItem) -eq 0 }) {
+                    continue
+                }
+
+                $dbSynonyms = $dbSynonyms | Where-Object {
+                    (-not $Synonym -or $PSItem.Name -in $Synonym) -and
+                    ($PSItem.Name -notin $ExcludeSynonym) -and
+                    (-not $Schema -or $PSItem.Schema -in $Schema) -and
+                    ($PSItem.Schema -notin $ExcludeSchema)
                 }
             }
 
