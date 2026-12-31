@@ -147,7 +147,7 @@ function Get-DbaWaitResource {
             $objectSql = "SELECT SCHEMA_NAME(schema_id) AS SchemaName, name, type_desc FROM sys.all_objects WHERE object_id=$objectId;"
             $object = $server.databases[$dbName].query($objectSql)
             if ($null -eq $object) {
-                Write-Message -Warning "Object could not be found. Could have been removed, or could be a transcription error copying the Wait_resource to sowerShell"
+                Write-Message -Level Warning -Message "Object could not be found. Could have been removed, or could be a transcription error copying the Wait_resource to sowerShell"
             }
             [PSCustomObject]@{
                 DatabaseID   = $dbId
@@ -188,7 +188,8 @@ function Get-DbaWaitResource {
                 HobtID       = $matches.frodo
             }
             if ($row -eq $True) {
-                $dataSql = "SELECT * FROM $($index.SchemaName).$($index.ObjectName) WITH (NOLOCK) WHERE %%lockres%% ='$($matches.physloc)'"
+                $quotedTableName = "[$($index.SchemaName.Replace("]", "]]"))].[$($index.ObjectName.Replace("]", "]]"))]"
+                $dataSql = "SELECT * FROM $quotedTableName WITH (NOLOCK) WHERE %%lockres%% ='$($matches.physloc)'"
                 $data = $server.databases[$dbName].query($dataSql)
                 if ($null -eq $data) {
                     Write-Message -Level warning -Message "Could not retrieve the data. It may have been deleted or moved since the wait resource value was generated"
