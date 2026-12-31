@@ -39,6 +39,8 @@ Describe $CommandName -Tag IntegrationTests {
         # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
         $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
+        # The table can hold the history of other databases, so it is only dropped when this test is known to have created it.
+        $tableCreated = $false
         $dbName = "dbatoolsci_odd's]monitor_$(Get-Random)"
         $dbNameLiteral = $dbName.Replace("'", "''")
         $server = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
@@ -52,6 +54,7 @@ Describe $CommandName -Tag IntegrationTests {
         } catch {
             # The insert below fails if the table is missing for another reason.
         }
+        $tableCreated = -not $tableExisted
         $insertHistory = "
             WITH numbers AS (SELECT TOP (1002) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_columns a CROSS JOIN sys.all_columns b)
             INSERT INTO msdb.dbo.dbm_monitor_data
@@ -68,10 +71,10 @@ Describe $CommandName -Tag IntegrationTests {
         # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
         $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
-        if ($tableExisted) {
-            $null = $server.Query("DELETE FROM msdb.dbo.dbm_monitor_data WHERE database_id = DB_ID(N'$dbNameLiteral')")
+        if ($tableCreated) {
+            $null = $server.Query("IF OBJECT_ID(N'msdb.dbo.dbm_monitor_data') IS NOT NULL DROP TABLE msdb.dbo.dbm_monitor_data")
         } else {
-            $null = $server.Query("DROP TABLE msdb.dbo.dbm_monitor_data")
+            $null = $server.Query("IF OBJECT_ID(N'msdb.dbo.dbm_monitor_data') IS NOT NULL DELETE FROM msdb.dbo.dbm_monitor_data WHERE database_id = DB_ID(N'$dbNameLiteral')")
         }
         $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $dbName
 
