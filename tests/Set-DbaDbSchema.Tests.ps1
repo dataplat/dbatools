@@ -147,4 +147,20 @@ Describe $CommandName -Tag IntegrationTests {
             $schema.Parent.Name | Should -Be $newDbName
         }
     }
+
+    Context "When the value of -Database is empty" {
+        It "Stops instead of taking every database" {
+            # With -WhatIf, so that nothing is changed if the command does not stop
+            $splatEmptyName = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Database    = $null
+                Schema      = "dbatoolsci_schema"
+                SchemaOwner = "dbo"
+                WhatIf      = $true
+            }
+            $results = Set-DbaDbSchema @splatEmptyName
+            $results | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*Database is required when SqlInstance is specified*"
+        }
+    }
 }

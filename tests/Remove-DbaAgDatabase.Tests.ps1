@@ -100,4 +100,18 @@ Describe $CommandName -Tag IntegrationTests {
             $results.AvailabilityDatabases.Name | Should -Not -Contain $dbname
         }
     }
+
+    Context "When the value of -Database is empty" {
+        It "Stops instead of taking every database" {
+            # With -WhatIf, so that nothing is changed if the command does not stop
+            $splatEmptyName = @{
+                SqlInstance = $TestConfig.InstanceHadr
+                Database    = $null
+                WhatIf      = $true
+            }
+            $results = Remove-DbaAgDatabase @splatEmptyName
+            $results | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*You must specify one or more databases*"
+        }
+    }
 }

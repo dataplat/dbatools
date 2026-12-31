@@ -44,4 +44,18 @@ Describe $CommandName -Tag IntegrationTests {
             $results.EndpointState | Should -Be 'Stopped'
         }
     }
+
+    Context "When the value of -Endpoint is empty" {
+        It "Stops instead of taking every endpoint" {
+            # With -WhatIf, so that nothing is changed if the command does not stop
+            $splatEmptyName = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Endpoint    = $null
+                WhatIf      = $true
+            }
+            $results = Stop-DbaEndpoint @splatEmptyName
+            $results | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*You must specify AllEndpoints or Endpoint*"
+        }
+    }
 }

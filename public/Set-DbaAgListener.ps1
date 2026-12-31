@@ -96,7 +96,7 @@ function Set-DbaAgListener {
             Stop-Function -Message "You must supply either -SqlInstance or an Input Object"
             return
         }
-        if ((Test-Bound -ParameterName SqlInstance) -and (Test-Bound -Not -ParameterName AvailabilityGroup)) {
+        if ((Test-Bound -ParameterName SqlInstance) -and (-not $AvailabilityGroup)) {
             Stop-Function -Message "You must specify one or more Availability Groups when using the SqlInstance parameter."
             return
         }

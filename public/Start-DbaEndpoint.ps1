@@ -92,7 +92,7 @@ function Start-DbaEndpoint {
         [switch]$EnableException
     )
     process {
-        if ((Test-Bound -ParameterName SqlInstance) -And (Test-Bound -Not -ParameterName Endpoint, AllEndpoints)) {
+        if ((Test-Bound -ParameterName SqlInstance) -And (-not $Endpoint) -and (-not $AllEndpoints)) {
             Stop-Function -Message "You must specify AllEndpoints or Endpoint when using the SqlInstance parameter."
             return
         }

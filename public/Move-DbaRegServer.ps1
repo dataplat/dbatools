@@ -92,7 +92,7 @@ function Move-DbaRegServer {
         [switch]$EnableException
     )
     begin {
-        if ((Test-Bound -ParameterName SqlInstance) -and (Test-Bound -Not -ParameterName Name) -and (Test-Bound -Not -ParameterName ServerName)) {
+        if ((Test-Bound -ParameterName SqlInstance) -and (-not $Name) -and (-not $ServerName)) {
             Stop-Function -Message "Name or ServerName must be specified when using -SqlInstance"
         }
     }

@@ -218,7 +218,7 @@ function Invoke-DbaDbMirroring {
         $null = $params.Remove('Whatif')
     }
     process {
-        if ((Test-Bound -ParameterName Primary) -and (Test-Bound -Not -ParameterName Database)) {
+        if ((Test-Bound -ParameterName Primary) -and (-not $Database)) {
             Stop-Function -Message "Database is required when Primary is specified"
             return
         }
