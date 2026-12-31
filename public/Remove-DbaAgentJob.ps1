@@ -127,11 +127,11 @@ function Remove-DbaAgentJob {
                 try {
                     $dropHistory = $dropSchedule = 1
 
-                    if (Test-Bound -ParameterName KeepHistory) {
+                    if ($KeepHistory) {
                         Write-Message -Level SomewhatVerbose -Message "Job history will be kept"
                         $dropHistory = 0
                     }
-                    if (Test-Bound -ParameterName KeepUnusedSchedule) {
+                    if ($KeepUnusedSchedule) {
                         Write-Message -Level SomewhatVerbose -Message "Unused job schedules will be kept"
                         $dropSchedule = 0
                     }

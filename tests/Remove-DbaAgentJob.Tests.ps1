@@ -260,4 +260,59 @@ Describe $CommandName -Tag IntegrationTests {
             $callerServer.ConnectionContext.ExecuteScalar("SELECT DB_NAME()") | Should -Be "master"
         }
     }
+
+    Context "Command keeps history and schedule only when the switches are on" {
+        BeforeDiscovery {
+            $keepCases = @(
+                @{ Keep = $false; ExpectedCount = 0 }
+                @{ Keep = $true; ExpectedCount = 1 }
+            )
+        }
+
+        BeforeEach {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $keepSuffix = Get-Random
+            $keepJobName = "dbatoolsci_testjob_keep_$keepSuffix"
+            $keepScheduleName = "dbatoolsci_schedule_keep_$keepSuffix"
+            $null = New-DbaAgentSchedule -SqlInstance $TestConfig.InstanceSingle -Schedule $keepScheduleName -FrequencyType Daily -FrequencyInterval Everyday -Force
+            $keepJobId = (New-DbaAgentJob -SqlInstance $TestConfig.InstanceSingle -Job $keepJobName -Schedule $keepScheduleName).JobId
+
+            # A row of its own, because the Agent writes the history of a real run some time after the run.
+            $historyQuery = @"
+INSERT INTO msdb.dbo.sysjobhistory
+    (job_id, step_id, step_name, sql_message_id, sql_severity, run_status, run_date, run_time, run_duration, operator_id_emailed, operator_id_netsent, operator_id_paged, retries_attempted, server)
+VALUES
+    ('$keepJobId', 0, N'(Job outcome)', 0, 0, 1, 20260101, 0, 0, 0, 0, 0, 0, @@SERVERNAME)
+"@
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query $historyQuery
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterEach {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Get-DbaAgentJob -SqlInstance $TestConfig.InstanceSingle -Job $keepJobName | Remove-DbaAgentJob
+            $null = Get-DbaAgentSchedule -SqlInstance $TestConfig.InstanceSingle -Schedule $keepScheduleName | Remove-DbaAgentSchedule
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "DELETE FROM msdb.dbo.sysjobhistory WHERE job_id = '$keepJobId'"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "leaves <ExpectedCount> history rows and schedules with both switches set to <Keep>" -ForEach $keepCases {
+            $splatKeep = @{
+                SqlInstance        = $TestConfig.InstanceSingle
+                Job                = $keepJobName
+                KeepHistory        = $Keep
+                KeepUnusedSchedule = $Keep
+            }
+            $result = Remove-DbaAgentJob @splatKeep
+
+            $result.Status | Should -Be "Dropped"
+            $historyRows = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "SELECT COUNT(*) AS RowsLeft FROM msdb.dbo.sysjobhistory WHERE job_id = '$keepJobId'"
+            $historyRows.RowsLeft | Should -Be $ExpectedCount
+            @(Get-DbaAgentSchedule -SqlInstance $TestConfig.InstanceSingle -Schedule $keepScheduleName).Count | Should -Be $ExpectedCount
+        }
+    }
 }

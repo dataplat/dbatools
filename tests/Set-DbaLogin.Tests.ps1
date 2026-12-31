@@ -685,4 +685,94 @@ WHERE name = N'$tranPolicyName'
             $stateAfterSuccess.is_policy_checked | Should -BeTrue
         }
     }
+
+    Context "Does nothing for a switch that is set to `$false" {
+        BeforeDiscovery {
+            # Before is set first, then the switch is given as $false, and the property has to keep its value.
+            $falseSwitchCases = @(
+                @{ SwitchName = "Disable"; Before = "Enable"; PropertyName = "IsDisabled"; Expected = $false }
+                @{ SwitchName = "Enable"; Before = "Disable"; PropertyName = "IsDisabled"; Expected = $true }
+                @{ SwitchName = "DenyLogin"; Before = "GrantLogin"; PropertyName = "DenyLogin"; Expected = $false }
+                @{ SwitchName = "GrantLogin"; Before = "DenyLogin"; PropertyName = "DenyLogin"; Expected = $true }
+            )
+        }
+
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $falseSwitchName = "dbatoolsci_falseswitch_$(Get-Random)"
+            $falseSwitchPassword = ConvertTo-SecureString -String "dbatools.IO-$(Get-Random)" -AsPlainText -Force
+            $splatFalseSwitchLogin = @{
+                SqlInstance    = $TestConfig.InstanceSingle
+                Login          = $falseSwitchName
+                SecurePassword = $falseSwitchPassword
+            }
+            $null = New-DbaLogin @splatFalseSwitchLogin
+            $splatFalseSwitch = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Login       = $falseSwitchName
+            }
+
+            # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $falseSwitchName -Force
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Keeps <PropertyName> at <Expected> with -<SwitchName>:`$false" -ForEach $falseSwitchCases {
+            $beforeParameter = @{ $Before = $true }
+            $switchParameter = @{ $SwitchName = $false }
+            $null = Set-DbaLogin @splatFalseSwitch @beforeParameter
+            $result = Set-DbaLogin @splatFalseSwitch @switchParameter
+
+            $WarnVar | Should -BeNullOrEmpty
+            $result.$PropertyName | Should -Be $Expected
+        }
+
+        It "Takes one switch together with its opposite set to `$false" {
+            $result = Set-DbaLogin @splatFalseSwitch -Enable -Disable:$false -GrantLogin -DenyLogin:$false
+
+            $WarnVar | Should -BeNullOrEmpty
+            $result.IsDisabled | Should -Be $false
+            $result.DenyLogin | Should -Be $false
+        }
+
+        It "Still asks for a password with -Unlock and -Force:`$false" {
+            $result = Set-DbaLogin @splatFalseSwitch -Unlock -Force:$false -WarningAction SilentlyContinue
+
+            $WarnVar | Should -BeLike "*You must specify a password when using the -Unlock parameter or use the -Force parameter*"
+            $result | Should -BeNullOrEmpty
+        }
+
+        It "Asks for no password with -Unlock:`$false and -PasswordMustChange:`$false" {
+            $result = Set-DbaLogin @splatFalseSwitch -Unlock:$false -PasswordMustChange:$false
+
+            $WarnVar | Should -BeNullOrEmpty
+            $result.Name | Should -Be $falseSwitchName
+        }
+
+        It "Changes the password with -PasswordMustChange:`$false although password expiration is off" {
+            $result = Set-DbaLogin @splatFalseSwitch -SecurePassword $falseSwitchPassword -PasswordMustChange:$false
+
+            $WarnVar | Should -BeNullOrEmpty
+            $result.PasswordChanged | Should -Be $true
+        }
+
+        It "Takes a password hash with -PasswordMustChange:`$false" {
+            $hashQuery = "SELECT CONVERT(VARCHAR(514), LOGINPROPERTY('$falseSwitchName', 'PasswordHash'), 1) AS PasswordHash"
+            $passwordHash = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query $hashQuery).PasswordHash
+            $result = Set-DbaLogin @splatFalseSwitch -PasswordHash $passwordHash -PasswordMustChange:$false
+
+            $WarnVar | Should -BeNullOrEmpty
+            $result.PasswordChanged | Should -Be $true
+        }
+    }
 }
