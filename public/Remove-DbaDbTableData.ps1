@@ -312,7 +312,8 @@ function Remove-DbaDbTableData {
                 if ($server.DatabaseEngineType -ne "SqlAzureDatabase") {
 
                     $dbNameLiteral = $db.Name.Replace("'", "''")
-                    $isDbLogShipping = $db.Query("SELECT COUNT(1) AS PrimaryCount FROM msdb.dbo.log_shipping_monitor_primary WHERE primary_database = N'$dbNameLiteral'").PrimaryCount
+                    # log_shipping_monitor_primary would also hold the databases of other servers if this one is a monitor server
+                    $isDbLogShipping = $db.Query("SELECT COUNT(1) AS PrimaryCount FROM msdb.dbo.log_shipping_primary_databases WHERE primary_database = N'$dbNameLiteral'").PrimaryCount
 
                     if ($isDbLogShipping -gt 0) {
                         Write-Message -Level Warning -Message "$($db.Name) is the primary db in a log shipping configuration. Be sure to re-sync after this command completes."
