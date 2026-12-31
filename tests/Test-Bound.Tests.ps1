@@ -93,6 +93,28 @@ Describe $CommandName -Tag UnitTests {
                 Test-Bound Database, Login @splatNone | Should -BeFalse
             }
 
+            It "returns true with Not and And unless all requested names are bound" {
+                $splatNotAll = @{
+                    Not             = $true
+                    And             = $true
+                    BoundParameters = $bound
+                }
+                Test-Bound Login, User @splatNotAll | Should -BeTrue
+                Test-Bound Database, Login @splatNotAll | Should -BeTrue
+                Test-Bound Database, ReadOnly @splatNotAll | Should -BeFalse
+            }
+
+            It "returns true with Not and Max 1 unless exactly one requested name is bound" {
+                $splatNotOne = @{
+                    Not             = $true
+                    Max             = 1
+                    BoundParameters = $bound
+                }
+                Test-Bound Login, User @splatNotOne | Should -BeTrue
+                Test-Bound Database, Login @splatNotOne | Should -BeFalse
+                Test-Bound Database, ReadOnly @splatNotOne | Should -BeTrue
+            }
+
             It "counts only the requested names and includes both limits" {
                 $splatCount = @{
                     BoundParameters = $bound

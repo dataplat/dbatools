@@ -20,6 +20,7 @@ function Test-Bound {
 
     .PARAMETER Not
         Reverses the result of the count check. With the default limits, returns true if none were bound.
+        With And, returns true if at least one was not bound.
 
     .PARAMETER And
         Requires all named parameters to be bound. Overrides Min.
