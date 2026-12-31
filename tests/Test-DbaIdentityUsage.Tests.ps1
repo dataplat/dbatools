@@ -53,7 +53,7 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         It "TinyInt identity column with 128 rows inserted should be 50.20% full" {
-            $results128.PercentUsed | Should -Be 50.20
+            $results128.PercentUsed | Should -Be 50.20d
         }
 
         It "Identity column should have 255 uses" {
@@ -88,7 +88,7 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         It "TinyInt identity column with 25 rows using increment of 5 should be 47.06% full" {
-            $results25.PercentUsed | Should -Be 47.06
+            $results25.PercentUsed | Should -Be 47.06d
         }
     }
 }

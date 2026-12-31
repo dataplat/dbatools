@@ -30,7 +30,7 @@ Describe $CommandName -Tag UnitTests {
             $result = Get-DbaS3BackupStorageEstimate -EffectiveBackupSizeBytes 200GB -BackupFileCount 2 -MaxTransferSize 10MB -Threshold 90
 
             $result.EstimatedPartsPerFile | Should -Be 10240
-            $result.PercentOfLimit | Should -Be 102.4
+            $result.PercentOfLimit | Should -Be 102.4d
             $result.IsCompatible | Should -BeFalse
             $result.Status | Should -Be "ExceedsPartLimit"
             $result.RecommendedFileCount | Should -Be 3
