@@ -147,6 +147,49 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "When a database specific query fails on one of the databases" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The databases are processed in the order of their names. The offline one has to come second,
+            # so that there are rows of a previous database that could be returned for it.
+            $staleRandom = Get-Random
+            $onlineDb = "dbatoolsci_frkstale_a_$staleRandom"
+            $offlineDb = "dbatoolsci_frkstale_b_$staleRandom"
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $onlineDb, $offlineDb
+            $null = Set-DbaDbState -SqlInstance $TestConfig.InstanceSingle -Database $offlineDb -Offline -Force
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatStale = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                QueryName   = "File Sizes and Space"
+                Database    = $onlineDb, $offlineDb
+            }
+            $staleResults = Invoke-DbaDiagnosticQuery @splatStale
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Dropping an offline database leaves its files on disk, so bring it online first.
+            $null = Set-DbaDbState -SqlInstance $TestConfig.InstanceSingle -Database $offlineDb -Online -Force
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $onlineDb, $offlineDb
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Returns the result of the database that can be queried" {
+            $onlineResult = @($staleResults | Where-Object Database -eq $onlineDb)
+            $onlineResult.Count | Should -Be 1
+            $onlineResult[0].Result | Should -Not -BeNullOrEmpty
+        }
+
+        It "Does not return the rows of the previous database for the failing database" {
+            @($staleResults | Where-Object Database -eq $offlineDb).Count | Should -Be 0
+        }
+    }
+
     Context "When the pipeline ends at the first result" {
         BeforeAll {
             # The command runs in a runspace of its own, created by the PowerShell API without a host. There
