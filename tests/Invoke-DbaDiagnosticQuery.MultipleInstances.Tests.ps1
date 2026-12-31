@@ -14,7 +14,6 @@ Describe $CommandName -Tag IntegrationTests {
 
             $server1 = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti1
             $server2 = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti2
-            $sameVersion = $server1.VersionMajor -eq $server2.VersionMajor
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
 
@@ -25,12 +24,15 @@ Describe $CommandName -Tag IntegrationTests {
             }
             $alone1 = @(Invoke-DbaDiagnosticQuery -SqlInstance $server1 @splatQueryList).Name
             $alone2 = @(Invoke-DbaDiagnosticQuery -SqlInstance $server2 @splatQueryList).Name
+
+            # Some versions, like 2022 and 2025, have the same queries on instance level. They cannot show a mix-up.
+            $sameQueries = -not (Compare-Object -ReferenceObject $alone1 -DifferenceObject $alone2)
         }
 
         # Only the instance that comes second can miss queries, and which one has more depends on the versions
         It "selects the queries of every instance with -SqlInstance, in both orders" {
-            if ($sameVersion) {
-                Set-ItResult -Skipped -Because "both instances have the same version"
+            if ($sameQueries) {
+                Set-ItResult -Skipped -Because "both instances have the same queries"
             }
             $forward = @(Invoke-DbaDiagnosticQuery -SqlInstance $server1, $server2 @splatQueryList)
             $WarnVar | Should -BeNullOrEmpty
@@ -44,8 +46,8 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         It "selects the queries of every instance with -ExcludeQuery, in both orders" {
-            if ($sameVersion) {
-                Set-ItResult -Skipped -Because "both instances have the same version"
+            if ($sameQueries) {
+                Set-ItResult -Skipped -Because "both instances have the same queries"
             }
             $forward = @(Invoke-DbaDiagnosticQuery -SqlInstance $server1, $server2 -ExcludeQuery "Version Info" @splatQueryList)
             $backward = @(Invoke-DbaDiagnosticQuery -SqlInstance $server2, $server1 -ExcludeQuery "Version Info" @splatQueryList)
