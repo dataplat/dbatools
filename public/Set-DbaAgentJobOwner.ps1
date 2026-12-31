@@ -148,6 +148,9 @@ function Set-DbaAgentJobOwner {
         foreach ($agentJob in $InputObject) {
             $jobname = $agentJob.Name
             $server = $agentJob.Parent.Parent
+            # Every job starts without a status, so that no row carries the status of the job before it.
+            $status = $null
+            $notes = $null
 
             if (-not $Login) {
                 # dynamic sa name for orgs who have changed their sa name
@@ -156,29 +159,52 @@ function Set-DbaAgentJobOwner {
                 $newLogin = $Login
             }
 
+            # The names are compared as the server compares them. On a case sensitive server dbatoolsci_Ops and
+            # dbatoolsci_ops are two logins: -eq counted a job of the other login as owned already and skipped it, and
+            # -notcontains let a name in another case pass.
+            try {
+                $loginComparer = $server.GetStringComparer()
+            } catch {
+                Stop-Function -Message "Could not get the string comparer of $($server.DomainInstanceName) to match the name of the login" -ErrorRecord $_ -Target $agentJob -Continue
+            }
+            $splatNewLogin = @{
+                Property = "Name"
+                Eq       = $true
+                Value    = $newLogin
+                Comparer = $loginComparer
+            }
+            $newLoginObject = $server.Logins | Compare-DbaCollationSensitiveObject @splatNewLogin
+
             #Validate login
-            if ($agentJob.OwnerLoginName -eq $newLogin) {
-                $status = 'Skipped'
+            if ($loginComparer.Compare([string]$agentJob.OwnerLoginName, [string]$newLogin) -eq 0) {
+                $status = "Skipped"
                 $notes = "Owner already set"
             } else {
-                if (($server.Logins.Name) -notcontains $newLogin) {
-                    $status = 'Failed'
+                if (-not $newLoginObject) {
+                    $status = "Failed"
                     $notes = "Login $newLogin not valid"
                 } else {
-                    if ($server.logins[$newLogin].LoginType -eq 'WindowsGroup') {
-                        $status = 'Failed'
+                    if ($newLoginObject.LoginType -eq "WindowsGroup") {
+                        $status = "Failed"
                         $notes = "$newLogin is a Windows Group and can not be a job owner."
                     } else {
                         if ($PSCmdlet.ShouldProcess($instance, "Setting job owner for $jobname to $newLogin")) {
+                            $previousOwner = $agentJob.OwnerLoginName
                             try {
                                 Write-Message -Level Verbose -Message "Setting job owner for $jobname to $newLogin on $instance."
                                 #Set job owner to $TargetLogin (default 'sa')
-                                $agentJob.OwnerLoginName = $newLogin
+                                $agentJob.OwnerLoginName = $newLoginObject.Name
                                 $agentJob.Alter()
-                                $status = 'Successful'
-                                $notes = ''
+                                $status = "Successful"
+                                $notes = ""
                             } catch {
-                                Stop-Function -Message "Issue setting job owner on $jobName." -Target $jobName -InnerErrorRecord $_ -Category InvalidOperation
+                                # The row of the failure follows the warning. Without -Continue the loop went on to the row
+                                # anyway, but with the status of the job before. The job object shows the owner the job has.
+                                $errorRecord = $_
+                                $agentJob.OwnerLoginName = $previousOwner
+                                $status = "Failed"
+                                $notes = $errorRecord.Exception.GetBaseException().Message
+                                Stop-Function -Message "Issue setting job owner on $jobName." -Target $jobName -InnerErrorRecord $errorRecord -Category InvalidOperation
                             }
                         }
                     }
