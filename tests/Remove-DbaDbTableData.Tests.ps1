@@ -68,7 +68,7 @@ Describe $CommandName -Tag UnitTests {
 
                     $script:executedSql += $sql
 
-                    if ($sql -like "SELECT COUNT(1) FROM msdb.dbo.log_shipping_monitor_primary*") {
+                    if ($sql -like "SELECT COUNT(1) AS PrimaryCount FROM msdb.dbo.log_shipping_monitor_primary*") {
                         return 0
                     }
 
@@ -434,6 +434,50 @@ Describe $CommandName -Tag IntegrationTests {
 
             (Invoke-DbaQuery -SqlInstance $server -Database $dbnameSimpleModel -Query "SELECT COUNT(1) AS [RowCount] FROM dbo.Test").RowCount | Should -Be 0
             (Invoke-DbaQuery -SqlInstance $server2 -Database $dbnameSimpleModel -Query "SELECT COUNT(1) AS [RowCount] FROM dbo.Test").RowCount | Should -Be 0
+        }
+    }
+
+    Context "Database of a log shipping configuration, with a special name" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddDbName = "dbatoolsci_odd's]tabledata_$(Get-Random)"
+            $oddDbLiteral = $oddDbName.Replace("'", "''")
+            $null = New-DbaDatabase -SqlInstance $server -Name $oddDbName -RecoveryModel Simple
+            $null = Invoke-DbaQuery -SqlInstance $server -Database $oddDbName -Query "CREATE TABLE dbo.Test (Id INTEGER)"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        BeforeEach {
+            $null = Invoke-DbaQuery -SqlInstance $server -Database $oddDbName -Query $sqlAddRows
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Invoke-DbaQuery -SqlInstance $server -Query "DELETE FROM msdb.dbo.log_shipping_monitor_primary WHERE primary_database = N'$oddDbLiteral'"
+            $null = Remove-DbaDatabase -SqlInstance $server -Database $oddDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Removes the data without a warning when there is no log shipping" {
+            $result = Remove-DbaDbTableData -SqlInstance $server -Database $oddDbName -Table dbo.Test
+            $WarnVar | Should -BeNullOrEmpty
+            $result.Database | Should -BeExactly $oddDbName
+            $result.TotalRowsDeleted | Should -Be 100
+        }
+
+        It "Warns when the database is the primary of a log shipping configuration" {
+            $insertPrimary = "
+                INSERT INTO msdb.dbo.log_shipping_monitor_primary
+                    (primary_id, primary_server, primary_database, backup_threshold, threshold_alert, threshold_alert_enabled, history_retention_period)
+                VALUES (NEWID(), @@SERVERNAME, N'$oddDbLiteral', 60, 14420, 0, 5760);"
+            $null = Invoke-DbaQuery -SqlInstance $server -Query $insertPrimary -EnableException
+            $result = Remove-DbaDbTableData -SqlInstance $server -Database $oddDbName -Table dbo.Test -WarningAction SilentlyContinue
+            "$WarnVar" | Should -BeLike "*is the primary db in a log shipping configuration*"
+            $result.TotalRowsDeleted | Should -Be 100
         }
     }
 }
