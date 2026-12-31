@@ -77,7 +77,7 @@ function Get-DbaPermission {
         - Grantee: The name of the principal (login, user, or role) that has the permission (server-level) or the user/role in the database (database-level)
         - GranteeType: The type of principal - 'LOGIN', 'USER', 'APPLICATION ROLE', 'ROLE', 'DATABASE OWNER (dbo user)', 'DATABASE OWNER (db_owner role)', 'SCHEMA OWNER', or fixed role type
         - RevokeStatement: T-SQL REVOKE statement that can be used to revoke this permission; empty string for implicit permissions
-        - GrantStatement: T-SQL GRANT or GRANT WITH GRANT OPTION statement that can be used to grant this permission; empty string for implicit permissions and fixed role permissions
+        - GrantStatement: T-SQL GRANT, GRANT WITH GRANT OPTION or DENY statement, depending on PermState, that can be used to set this permission; empty string for implicit permissions and fixed role permissions
 
         Output Conditions:
         - Server-level permissions: Only included when -IncludeServerLevel switch is specified; Database column is empty
@@ -130,7 +130,7 @@ function Get-DbaPermission {
                         , [Database] = ''
                         , [PermState] = state_desc
                         , [PermissionName] = permission_name
-                        , [SecurableType] = COALESCE(o.type_desc,sp.class_desc)
+                        , [SecurableType] = sp.class_desc
                         , [Securable] = CASE
                             WHEN class = 100 THEN @@SERVERNAME
                             WHEN class = 101 THEN SUSER_NAME(major_id)
@@ -140,12 +140,17 @@ function Get-DbaPermission {
                             END
                         , [Grantee] = SUSER_NAME(grantee_principal_id)
                         , [GranteeType] = pr.type_desc
-                        , [revokeStatement] = 'REVOKE ' + permission_name + ' ' + COALESCE(OBJECT_NAME(major_id),'') + ' FROM [' + SUSER_NAME(grantee_principal_id) + ']'
-                        , [grantStatement] = 'GRANT ' + permission_name + ' ' + COALESCE(OBJECT_NAME(major_id),'') + ' TO [' + SUSER_NAME(grantee_principal_id) + ']'
+                        , [revokeStatement] = 'REVOKE ' + permission_name + ' ' + onClause.sqlText + ' FROM ' + QUOTENAME(SUSER_NAME(grantee_principal_id))
+                        , [grantStatement] = CASE WHEN sp.state_desc = 'DENY' THEN 'DENY ' ELSE 'GRANT ' END + permission_name + ' ' + onClause.sqlText + ' TO ' + QUOTENAME(SUSER_NAME(grantee_principal_id))
                             + CASE WHEN sp.state_desc = 'GRANT_WITH_GRANT_OPTION' THEN ' WITH GRANT OPTION' ELSE '' END
                     FROM sys.server_permissions sp
                         JOIN sys.server_principals pr ON pr.principal_id = sp.grantee_principal_id
-                        LEFT OUTER JOIN sys.all_objects o ON o.object_id = sp.major_id
+                        CROSS APPLY (SELECT CASE
+                            WHEN class = 101 THEN (SELECT CASE WHEN securable.type = 'R' THEN 'ON SERVER ROLE::' ELSE 'ON LOGIN::' END + QUOTENAME(securable.name) COLLATE DATABASE_DEFAULT FROM sys.server_principals securable WHERE securable.principal_id = major_id)
+                            WHEN class = 105 THEN (SELECT TOP (1) 'ON ENDPOINT::' + QUOTENAME(name) COLLATE DATABASE_DEFAULT FROM sys.endpoints WHERE endpoint_id = major_id)
+                            WHEN class = 108 THEN (SELECT TOP (1) 'ON AVAILABILITY GROUP::' + QUOTENAME(ag.name) COLLATE DATABASE_DEFAULT FROM sys.availability_replicas ar JOIN sys.availability_groups ag ON ar.group_id = ag.group_id WHERE ar.replica_metadata_id = major_id)
+                            ELSE ''
+                            END AS sqlText) onClause
 
                     $ExcludeSystemObjectssql
 
@@ -196,11 +201,11 @@ function Get-DbaPermission {
                                             END
                     , [Grantee] = USER_NAME(grantee_principal_id)
                     , [GranteeType] = pr.type_desc
-                    , [RevokeStatement] = CASE WHEN class = 3 THEN 'REVOKE ' + permission_name + ' ON Schema::[' + ISNULL(SCHEMA_NAME(dp.major_id) COLLATE DATABASE_DEFAULT,'') + '] FROM [' + USER_NAME(grantee_principal_id) +']'
-                                            ELSE 'REVOKE ' + permission_name + ' ON [' + ISNULL(SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT+'].[','')+OBJECT_NAME(major_id)+ '] FROM [' + USER_NAME(grantee_principal_id) +']'
+                    , [RevokeStatement] = CASE WHEN class = 3 THEN 'REVOKE ' + permission_name + ' ON Schema::' + QUOTENAME(ISNULL(SCHEMA_NAME(dp.major_id) COLLATE DATABASE_DEFAULT,'')) + ' FROM ' + QUOTENAME(USER_NAME(grantee_principal_id))
+                                            ELSE 'REVOKE ' + permission_name + ' ON ' + ISNULL(QUOTENAME(SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT) + '.','') + QUOTENAME(OBJECT_NAME(major_id)) + columnList.sqlText + ' FROM ' + QUOTENAME(USER_NAME(grantee_principal_id))
                                             END
-                    , [GrantStatement] = CASE WHEN class = 3 THEN state_desc + ' ' + permission_name + ' ON Schema::[' + ISNULL(SCHEMA_NAME(dp.major_id) COLLATE DATABASE_DEFAULT,'') + '] TO [' + USER_NAME(grantee_principal_id) + ']'
-                                            ELSE state_desc + ' ' + permission_name + ' ON [' + ISNULL(SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT+'].[','')+OBJECT_NAME(major_id)+ '] TO [' + USER_NAME(grantee_principal_id) + ']'
+                    , [GrantStatement] = CASE WHEN dp.state_desc = 'GRANT_WITH_GRANT_OPTION' THEN 'GRANT' ELSE dp.state_desc END + ' ' + CASE WHEN class = 3 THEN permission_name + ' ON Schema::' + QUOTENAME(ISNULL(SCHEMA_NAME(dp.major_id) COLLATE DATABASE_DEFAULT,'')) + ' TO ' + QUOTENAME(USER_NAME(grantee_principal_id))
+                                            ELSE permission_name + ' ON ' + ISNULL(QUOTENAME(SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT) + '.','') + QUOTENAME(OBJECT_NAME(major_id)) + columnList.sqlText + ' TO ' + QUOTENAME(USER_NAME(grantee_principal_id))
                                             END
                         + CASE WHEN dp.state_desc = 'GRANT_WITH_GRANT_OPTION' THEN ' WITH GRANT OPTION' ELSE '' END
                     FROM sys.database_permissions dp
@@ -208,6 +213,8 @@ function Get-DbaPermission {
                     LEFT OUTER JOIN sys.all_objects o ON (o.object_id = dp.major_id AND dp.class NOT IN (0, 3))
                     LEFT OUTER JOIN sys.schemas s ON s.schema_id = o.schema_id
                     LEFT OUTER JOIN sys.types t on t.user_type_id = dp.major_id
+                    -- Without the column the statement of a column permission would be for the whole table
+                    CROSS APPLY (SELECT CASE WHEN dp.class = 1 AND dp.minor_id > 0 THEN ' (' + QUOTENAME(COL_NAME(dp.major_id, dp.minor_id)) + ')' ELSE '' END AS sqlText) columnList
 
                 $ExcludeSystemObjectssql
 
