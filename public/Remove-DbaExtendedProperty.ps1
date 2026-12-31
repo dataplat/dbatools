@@ -67,12 +67,20 @@ function Remove-DbaExtendedProperty {
         [Microsoft.SqlServer.Management.Smo.ExtendedProperty[]]$InputObject,
         [switch]$EnableException
     )
+    begin {
+        $dropOptions = New-Object -TypeName Microsoft.SqlServer.Management.Smo.ScriptingOptions
+        $dropOptions.ScriptDrops = $true
+    }
     process {
         foreach ($object in $InputObject) {
             if ($Pscmdlet.ShouldProcess($object.Name, "Dropping")) {
                 $db = $object | Get-ConnectionParent -Database
                 try {
-                    $null = $db.Invoke("EXEC sp_dropextendedproperty @name = N'$($object.Name)'; ")
+                    # SMO writes the statement, so that it names the object the property belongs to and not only the
+                    # property. Drop() would change the collection that Get-DbaExtendedProperty still reads from in a pipeline.
+                    foreach ($dropStatement in $object.Script($dropOptions)) {
+                        $null = $db.Invoke($dropStatement)
+                    }
                     [PSCustomObject]@{
                         ComputerName = $object.ComputerName
                         InstanceName = $object.InstanceName
