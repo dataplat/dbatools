@@ -192,6 +192,8 @@ function Restore-DbaDbSnapshot {
 
                 # Need a proper restore now
                 if ($Pscmdlet.ShouldProcess($server, "Restore db $db from $snap")) {
+                    $quotedDbName = "[$($db.Name.Replace("]", "]]"))]"
+                    $snapshotLiteral = $snap.Name.Replace("'", "''")
                     $maxRetries = 3
                     $retryCount = 0
                     $restoreSuccess = $false
@@ -202,7 +204,7 @@ function Restore-DbaDbSnapshot {
                                 $null = Stop-DbaProcess -SqlInstance $server -Database $db.Name, $snap.Name -WarningAction SilentlyContinue
                             }
 
-                            $null = $server.Query("USE master; RESTORE DATABASE [$($db.Name)] FROM DATABASE_SNAPSHOT = '$($snap.Name)'")
+                            $null = $server.Query("USE master; RESTORE DATABASE $quotedDbName FROM DATABASE_SNAPSHOT = N'$snapshotLiteral'")
                             $restoreSuccess = $true
                         } catch {
                             # Check if this is a deadlock error (error 1205)
