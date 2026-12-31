@@ -266,6 +266,86 @@ Describe $CommandName -Tag UnitTests {
                 @{ ColumnName = "Ipv4Osoite"; NotExpected = "Address" }
             )
 
+            # Spellings that only the short forms of a rule find
+            $shortKnownNameCases = @(
+                @{ ColumnName = "First_Nm"; Expected = "First name" }
+                @{ ColumnName = "FrstNme"; Expected = "First name" }
+                @{ ColumnName = "f_name"; Expected = "First name" }
+                @{ ColumnName = "Cust_F_Name"; Expected = "First name" }
+                @{ ColumnName = "MidName"; Expected = "Middle name" }
+                @{ ColumnName = "CustomerMidName"; Expected = "Middle name" }
+                @{ ColumnName = "Middle_Nm"; Expected = "Middle name" }
+                @{ ColumnName = "M_Name"; Expected = "Middle name" }
+                @{ ColumnName = "BirthDate"; Expected = "Date" }
+                @{ ColumnName = "birth_date"; Expected = "Date" }
+                @{ ColumnName = "CustomerBirthDate"; Expected = "Date" }
+                @{ ColumnName = "BirthDt"; Expected = "Date" }
+                @{ ColumnName = "Birthday"; Expected = "Date" }
+                @{ ColumnName = "DayOfBirth"; Expected = "Date" }
+                @{ ColumnName = "DtOfB"; Expected = "Date" }
+                @{ ColumnName = "B_Date"; Expected = "Date" }
+                @{ ColumnName = "BDay"; Expected = "Date" }
+                @{ ColumnName = "CustBDate"; Expected = "Date" }
+                @{ ColumnName = "Street"; Expected = "Address" }
+                @{ ColumnName = "StreetNo"; Expected = "Address" }
+                @{ ColumnName = "Str_Addr"; Expected = "Address" }
+                @{ ColumnName = "HomeStrAddr"; Expected = "Address" }
+                @{ ColumnName = "Contact_Number"; Expected = "Phone" }
+                @{ ColumnName = "ContactNo"; Expected = "Phone" }
+                @{ ColumnName = "CntctNbr"; Expected = "Phone" }
+                @{ ColumnName = "TelNo"; Expected = "Phone" }
+                @{ ColumnName = "HomeTelNo"; Expected = "Phone" }
+                @{ ColumnName = "TelNoHome"; Expected = "Phone" }
+                @{ ColumnName = "Web_Address"; Expected = "Website" }
+                @{ ColumnName = "WebAddr"; Expected = "Website" }
+                @{ ColumnName = "Post_Code"; Expected = "Zipcode" }
+                @{ ColumnName = "HomePostCd"; Expected = "Zipcode" }
+                @{ ColumnName = "AccountNumber"; Expected = "Bank Account" }
+                @{ ColumnName = "Account_No"; Expected = "Bank Account" }
+                @{ ColumnName = "AccntNum"; Expected = "Bank Account" }
+                @{ ColumnName = "Acct_Nbr"; Expected = "Bank Account" }
+            )
+
+            # The short forms start and end with a word: an underscore, a digit or a capital after a small letter. These
+            # names have one inside of another word, or are the ID or the type of what the rule looks for.
+            $notShortKnownNameCases = @(
+                @{ ColumnName = "Staff_Name"; NotExpected = "First name" }
+                @{ ColumnName = "Pdf_Name"; NotExpected = "First name" }
+                @{ ColumnName = "Item_Name"; NotExpected = "Middle name" }
+                @{ ColumnName = "program_name"; NotExpected = "Middle name" }
+                @{ ColumnName = "is_system_named"; NotExpected = "Middle name" }
+                @{ ColumnName = "Pyramid_Name"; NotExpected = "Middle name" }
+                @{ ColumnName = "JobDate"; NotExpected = "Date" }
+                @{ ColumnName = "Web_Date"; NotExpected = "Date" }
+                @{ ColumnName = "SubDate"; NotExpected = "Date" }
+                @{ ColumnName = "BlobData"; NotExpected = "Date" }
+                @{ ColumnName = "tempdb_data_space_kb"; NotExpected = "Date" }
+                @{ ColumnName = "freq_subday_type"; NotExpected = "Date" }
+                @{ ColumnName = "B_Data"; NotExpected = "Date" }
+                @{ ColumnName = "BirthDataType"; NotExpected = "Date" }
+                @{ ColumnName = "StreetId"; NotExpected = "Address" }
+                @{ ColumnName = "StreetType"; NotExpected = "Address" }
+                @{ ColumnName = "Registraddr"; NotExpected = "Address" }
+                @{ ColumnName = "ContactNotes"; NotExpected = "Phone" }
+                @{ ColumnName = "CONTACTNOTES"; NotExpected = "Phone" }
+                @{ ColumnName = "ContactNode"; NotExpected = "Phone" }
+                @{ ColumnName = "HotelNo"; NotExpected = "Phone" }
+                @{ ColumnName = "TelNoId"; NotExpected = "Phone" }
+                @{ ColumnName = "Post_Content"; NotExpected = "Zipcode" }
+                @{ ColumnName = "PostDate"; NotExpected = "Zipcode" }
+                @{ ColumnName = "date_posted"; NotExpected = "Zipcode" }
+                @{ ColumnName = "postcommand"; NotExpected = "Zipcode" }
+                @{ ColumnName = "Compost_Code"; NotExpected = "Zipcode" }
+                @{ ColumnName = "Post_Code_Id"; NotExpected = "Zipcode" }
+                @{ ColumnName = "AccountName"; NotExpected = "Bank Account" }
+                @{ ColumnName = "ServiceAccount"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AccountId"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AccountNotes"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AccountNumberId"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AcctType"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AcctId"; NotExpected = "Bank Account" }
+            )
+
             $patternCases = @(
                 @{ CountryCode = "SE"; Name = "National ID"; Value = "121212-1212"; Expected = $true }
                 @{ CountryCode = "SE"; Name = "National ID"; Value = "19121212-1212"; Expected = $true }
@@ -322,6 +402,17 @@ Describe $CommandName -Tag UnitTests {
                 # boundary and has a digit in its third group.
                 @{ CountryCode = "All"; Name = "IBAN Number"; Value = "Windows10 Home Edition"; Expected = $false }
                 @{ CountryCode = "All"; Name = "IBAN Number"; Value = "Room AB12 Main Road"; Expected = $false }
+                @{ CountryCode = "All"; Name = "Address"; Value = "12 Main St Apt 4"; Expected = $true }
+                @{ CountryCode = "All"; Name = "Address"; Value = "12 Main St Suite 5"; Expected = $true }
+                @{ CountryCode = "All"; Name = "Address"; Value = "Ste. 200, Dallas"; Expected = $true }
+                @{ CountryCode = "All"; Name = "Address"; Value = "Suite B"; Expected = $true }
+                @{ CountryCode = "All"; Name = "Address"; Value = "c/o John Doe"; Expected = $true }
+                @{ CountryCode = "All"; Name = "Address"; Value = "Care of J. Doe"; Expected = $true }
+                # A suite needs its number or letter, and the c/o its slash, else ordinary text is an address
+                @{ CountryCode = "All"; Name = "Address"; Value = "a suite of tools"; Expected = $false }
+                @{ CountryCode = "All"; Name = "Address"; Value = "Poste restante"; Expected = $false }
+                @{ CountryCode = "All"; Name = "Address"; Value = "San Francisco CA"; Expected = $false }
+                @{ CountryCode = "All"; Name = "Address"; Value = "take care of the dog"; Expected = $false }
                 @{ CountryCode = "All"; Name = "Website"; Value = "https://example.com/page"; Expected = $true }
             )
         }
@@ -369,12 +460,25 @@ Describe $CommandName -Tag UnitTests {
             $patterns | Where-Object { $PSItem.Name -ne "Website" -and $PSItem.Pattern -match "\[[^\]]*,[^\]]*\]" } | Should -BeNullOrEmpty
         }
 
+        It "has no literal pipe in the known names" {
+            # A \| is the character and no alternative. No column name has it, so the pattern never matches.
+            $knownNames.Pattern | Where-Object { $PSItem -match "\\\|" } | Should -BeNullOrEmpty
+        }
+
         It "uses ISO 3166 country codes" {
             $patterns | Where-Object { $PSItem.CountryCode -cnotmatch "^([A-Z]{2}|All)$" -and $PSItem.CountryCode -ne "UK" } | Should -BeNullOrEmpty
         }
 
         It "finds the Nordic column name <ColumnName> as <Expected>" -ForEach $nordicKnownNameCases {
             Get-KnownNameMatch -ColumnName $ColumnName | Should -Contain $Expected
+        }
+
+        It "finds the short form <ColumnName> as <Expected>" -ForEach $shortKnownNameCases {
+            Get-KnownNameMatch -ColumnName $ColumnName | Should -Contain $Expected
+        }
+
+        It "does not find a short form in <ColumnName>, so it is no <NotExpected>" -ForEach $notShortKnownNameCases {
+            Get-KnownNameMatch -ColumnName $ColumnName | Should -Not -Contain $NotExpected
         }
 
         It "does not find <ColumnName> as <NotExpected>" -ForEach $notKnownNameCases {
@@ -765,6 +869,56 @@ INSERT dbo.NationalId (FrValid, FrUnknownMonth, FrInvalidMonth, FiValid, FiInval
         It "Reports only the three valid columns" {
             @($nationalIdResults | Where-Object { $null -eq $PSItem }).Count | Should -Be 0
             $nationalIdResults.Count | Should -Be 3
+        }
+    }
+
+    Context "When scanning short forms of column names, a suite and a c/o address" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Created here, after the scan at the top, which reads every table of the database
+            $shortFormSql = @"
+CREATE TABLE dbo.ShortForm (Id INT IDENTITY(1,1) NOT NULL, BirthDate DATE NOT NULL, Contact_Number VARCHAR(30) NOT NULL, AccountNumber INT NOT NULL, Post_Code VARCHAR(10) NOT NULL, Item_Name VARCHAR(30) NOT NULL, Job_Date DATE NOT NULL, HotelNo INT NOT NULL, AccountId INT NOT NULL, Extra1 VARCHAR(30) NOT NULL, Extra2 VARCHAR(30) NOT NULL, Remark VARCHAR(30) NOT NULL);
+INSERT dbo.ShortForm (BirthDate, Contact_Number, AccountNumber, Post_Code, Item_Name, Job_Date, HotelNo, AccountId, Extra1, Extra2, Remark) VALUES ('19800101', 'a', 1, 'b', 'c', '20200101', 2, 3, 'Suite 5', 'c/o John Doe', 'a suite of tools'), ('19810101', 'd', 4, 'e', 'f', '20210101', 5, 6, 'g', 'h', 'i');
+"@
+            $splatShortFormTable = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $nationalIdDb
+                Query       = $shortFormSql
+            }
+            $null = Invoke-DbaQuery @splatShortFormTable
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatShortFormScan = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $nationalIdDb
+                Table       = "ShortForm"
+                CountryCode = "All"
+            }
+            $shortFormResults = @(Invoke-DbaDbPiiScan @splatShortFormScan)
+            $shortFormWarnings = @($WarnVar)
+        }
+
+        It "Does not warn" {
+            $shortFormWarnings | Should -BeNullOrEmpty
+        }
+
+        It "Finds the short forms by their names" {
+            $shortFormNames = $shortFormResults | Where-Object FoundWith -eq "KnownName"
+            ($shortFormNames | Where-Object Column -eq "BirthDate")."PII-Name" | Should -Be "Date"
+            ($shortFormNames | Where-Object Column -eq "Contact_Number")."PII-Name" | Should -Be "Phone"
+            ($shortFormNames | Where-Object Column -eq "AccountNumber")."PII-Name" | Should -Be "Bank Account"
+            ($shortFormNames | Where-Object Column -eq "Post_Code")."PII-Name" | Should -Be "Zipcode"
+        }
+
+        It "Does not report names that only have a short form inside of another word" {
+            $shortFormResults | Where-Object { $PSItem.FoundWith -eq "KnownName" -and $PSItem.Column -in "Item_Name", "Job_Date", "HotelNo", "AccountId" } | Should -BeNullOrEmpty
+        }
+
+        It "Finds a suite and a c/o address by their values and not a suite of tools" {
+            $addressResults = @($shortFormResults | Where-Object { $PSItem.FoundWith -eq "Pattern" -and $PSItem."PII-Name" -eq "Address" })
+            $addressResults.Column | Sort-Object | Should -Be "Extra1", "Extra2"
         }
     }
 

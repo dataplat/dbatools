@@ -494,6 +494,48 @@ SELECT 1000 + 2 * n FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NU
             $changed.Count | Should -BeGreaterThan 0
         }
 
+        It "Generates a configuration that masks short forms of known names and leaves names that only look like one" {
+            # The first rule that finds a name decides about the masking, so a wrong match changes it
+            $splatContactTable = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = $maskingDbName
+                Query           = "CREATE TABLE dbo.Contact (Id INT IDENTITY PRIMARY KEY, BirthDate DATE NOT NULL, Contact_Number VARCHAR(30) NOT NULL, AccountNumber INT NOT NULL, Account_Number VARCHAR(20) NOT NULL, Item_Name VARCHAR(50) NOT NULL, Job_Date DATE NOT NULL); INSERT dbo.Contact VALUES ('19800101', 'a', 1, 'b', 'c', '20200101'), ('19810101', 'd', 2, 'e', 'f', '20210101');"
+                EnableException = $true
+            }
+            $null = Invoke-DbaQuery @splatContactTable
+
+            $splatMaskingConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                Table       = "Contact"
+                Path        = $backupPath
+            }
+            $configResults = New-DbaDbMaskingConfig @splatMaskingConfig
+            $contactColumns = (Get-Content $configResults.FullName | ConvertFrom-Json).Tables.Columns
+            $contactMasking = @{ }
+            foreach ($contactColumn in $contactColumns) {
+                $contactMasking[$contactColumn.Name] = "$($contactColumn.MaskingType)/$($contactColumn.SubType)"
+            }
+
+            $contactMasking["BirthDate"] | Should -Be "Person/DateOfBirth"
+            $contactMasking["Contact_Number"] | Should -Be "Phone/PhoneNumber"
+            $contactMasking["Account_Number"] | Should -Be "Finance/Account"
+            # A bank account does not fit into an int, so its masking follows the data type
+            $contactMasking["AccountNumber"] | Should -Be "Random/Number"
+            $contactMasking["Item_Name"] | Should -Be "Random/String2"
+            $contactMasking["Job_Date"] | Should -Be "Date/Past"
+
+            $splatMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                FilePath    = $configResults.FullName
+            }
+            $maskingResults = @(Invoke-DbaDbDataMasking @splatMasking)
+            $WarnVar | Should -BeNullOrEmpty
+            $maskingResults.Count | Should -Be 1
+            $maskingResults[0].Status | Should -Be "Successful"
+        }
+
         It "Generates a configuration that masks bigint columns whether or not their known names generate a number" {
             $splatQuery = @{
                 SqlInstance = $TestConfig.InstanceSingle
