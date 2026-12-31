@@ -84,9 +84,23 @@ $databases = Get-DbaDatabase @splatUserDatabase
 
 **Names of new parameters.** Use the names Get-DbaDatabase uses: -ExcludeSystem and -ExcludeUser, not a ninth spelling. A -Pattern parameter is a regular expression, not SQL LIKE and not a wildcard.
 
+## When do I use Test-Bound?
+
+**Rule.** Use `Test-Bound` to decide whether to apply a setting. Check the value to decide what to set, whether a switch allows an action or which objects to change. `Test-Bound` checks for the parameter name in `$PSBoundParameters`. It returns true even when the value is `$false`, `0`, `$null` or an empty list.
+
+In Set-DbaDbFileGroup, omitting -ReadOnly leaves the setting alone. Passing `-ReadOnly:$false` makes the filegroup writable. Both give `$ReadOnly` a false value, so the command checks whether the parameter was bound.
+
+```powershell
+if (Test-Bound ReadOnly) {
+    $fgToModify.ReadOnly = $ReadOnly
+}
+```
+
+**Why.** In Remove-DbaEndpoint, `-AllEndpoints:$false` is also bound, but only a true `$AllEndpoints` allows the command to act on every endpoint. Otherwise, when using -SqlInstance, require an endpoint name. With `-Endpoint $null`, the old check accepted the bound parameter and Get-DbaEndpoint returned every endpoint ([#11022](https://github.com/dataplat/dbatools/pull/11022)).
+
 ## How do I handle a filter that names nothing?
 
-**Rule.** A filter the caller gave limits the work, whatever its value. Tell "not given" from "given" with Test-Bound, not by the value. When a given filter names nothing, a command that changes something changes nothing and warns.
+**Rule.** A filter the caller gave limits the work, whatever its value. For an optional filter, use both checks. Use `Test-Bound` to distinguish an omitted filter from an empty one, then check whether the filter contains a usable name. When a given filter names nothing, a command that changes something changes nothing and warns.
 
 ```powershell
 begin {
@@ -101,7 +115,9 @@ process {
 }
 ```
 
-**Why.** `if ($ServerRole)` is false for `$null`, an empty string, an empty list and a list that holds only `$null`, and also for the number 0 in an `[object[]]` parameter. The Get commands read such a value as no filter, because every command passes its own -Login or -Database on, whether the user gave it or not: Get-DbaLogin, Get-DbaServerRole, Get-DbaAgentJob and Get-DbaDatabase then return every object. A variable that a lookup left empty is the usual way in. Add-DbaServerRoleMember and Remove-DbaServerRoleMember with an empty -ServerRole changed the membership of every server role, sysadmin included ([#10997](https://github.com/dataplat/dbatools/issues/10997)). Copy-DbaLogin -OutFile with -Login 0, or with a login that does not exist, wrote every other login with its password hash to the file ([#10994](https://github.com/dataplat/dbatools/issues/10994)). A first version of the Stop-DbaProcess fix killed every other user session for an empty -ExcludeSpid ([#10986](https://github.com/dataplat/dbatools/issues/10986)).
+**Why.** `if ($ServerRole)` is false for `$null`, an empty string, an empty list, a list with a single `$null` and the number 0 in an `[object[]]` parameter. An array with two or more elements evaluates to true even if every element is empty. That is why the example checks the individual names.
+
+Get-DbaLogin, Get-DbaServerRole, Get-DbaAgentJob and Get-DbaDatabase can return every object when passed an empty filter. A variable that a lookup left empty is the usual way in. Add-DbaServerRoleMember and Remove-DbaServerRoleMember with an empty -ServerRole changed the membership of every server role, sysadmin included ([#10997](https://github.com/dataplat/dbatools/issues/10997)). Copy-DbaLogin -OutFile with -Login 0, or with a login that does not exist, wrote every other login with its password hash to the file ([#10994](https://github.com/dataplat/dbatools/issues/10994)). A first version of the Stop-DbaProcess fix killed every other user session for an empty -ExcludeSpid ([#10986](https://github.com/dataplat/dbatools/issues/10986)).
 
 ## How do I compare names?
 
