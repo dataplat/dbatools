@@ -304,6 +304,15 @@ Describe $CommandName -Tag UnitTests {
                 @{ ColumnName = "Account_No"; Expected = "Bank Account" }
                 @{ ColumnName = "AccntNum"; Expected = "Bank Account" }
                 @{ ColumnName = "Acct_Nbr"; Expected = "Bank Account" }
+                # The letters of ID inside of another word are no ID
+                @{ ColumnName = "AcctNoPaidTo"; Expected = "Bank Account" }
+                @{ ColumnName = "AcctNo_Individual"; Expected = "Bank Account" }
+                @{ ColumnName = "acctnopaid"; Expected = "Bank Account" }
+                @{ ColumnName = "ACCTNOVALID"; Expected = "Bank Account" }
+                @{ ColumnName = "BirthDateValid"; Expected = "Date" }
+                @{ ColumnName = "StreetPaidTo"; Expected = "Address" }
+                @{ ColumnName = "ContactNo_Individual"; Expected = "Phone" }
+                @{ ColumnName = "WebAddressIsValid"; Expected = "Website" }
             )
 
             # The short forms start and end with a word: an underscore, a digit or a capital after a small letter. These
@@ -344,6 +353,22 @@ Describe $CommandName -Tag UnitTests {
                 @{ ColumnName = "AccountNumberId"; NotExpected = "Bank Account" }
                 @{ ColumnName = "AcctType"; NotExpected = "Bank Account" }
                 @{ ColumnName = "AcctId"; NotExpected = "Bank Account" }
+                @{ ColumnName = "acctid"; NotExpected = "Bank Account" }
+                @{ ColumnName = "ACCTID"; NotExpected = "Bank Account" }
+                @{ ColumnName = "Acct_ID"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AcctIds"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AcctIDValue"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AcctIdentifier"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AcctNo_Type_Code"; NotExpected = "Bank Account" }
+                @{ ColumnName = "acctcampaignid"; NotExpected = "Bank Account" }
+                @{ ColumnName = "BirthDateId"; NotExpected = "Date" }
+                @{ ColumnName = "WebAddressType"; NotExpected = "Website" }
+                @{ ColumnName = "STREETTYPECODE"; NotExpected = "Address" }
+                @{ ColumnName = "StreetIDFK"; NotExpected = "Address" }
+                @{ ColumnName = "streetnameid2"; NotExpected = "Address" }
+                @{ ColumnName = "StreetGUID_1"; NotExpected = "Address" }
+                @{ ColumnName = "AccountNumberSEPAType"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AccountNumberSEPAIdentifier"; NotExpected = "Bank Account" }
             )
 
             $patternCases = @(
@@ -878,8 +903,8 @@ INSERT dbo.NationalId (FrValid, FrUnknownMonth, FrInvalidMonth, FiValid, FiInval
 
             # Created here, after the scan at the top, which reads every table of the database
             $shortFormSql = @"
-CREATE TABLE dbo.ShortForm (Id INT IDENTITY(1,1) NOT NULL, BirthDate DATE NOT NULL, Contact_Number VARCHAR(30) NOT NULL, AccountNumber INT NOT NULL, Post_Code VARCHAR(10) NOT NULL, Item_Name VARCHAR(30) NOT NULL, Job_Date DATE NOT NULL, HotelNo INT NOT NULL, AccountId INT NOT NULL, Extra1 VARCHAR(30) NOT NULL, Extra2 VARCHAR(30) NOT NULL, Remark VARCHAR(30) NOT NULL);
-INSERT dbo.ShortForm (BirthDate, Contact_Number, AccountNumber, Post_Code, Item_Name, Job_Date, HotelNo, AccountId, Extra1, Extra2, Remark) VALUES ('19800101', 'a', 1, 'b', 'c', '20200101', 2, 3, 'Suite 5', 'c/o John Doe', 'a suite of tools'), ('19810101', 'd', 4, 'e', 'f', '20210101', 5, 6, 'g', 'h', 'i');
+CREATE TABLE dbo.ShortForm (Id INT IDENTITY(1,1) NOT NULL, BirthDate DATE NOT NULL, Contact_Number VARCHAR(30) NOT NULL, AccountNumber INT NOT NULL, Post_Code VARCHAR(10) NOT NULL, Item_Name VARCHAR(30) NOT NULL, Job_Date DATE NOT NULL, HotelNo INT NOT NULL, AccountId INT NOT NULL, Extra1 VARCHAR(30) NOT NULL, Extra2 VARCHAR(30) NOT NULL, Remark VARCHAR(30) NOT NULL, AccountNumberPaidTo VARCHAR(30) NOT NULL, AccountNumberId INT NOT NULL);
+INSERT dbo.ShortForm (BirthDate, Contact_Number, AccountNumber, Post_Code, Item_Name, Job_Date, HotelNo, AccountId, Extra1, Extra2, Remark, AccountNumberPaidTo, AccountNumberId) VALUES ('19800101', 'a', 1, 'b', 'c', '20200101', 2, 3, 'Suite 5', 'c/o John Doe', 'a suite of tools', 'j', 7), ('19810101', 'd', 4, 'e', 'f', '20210101', 5, 6, 'g', 'h', 'i', 'k', 8);
 "@
             $splatShortFormTable = @{
                 SqlInstance = $TestConfig.InstanceSingle
@@ -909,11 +934,12 @@ INSERT dbo.ShortForm (BirthDate, Contact_Number, AccountNumber, Post_Code, Item_
             ($shortFormNames | Where-Object Column -eq "BirthDate")."PII-Name" | Should -Be "Date"
             ($shortFormNames | Where-Object Column -eq "Contact_Number")."PII-Name" | Should -Be "Phone"
             ($shortFormNames | Where-Object Column -eq "AccountNumber")."PII-Name" | Should -Be "Bank Account"
+            ($shortFormNames | Where-Object Column -eq "AccountNumberPaidTo")."PII-Name" | Should -Be "Bank Account"
             ($shortFormNames | Where-Object Column -eq "Post_Code")."PII-Name" | Should -Be "Zipcode"
         }
 
         It "Does not report names that only have a short form inside of another word" {
-            $shortFormResults | Where-Object { $PSItem.FoundWith -eq "KnownName" -and $PSItem.Column -in "Item_Name", "Job_Date", "HotelNo", "AccountId" } | Should -BeNullOrEmpty
+            $shortFormResults | Where-Object { $PSItem.FoundWith -eq "KnownName" -and $PSItem.Column -in "Item_Name", "Job_Date", "HotelNo", "AccountId", "AccountNumberId" } | Should -BeNullOrEmpty
         }
 
         It "Finds a suite and a c/o address by their values and not a suite of tools" {
