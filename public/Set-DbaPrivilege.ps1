@@ -168,6 +168,9 @@ function Test-PrivilegeLineHasSid ([string] $Line, [string] $Sid) {
                             $exportPrivilegesScriptBlock = {
                                 param ($ExportRunToken)
                                 $temp = ([System.IO.Path]::GetTempPath()).TrimEnd(""); secedit /export /cfg $temp\secpolByDbatools-$ExportRunToken.cfg > $NULL;
+                                if ($LASTEXITCODE -ne 0) {
+                                    throw "secedit /export failed with exit code $LASTEXITCODE"
+                                }
                             }
                             $splatExportPrivileges = @{
                                 Raw          = $true
@@ -176,9 +179,7 @@ function Test-PrivilegeLineHasSid ([string] $Line, [string] $Sid) {
                                 ArgumentList = $seceditRunToken
                                 ScriptBlock  = $exportPrivilegesScriptBlock
                             }
-                            Invoke-Command2 @splatExportPrivileges
 
-                            Write-Message -Level Verbose -Message "Setting Privileges on $Computer"
                             $setPrivilegesScriptBlock = {
                                 [CmdletBinding()]
                                 param ($ResolveAccountToSID,
@@ -190,6 +191,8 @@ function Test-PrivilegeLineHasSid ([string] $Line, [string] $Sid) {
                                 . ([ScriptBlock]::Create($ResolveAccountToSID))
                                 $temp = ([System.IO.Path]::GetTempPath()).TrimEnd("");
                                 $tempfile = "$temp\secpolByDbatools-$ConfigureRunToken.cfg"
+                                # The "Added" messages describe the edit of the policy file, so they are written after the configure succeeded.
+                                $addedMessages = @()
                                 if ('BatchLogon' -in $Type) {
                                     $BLline = Get-Content $tempfile | Where-Object { $_ -match "SeBatchLogonRight" }
                                     ForEach ($acc in $SQLServiceAccounts) {
@@ -204,12 +207,12 @@ function Test-PrivilegeLineHasSid ([string] $Line, [string] $Sid) {
                                             (Get-Content $tempfile) -replace "\[Privilege Rights\]", "[Privilege Rights]`n$BLline" |
                                                 Set-Content $tempfile
                                             <# DO NOT use Write-Message as this is inside of a script block #>
-                                            Write-Verbose "Added $acc to Batch Logon Privileges on $env:ComputerName"
+                                            $addedMessages += "Added $acc to Batch Logon Privileges on $env:ComputerName"
                                         } elseif (-not (Test-PrivilegeLineHasSid -Line $BLline -Sid $SID)) {
                                             (Get-Content $tempfile) -replace "SeBatchLogonRight = ", "SeBatchLogonRight = *$SID," |
                                                 Set-Content $tempfile
                                             <# DO NOT use Write-Message as this is inside of a script block #>
-                                            Write-Verbose "Added $acc to Batch Logon Privileges on $env:ComputerName"
+                                            $addedMessages += "Added $acc to Batch Logon Privileges on $env:ComputerName"
                                         } else {
                                             <# DO NOT use Write-Message as this is inside of a script block #>
                                             Write-Verbose "$acc already has Batch Logon Privilege on $env:ComputerName"
@@ -232,12 +235,12 @@ function Test-PrivilegeLineHasSid ([string] $Line, [string] $Sid) {
                                             (Get-Content $tempfile) -replace "\[Privilege Rights\]", "[Privilege Rights]`n$IFIline" |
                                                 Set-Content $tempfile
                                             <# DO NOT use Write-Message as this is inside of a script block #>
-                                            Write-Verbose "Added $acc to Instant File Initialization Privileges on $env:ComputerName"
+                                            $addedMessages += "Added $acc to Instant File Initialization Privileges on $env:ComputerName"
                                         } elseif (-not (Test-PrivilegeLineHasSid -Line $IFIline -Sid $SID)) {
                                             (Get-Content $tempfile) -replace "SeManageVolumePrivilege = ", "SeManageVolumePrivilege = *$SID," |
                                                 Set-Content $tempfile
                                             <# DO NOT use Write-Message as this is inside of a script block #>
-                                            Write-Verbose "Added $acc to Instant File Initialization Privileges on $env:ComputerName"
+                                            $addedMessages += "Added $acc to Instant File Initialization Privileges on $env:ComputerName"
                                         } else {
                                             <# DO NOT use Write-Message as this is inside of a script block #>
                                             Write-Verbose "$acc already has Instant File Initialization Privilege on $env:ComputerName"
@@ -260,12 +263,12 @@ function Test-PrivilegeLineHasSid ([string] $Line, [string] $Sid) {
                                             (Get-Content $tempfile) -replace "\[Privilege Rights\]", "[Privilege Rights]`n$LPIMline" |
                                                 Set-Content $tempfile
                                             <# DO NOT use Write-Message as this is inside of a script block #>
-                                            Write-Verbose "Added $acc to Lock Pages in Memory Privileges on $env:ComputerName"
+                                            $addedMessages += "Added $acc to Lock Pages in Memory Privileges on $env:ComputerName"
                                         } elseif (-not (Test-PrivilegeLineHasSid -Line $LPIMline -Sid $SID)) {
                                             (Get-Content $tempfile) -replace "SeLockMemoryPrivilege = ", "SeLockMemoryPrivilege = *$SID," |
                                                 Set-Content $tempfile
                                             <# DO NOT use Write-Message as this is inside of a script block #>
-                                            Write-Verbose "Added $acc to Lock Pages in Memory Privileges on $env:ComputerName"
+                                            $addedMessages += "Added $acc to Lock Pages in Memory Privileges on $env:ComputerName"
                                         } else {
                                             <# DO NOT use Write-Message as this is inside of a script block #>
                                             Write-Verbose "$acc already has Lock Pages in Memory Privilege on $env:ComputerName"
@@ -288,12 +291,12 @@ function Test-PrivilegeLineHasSid ([string] $Line, [string] $Sid) {
                                             (Get-Content $tempfile) -replace "\[Privilege Rights\]", "[Privilege Rights]`n$SALine" |
                                                 Set-Content $tempfile
                                             <# DO NOT use Write-Message as this is inside of a script block #>
-                                            Write-Verbose "Added $acc to Security Log Privileges on $env:ComputerName"
+                                            $addedMessages += "Added $acc to Security Log Privileges on $env:ComputerName"
                                         } elseif (-not (Test-PrivilegeLineHasSid -Line $SALine -Sid $SID)) {
                                             (Get-Content $tempfile) -replace "SeAuditPrivilege = ", "SeAuditPrivilege = *$SID," |
                                                 Set-Content $tempfile
                                             <# DO NOT use Write-Message as this is inside of a script block #>
-                                            Write-Verbose "Added $acc to Write to Security Log Privileges on $env:ComputerName"
+                                            $addedMessages += "Added $acc to Write to Security Log Privileges on $env:ComputerName"
                                         } else {
                                             <# DO NOT use Write-Message as this is inside of a script block #>
                                             Write-Verbose "$acc already has Write To Security Audit Privilege on $env:ComputerName"
@@ -314,12 +317,12 @@ function Test-PrivilegeLineHasSid ([string] $Line, [string] $Sid) {
                                             (Get-Content $tempfile) -replace "\[Privilege Rights\]", "[Privilege Rights]`n$SLline" |
                                                 Set-Content $tempfile
                                             <# DO NOT use Write-Message as this is inside of a script block #>
-                                            Write-Verbose "Added $acc to Service Logon Privileges on $env:ComputerName"
+                                            $addedMessages += "Added $acc to Service Logon Privileges on $env:ComputerName"
                                         } elseif (-not (Test-PrivilegeLineHasSid -Line $SLline -Sid $SID)) {
                                             (Get-Content $tempfile) -replace "SeServiceLogonRight = ", "SeServiceLogonRight = *$SID," |
                                                 Set-Content $tempfile
                                             <# DO NOT use Write-Message as this is inside of a script block #>
-                                            Write-Verbose "Added $acc to Service Logon Privileges on $env:ComputerName"
+                                            $addedMessages += "Added $acc to Service Logon Privileges on $env:ComputerName"
                                         } else {
                                             <# DO NOT use Write-Message as this is inside of a script block #>
                                             Write-Verbose "$acc already has Service Logon Privilege on $env:ComputerName"
@@ -340,12 +343,12 @@ function Test-PrivilegeLineHasSid ([string] $Line, [string] $Sid) {
                                             (Get-Content $tempfile) -replace "\[Privilege Rights\]", "[Privilege Rights]`n$CGOline" |
                                                 Set-Content $tempfile
                                             <# DO NOT use Write-Message as this is inside of a script block #>
-                                            Write-Verbose "Added $acc to Create Global Objects Privileges on $env:ComputerName"
+                                            $addedMessages += "Added $acc to Create Global Objects Privileges on $env:ComputerName"
                                         } elseif (-not (Test-PrivilegeLineHasSid -Line $CGOline -Sid $SID)) {
                                             (Get-Content $tempfile) -replace "SeCreateGlobalPrivilege = ", "SeCreateGlobalPrivilege = *$SID," |
                                                 Set-Content $tempfile
                                             <# DO NOT use Write-Message as this is inside of a script block #>
-                                            Write-Verbose "Added $acc to Create Global Objects Privileges on $env:ComputerName"
+                                            $addedMessages += "Added $acc to Create Global Objects Privileges on $env:ComputerName"
                                         } else {
                                             <# DO NOT use Write-Message as this is inside of a script block #>
                                             Write-Verbose "$acc already has Create Global Objects Privilege on $env:ComputerName"
@@ -353,6 +356,13 @@ function Test-PrivilegeLineHasSid ([string] $Line, [string] $Sid) {
                                     }
                                 }
                                 $null = secedit /configure /cfg $tempfile /db $temp\secedit-$ConfigureRunToken.sdb /areas USER_RIGHTS /overwrite /quiet
+                                if ($LASTEXITCODE -ne 0) {
+                                    throw "secedit /configure failed with exit code $LASTEXITCODE"
+                                }
+                                foreach ($addedMessage in $addedMessages) {
+                                    <# DO NOT use Write-Message as this is inside of a script block #>
+                                    Write-Verbose $addedMessage
+                                }
                             }
                             $splatSetPrivileges = @{
                                 Raw          = $true
@@ -362,9 +372,7 @@ function Test-PrivilegeLineHasSid ([string] $Line, [string] $Sid) {
                                 ArgumentList = $ResolveAccountToSID, $SQLServiceAccounts, $SQLPerServiceSIDs, $Type, $seceditRunToken
                                 ScriptBlock  = $setPrivilegesScriptBlock
                             }
-                            Invoke-Command2 @splatSetPrivileges
 
-                            Write-Message -Level Verbose -Message "Removing secpol file on $computer"
                             $removeSecpolScriptBlock = {
                                 param ($CleanupRunToken)
                                 $temp = ([System.IO.Path]::GetTempPath()).TrimEnd("")
@@ -384,7 +392,17 @@ function Test-PrivilegeLineHasSid ([string] $Line, [string] $Sid) {
                                 ArgumentList = $seceditRunToken
                                 ScriptBlock  = $removeSecpolScriptBlock
                             }
-                            Invoke-Command2 @splatRemoveSecpolFile
+
+                            # The files are removed also after a failed export or configure, whose exception the catch below reports.
+                            try {
+                                Invoke-Command2 @splatExportPrivileges
+
+                                Write-Message -Level Verbose -Message "Setting Privileges on $Computer"
+                                Invoke-Command2 @splatSetPrivileges
+                            } finally {
+                                Write-Message -Level Verbose -Message "Removing secpol file on $computer"
+                                Invoke-Command2 @splatRemoveSecpolFile
+                            }
                         } else {
                             Stop-Function -Message "No SQL Service Accounts found on $Computer" -Target $computer -Continue
                         }

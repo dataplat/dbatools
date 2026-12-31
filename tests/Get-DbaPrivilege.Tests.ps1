@@ -58,6 +58,25 @@ InModuleScope dbatools {
 
             Should -Invoke Test-PSRemoting -Times 1 -Exactly -ParameterFilter { $null -eq $Credential }
         }
+
+        It "warns and returns nothing when the export of the policy fails" {
+            # Runs the script block of the command with a secedit that fails, which reads as "nobody holds a privilege" otherwise.
+            function secedit {
+                $global:LASTEXITCODE = 2
+            }
+            Mock Invoke-Command2 { & $ScriptBlock $ArgumentList }
+
+            $splatGetExportFails = @{
+                ComputerName    = $env:COMPUTERNAME
+                WarningVariable = "exportWarning"
+                WarningAction   = "SilentlyContinue"
+            }
+            $results = Get-DbaPrivilege @splatGetExportFails
+
+            $results | Should -BeNullOrEmpty
+            $exportWarning | Should -BeLike "*secedit /export failed with exit code 2*"
+            { Get-DbaPrivilege -ComputerName $env:COMPUTERNAME -EnableException } | Should -Throw "*secedit /export failed with exit code 2*"
+        }
     }
 }
 

@@ -30,10 +30,18 @@ InModuleScope dbatools {
                     [Parameter(ValueFromRemainingArguments)]
                     [object[]]$ArgumentList
                 )
+                # The command reads the exit code of secedit; a test sets another one to let a call fail.
+                if ($ArgumentList -contains "/export") {
+                    $global:LASTEXITCODE = $script:seceditExportExitCode
+                } else {
+                    $global:LASTEXITCODE = $script:seceditConfigureExitCode
+                }
             }
         }
 
         BeforeEach {
+            $script:seceditExportExitCode = 0
+            $script:seceditConfigureExitCode = 0
             $script:policyFile = $null
             $script:capturedPolicyContent = $null
             # What the mocked secedit /export writes; a test replaces it to start from other entries.
@@ -59,6 +67,11 @@ InModuleScope dbatools {
                 $script:policyFile = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath "secpolByDbatools-$runToken.cfg"
 
                 if ($ScriptBlock.ToString() -match "secedit /export /cfg") {
+                    if ($script:seceditExportExitCode -ne 0) {
+                        # Runs the export of the command with the failing secedit, which writes no file.
+                        & $ScriptBlock $ArgumentList
+                        return
+                    }
                     Set-Content -Path $script:policyFile -Value $script:exportedPolicyContent
                     return
                 }
@@ -144,6 +157,74 @@ InModuleScope dbatools {
 
             ($script:capturedPolicyContent | Where-Object { $PSItem -match "^SeCreateGlobalPrivilege" }) | Should -Be "SeCreateGlobalPrivilege = "
             $unknownWarning | Should -BeLike "*Cannot resolve dbatoolsci_nosuchuser_*"
+        }
+
+        It "reports the account as added after the policy was configured" {
+            $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+
+            $splatSetVerbose = @{
+                ComputerName = $env:COMPUTERNAME
+                Type         = "CreateGlobalObjects"
+                User         = $user
+                Confirm      = $false
+                Verbose      = $true
+            }
+            $output = Set-DbaPrivilege @splatSetVerbose 4>&1
+
+            @($output | Where-Object { "$PSItem" -match "Added .* to Create Global Objects Privileges" }).Count | Should -Be 1
+        }
+
+        It "warns and reports nothing as added when the export of the policy fails" {
+            $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+            $script:seceditExportExitCode = 2
+            $splatSetExportFails = @{
+                ComputerName    = $env:COMPUTERNAME
+                Type            = "CreateGlobalObjects"
+                User            = $user
+                Confirm         = $false
+                Verbose         = $true
+                WarningVariable = "exportWarning"
+                WarningAction   = "SilentlyContinue"
+            }
+            $output = Set-DbaPrivilege @splatSetExportFails 4>&1
+
+            $exportWarning | Should -BeLike "*secedit /export failed with exit code 2*"
+            @($output | Where-Object { "$PSItem" -match "Added " }).Count | Should -Be 0
+            $script:capturedPolicyContent | Should -BeNullOrEmpty
+            $splatSetExportThrows = @{
+                ComputerName    = $env:COMPUTERNAME
+                Type            = "CreateGlobalObjects"
+                User            = $user
+                Confirm         = $false
+                EnableException = $true
+            }
+            { Set-DbaPrivilege @splatSetExportThrows } | Should -Throw "*secedit /export failed with exit code 2*"
+        }
+
+        It "warns and reports nothing as added when the configure of the policy fails" {
+            $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+            $script:seceditConfigureExitCode = 1
+            $splatSetConfigureFails = @{
+                ComputerName    = $env:COMPUTERNAME
+                Type            = "CreateGlobalObjects"
+                User            = $user
+                Confirm         = $false
+                Verbose         = $true
+                WarningVariable = "configureWarning"
+                WarningAction   = "SilentlyContinue"
+            }
+            $output = Set-DbaPrivilege @splatSetConfigureFails 4>&1
+
+            $configureWarning | Should -BeLike "*secedit /configure failed with exit code 1*"
+            @($output | Where-Object { "$PSItem" -match "Added " }).Count | Should -Be 0
+            $splatSetConfigureThrows = @{
+                ComputerName    = $env:COMPUTERNAME
+                Type            = "CreateGlobalObjects"
+                User            = $user
+                Confirm         = $false
+                EnableException = $true
+            }
+            { Set-DbaPrivilege @splatSetConfigureThrows } | Should -Throw "*secedit /configure failed with exit code 1*"
         }
 
         It "passes the credential to the remoting connectivity test and the service discovery for a remote computer" {
