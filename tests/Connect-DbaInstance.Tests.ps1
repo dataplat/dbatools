@@ -1521,3 +1521,138 @@ SELECT SERVERPROPERTY('ProductVersion')
         }
     }
 }
+
+Describe $CommandName -Tag IntegrationTests {
+    BeforeDiscovery {
+        # Databases whose names differ only in case exist on a case sensitive instance only. No CI environment has such an
+        # instance, so InstanceCaseSensitive comes from a lab configuration, as for the tests of Get-DbaDatabase, and these
+        # tests skip themselves everywhere else. The value decides a Skip, so it has to exist at discovery time.
+        $hasCaseSensitive = -not [string]::IsNullOrWhiteSpace($TestConfig.InstanceCaseSensitive)
+    }
+
+    Context "When -Database names the database in another case on an instance that is not case sensitive" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $otherCaseCaller = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti1 -Database tempdb
+            $otherCaseReturned = Connect-DbaInstance -SqlInstance $otherCaseCaller -Database TEMPDB
+            $otherCaseFromString = Connect-DbaInstance -SqlInstance "Data Source=$($TestConfig.InstanceMulti1);Initial Catalog=tempdb;Integrated Security=True" -Database TEMPDB
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = $otherCaseCaller, $otherCaseFromString | Disconnect-DbaInstance
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "returns the server object of the caller, which is on that database already" {
+            [object]::ReferenceEquals($otherCaseReturned, $otherCaseCaller) | Should -BeTrue
+        }
+
+        It "connects a connection string to that database and returns nothing but the server object" {
+            @($otherCaseFromString).Count | Should -Be 1
+            $otherCaseFromString.ConnectionContext.ExecuteScalar("SELECT DB_NAME()") | Should -Be "tempdb"
+        }
+    }
+
+    Context "When -Database and a connection string spell a database with other characters" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A composed é and an e with a combining accent are one name for -ceq and for the collations of CI, and two
+            # databases on a binary collation. So -Database has to replace the database of the string, as for a name in
+            # another case. The database exists with the spelling of -Database only.
+            $accentRandom = Get-Random
+            $composedDb = "dbatoolsci_Caf$([char]0x00E9)_$accentRandom"
+            $decomposedDb = "dbatoolsci_Cafe$([char]0x0301)_$accentRandom"
+            $accentServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti1
+            $null = New-DbaDatabase -SqlInstance $accentServer -Name $decomposedDb
+            $accentFromString = Connect-DbaInstance -SqlInstance "Data Source=$($TestConfig.InstanceMulti1);Initial Catalog=$composedDb;Integrated Security=True" -Database $decomposedDb
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = $accentFromString | Where-Object { $null -ne $PSItem } | Disconnect-DbaInstance
+            # Remove-DbaDatabase ends the sessions that the connection pool still keeps in the database.
+            $null = Get-DbaDatabase -SqlInstance $accentServer -Database $decomposedDb | Remove-DbaDatabase
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "opens the connection with the spelling of -Database" {
+            # DB_NAME() gives the stored name, whatever spelling found the database, and Should -BeExactly compares by
+            # culture. So the test reads the database that the SqlConnection was opened with, from its connection string.
+            $openedBuilder = New-Object -TypeName Microsoft.Data.SqlClient.SqlConnectionStringBuilder -ArgumentList $accentFromString.ConnectionContext.SqlConnectionObject.ConnectionString
+            $spelledAsDatabase = [string]::Equals($openedBuilder.InitialCatalog, $decomposedDb, [System.StringComparison]::Ordinal)
+            $spelledAsDatabase | Should -BeTrue -Because "the connection was opened with the catalog $($openedBuilder.InitialCatalog)"
+        }
+    }
+
+    Context "When databases differ only in case on a case sensitive instance" -Skip:(-not $hasCaseSensitive) {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $csRandom = Get-Random
+            $csInstance = $TestConfig.InstanceCaseSensitive
+            $csUpperDb = "dbatoolsci_CaseConn_$csRandom"
+            $csLowerDb = $csUpperDb.ToLowerInvariant()
+
+            $csServer = Connect-DbaInstance -SqlInstance $csInstance
+            $csBehaviour = $csServer.Query("SELECT CASE WHEN N'A' = N'a' THEN 0 ELSE 1 END AS IsCaseSensitive")
+
+            # The file names follow the database name, and the file system ignores case. So the second database gets a name
+            # of its own first and is then renamed.
+            $null = New-DbaDatabase -SqlInstance $csServer -Name $csUpperDb
+            $null = New-DbaDatabase -SqlInstance $csServer -Name "$($csLowerDb)_tmp"
+            $null = $csServer.Query("ALTER DATABASE [$($csLowerDb)_tmp] MODIFY NAME = [$csLowerDb]")
+
+            $csCaller = Connect-DbaInstance -SqlInstance $csInstance -Database $csLowerDb
+            $splatCaseCopy = @{
+                SqlInstance     = $csCaller
+                Database        = $csUpperDb
+                WarningVariable = "csCopyWarning"
+            }
+            $csReturned = Connect-DbaInstance @splatCaseCopy
+            $csFromString = Connect-DbaInstance -SqlInstance "Data Source=$csInstance;Initial Catalog=$csLowerDb;Integrated Security=True" -Database $csUpperDb
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = $csCaller, $csReturned, $csFromString | Where-Object { $null -ne $PSItem } | Disconnect-DbaInstance
+            # Remove-DbaDatabase ends the sessions that the connection pool still keeps in the databases.
+            $null = Get-DbaDatabase -SqlInstance $csServer -Database $csUpperDb, $csLowerDb, "$($csLowerDb)_tmp" | Remove-DbaDatabase
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "runs on an instance that compares names with case" {
+            # On any other instance the tests below would pass without proving anything.
+            $csBehaviour.IsCaseSensitive | Should -Be 1
+        }
+
+        It "returns a connection on the database of the name given, not the server object of the caller" {
+            [object]::ReferenceEquals($csReturned, $csCaller) | Should -BeFalse
+            $csReturned.ConnectionContext.ExecuteScalar("SELECT DB_NAME()") | Should -BeExactly $csUpperDb
+            $csCopyWarning | Should -BeNullOrEmpty
+        }
+
+        It "leaves the server object of the caller on its own database" {
+            $csCaller.ConnectionContext.ExecuteScalar("SELECT DB_NAME()") | Should -BeExactly $csLowerDb
+        }
+
+        It "connects a connection string to the database of -Database and returns nothing but the server object" {
+            @($csFromString).Count | Should -Be 1
+            $csFromString.ConnectionContext.ExecuteScalar("SELECT DB_NAME()") | Should -BeExactly $csUpperDb
+        }
+    }
+}

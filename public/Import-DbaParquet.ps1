@@ -759,332 +759,412 @@ WHERE c.object_id = OBJECT_ID(@tableName)
             }
 
             foreach ($instance in $SqlInstance) {
-                $elapsed = [System.Diagnostics.Stopwatch]::StartNew()
-                # Open Connection to SQL Server
-                # Detect if user passed an already-open connection that we should preserve
-                $startedWithAnOpenConnection = $false
                 try {
-                    # Check if user passed a Server SMO object with an open connection
-                    # Following the pattern from Invoke-DbaQuery.ps1
-                    if ($instance.InputObject.GetType().Name -eq "Server" -and
-                        (-not $SqlCredential) -and
-                        ($instance.InputObject.ConnectionContext.DatabaseName -eq $Database -or -not $Database)) {
-                        $startedWithAnOpenConnection = $true
-                        Write-Message -Level Debug -Message "User provided an open connection - will preserve it after import"
+                    # Nothing of an earlier instance is taken back or closed for this one.
+                    $sqlconn = $null
+                    $transaction = $null
+                    $parquetReader = $null
+                    $elapsed = [System.Diagnostics.Stopwatch]::StartNew()
+                    # Open Connection to SQL Server
+                    # Detect if user passed an already-open connection that we should preserve
+                    $startedWithAnOpenConnection = $false
+                    $openedCallerConnection = $false
+                    try {
+                        # Check if user passed a Server SMO object with an open connection
+                        # Following the pattern from Invoke-DbaQuery.ps1
+                        # Connect-DbaInstance knows whether it returns the connection of the caller or opened one for the
+                        # import, so the import asks it instead of guessing from the input. The guess missed both ways: a
+                        # connection of the caller that a USE had moved to the database counted as one of the import,
+                        # which then closed it under the caller, and on a case sensitive server a connection of the
+                        # caller on appdb counted as the one for -Database AppDb, so the rows went into appdb.
+                        $isNewConnection = $false
+                        # Connect-DbaInstance can open the closed connection of a server of the caller for its checks, and one
+                        # without pooling then stays open. So whether it was closed is read before.
+                        $callerConnectionWasClosed = $instance.InputObject -is [Microsoft.SqlServer.Management.Smo.Server] -and $instance.InputObject.ConnectionContext.SqlConnectionObject.State -ne "Open"
+                        $splatConnection = @{
+                            SqlInstance              = $instance
+                            SqlCredential            = $SqlCredential
+                            Database                 = $Database
+                            MinimumVersion           = 9
+                            IsNewConnectionReference = [ref]$isNewConnection
+                        }
+                        $server = Connect-DbaInstance @splatConnection
+                        if (-not $isNewConnection) {
+                            $startedWithAnOpenConnection = $true
+                            Write-Message -Level Debug -Message "User provided an open connection - will preserve it after import"
+                        }
+                        $sqlconn = $server.ConnectionContext.SqlConnectionObject
+                        if ($sqlconn.State -ne "Open") {
+                            $sqlconn.Open()
+                            # A closed connection of the caller is opened for the import only and closed again after it, so
+                            # that it does not stay checked out of the pool for as long as the server object of the caller lives.
+                            $openedCallerConnection = $startedWithAnOpenConnection
+                        }
+                        if ($startedWithAnOpenConnection -and $callerConnectionWasClosed) {
+                            $openedCallerConnection = $true
+                        }
+                    } catch {
+                        Stop-Function -Message "Failure" -Category ConnectionError -ErrorRecord $_ -Target $instance -Continue
                     }
 
-                    $server = Connect-DbaInstance -SqlInstance $instance -SqlCredential $SqlCredential -Database $Database -MinimumVersion 9
-                    $sqlconn = $server.ConnectionContext.SqlConnectionObject
-                    if ($sqlconn.State -ne "Open") {
-                        $sqlconn.Open()
-                    }
-                } catch {
-                    Stop-Function -Message "Failure" -Category ConnectionError -ErrorRecord $_ -Target $instance -Continue
-                }
-
-                if (-not $NoTransaction) {
-                    if ($PSCmdlet.ShouldProcess($instance, "Starting transaction in $Database")) {
-                        # Everything will be contained within 1 transaction, even creating a new table if required
-                        # and truncating the table, if specified.
-                        $transaction = $sqlconn.BeginTransaction()
-                    }
-                }
-
-                # Ensure Schema exists
-                $sql = "SELECT COUNT(*) FROM sys.schemas WHERE name = @schema"
-                $sqlcmd = New-Object Microsoft.Data.SqlClient.SqlCommand($sql, $sqlconn, $transaction)
-                $null = $sqlcmd.Parameters.AddWithValue("schema", $schema)
-                # If Schema doesn't exist create it
-                # Defaulting to dbo.
-                if (($sqlcmd.ExecuteScalar()) -eq 0) {
-                    if (-not $AutoCreateTable) {
-                        Stop-Function -Continue -Message "Schema $Schema does not exist and AutoCreateTable was not specified"
-                    }
-                    $sql = "CREATE SCHEMA [$schema] AUTHORIZATION dbo"
-                    if ($PSCmdlet.ShouldProcess($instance, "Creating schema $schema")) {
-                        $sqlcmd = New-Object Microsoft.Data.SqlClient.SqlCommand($sql, $sqlconn, $transaction)
-                        try {
-                            $null = $sqlcmd.ExecuteNonQuery()
-                        } catch {
-                            Stop-Function -Continue -Message "Could not create $schema" -ErrorRecord $_
+                    if (-not $NoTransaction) {
+                        if ($PSCmdlet.ShouldProcess($instance, "Starting transaction in $Database")) {
+                            # Everything will be contained within 1 transaction, even creating a new table if required
+                            # and truncating the table, if specified.
+                            $transaction = $sqlconn.BeginTransaction()
                         }
                     }
-                }
 
-                # Ensure table or view exists
-                $sql = "SELECT COUNT(*) FROM sys.tables WHERE name = @table AND schema_id = schema_id(@schema)"
-                $sqlcmd = New-Object Microsoft.Data.SqlClient.SqlCommand($sql, $sqlconn, $transaction)
-                $null = $sqlcmd.Parameters.AddWithValue("schema", $schema)
-                $null = $sqlcmd.Parameters.AddWithValue("table", $table)
-
-                $sql2 = "SELECT COUNT(*) FROM sys.views WHERE name = @table AND schema_id=schema_id(@schema)"
-                $sqlcmd2 = New-Object Microsoft.Data.SqlClient.SqlCommand($sql2, $sqlconn, $transaction)
-                $null = $sqlcmd2.Parameters.AddWithValue("schema", $schema)
-                $null = $sqlcmd2.Parameters.AddWithValue("table", $table)
-
-                # Track if we created a "fat" table (varchar(MAX) for all columns) that needs post-import optimization
-                $createdFatTable = $false
-
-                # Open Parquet reader to get schema information
-                $parquetReader = $null
-                try {
-                    $parquetReader = Get-ParquetReader -Path $file
-                    $dataFields = Get-ParquetDataFields -Reader $parquetReader
-                } catch {
-                    Stop-Function -Continue -Message "Failed to open Parquet file: $file" -ErrorRecord $_
-                }
-
-                # Create the table if required. Remember, this will occur within a transaction, so if the script fails, the
-                # new table will no longer exist.
-                if (($sqlcmd.ExecuteScalar()) -eq 0 -and ($sqlcmd2.ExecuteScalar()) -eq 0) {
-                    if (-not $AutoCreateTable) {
-                        Stop-Function -Continue -Message "Table or view $table does not exist and AutoCreateTable was not specified"
+                    # Ensure Schema exists
+                    $sql = "SELECT COUNT(*) FROM sys.schemas WHERE name = @schema"
+                    $sqlcmd = New-Object Microsoft.Data.SqlClient.SqlCommand($sql, $sqlconn, $transaction)
+                    $null = $sqlcmd.Parameters.AddWithValue("schema", $schema)
+                    # If Schema doesn't exist create it
+                    # Defaulting to dbo.
+                    if (($sqlcmd.ExecuteScalar()) -eq 0) {
+                        if (-not $AutoCreateTable) {
+                            Stop-Function -Continue -Message "Schema $Schema does not exist and AutoCreateTable was not specified"
+                        }
+                        $sql = "CREATE SCHEMA [$schema] AUTHORIZATION dbo"
+                        if ($PSCmdlet.ShouldProcess($instance, "Creating schema $schema")) {
+                            $sqlcmd = New-Object Microsoft.Data.SqlClient.SqlCommand($sql, $sqlconn, $transaction)
+                            try {
+                                $null = $sqlcmd.ExecuteNonQuery()
+                            } catch {
+                                Stop-Function -Continue -Message "Could not create $schema" -ErrorRecord $_
+                            }
+                        }
                     }
-                    Write-Message -Level Verbose -Message "Table does not exist"
 
-                    if ($PSCmdlet.ShouldProcess($instance, "Creating table $table")) {
+                    # Ensure table or view exists
+                    $sql = "SELECT COUNT(*) FROM sys.tables WHERE name = @table AND schema_id = schema_id(@schema)"
+                    $sqlcmd = New-Object Microsoft.Data.SqlClient.SqlCommand($sql, $sqlconn, $transaction)
+                    $null = $sqlcmd.Parameters.AddWithValue("schema", $schema)
+                    $null = $sqlcmd.Parameters.AddWithValue("table", $table)
+
+                    $sql2 = "SELECT COUNT(*) FROM sys.views WHERE name = @table AND schema_id=schema_id(@schema)"
+                    $sqlcmd2 = New-Object Microsoft.Data.SqlClient.SqlCommand($sql2, $sqlconn, $transaction)
+                    $null = $sqlcmd2.Parameters.AddWithValue("schema", $schema)
+                    $null = $sqlcmd2.Parameters.AddWithValue("table", $table)
+
+                    # Track if we created a "fat" table (varchar(MAX) for all columns) that needs post-import optimization
+                    $createdFatTable = $false
+
+                    # Open Parquet reader to get schema information
+                    $parquetReader = $null
+                    try {
+                        $parquetReader = Get-ParquetReader -Path $file
+                        $dataFields = Get-ParquetDataFields -Reader $parquetReader
+                    } catch {
+                        Stop-Function -Continue -Message "Failed to open Parquet file: $file" -ErrorRecord $_
+                    }
+
+                    # Create the table if required. Remember, this will occur within a transaction, so if the script fails, the
+                    # new table will no longer exist.
+                    if (($sqlcmd.ExecuteScalar()) -eq 0 -and ($sqlcmd2.ExecuteScalar()) -eq 0) {
+                        if (-not $AutoCreateTable) {
+                            Stop-Function -Continue -Message "Table or view $table does not exist and AutoCreateTable was not specified"
+                        }
+                        Write-Message -Level Verbose -Message "Table does not exist"
+
+                        if ($PSCmdlet.ShouldProcess($instance, "Creating table $table")) {
+                            try {
+                                $splatNewSqlTable = @{
+                                    DataFields  = $dataFields
+                                    SqlConn     = $sqlconn
+                                    Transaction = $transaction
+                                }
+                                if ($PSBoundParameters.StaticColumns) {
+                                    $splatNewSqlTable.StaticColumns = $StaticColumns
+                                }
+                                New-SqlTable @splatNewSqlTable
+                                $createdFatTable = $true
+                            } catch {
+                                Stop-Function -Continue -Message "Failure" -ErrorRecord $_
+                            }
+                        }
+                    } else {
+                        Write-Message -Level Verbose -Message "Table exists"
+                    }
+
+                    # Truncate if specified. Remember, this will occur within a transaction, so if the script fails, the
+                    # truncate will not be committed.
+                    if ($Truncate) {
+                        $sql = "TRUNCATE TABLE [$schema].[$table]"
+                        if ($PSCmdlet.ShouldProcess($instance, "Performing TRUNCATE TABLE [$schema].[$table] on $Database")) {
+                            $sqlcmd = New-Object Microsoft.Data.SqlClient.SqlCommand($sql, $sqlconn, $transaction)
+                            try {
+                                $null = $sqlcmd.ExecuteNonQuery()
+                            } catch {
+                                Stop-Function -Continue -Message "Could not truncate $schema.$table" -ErrorRecord $_
+                            }
+                        }
+                    }
+
+                    # Setup bulk copy
+                    Write-Message -Level Verbose -Message "Starting bulk copy for $(Split-Path $file -Leaf)"
+
+                    # Setup bulk copy options
+                    [int]$bulkCopyOptions = ([Microsoft.Data.SqlClient.SqlBulkCopyOptions]::Default)
+                    $options = "TableLock", "CheckConstraints", "FireTriggers", "KeepIdentity"
+                    foreach ($option in $options) {
+                        $optionValue = Get-Variable $option -ValueOnly -ErrorAction SilentlyContinue
+                        if ($optionValue -eq $true) {
+                            $bulkCopyOptions += $([Microsoft.Data.SqlClient.SqlBulkCopyOptions]::$option).value__
+                        }
+                    }
+
+                    if ($PSCmdlet.ShouldProcess($instance, "Performing import from $file")) {
                         try {
-                            $splatNewSqlTable = @{
-                                DataFields  = $dataFields
-                                SqlConn     = $sqlconn
-                                Transaction = $transaction
+                            # Create SqlBulkCopy using default options, or options specified in command line.
+                            if ($bulkCopyOptions) {
+                                $bulkcopy = New-Object Microsoft.Data.SqlClient.SqlBulkCopy($sqlconn, $bulkCopyOptions, $transaction)
+                            } else {
+                                $bulkcopy = New-Object Microsoft.Data.SqlClient.SqlBulkCopy($sqlconn, ([Microsoft.Data.SqlClient.SqlBulkCopyOptions]::Default), $transaction)
                             }
+
+                            $bulkcopy.DestinationTableName = "[$schema].[$table]"
+                            $bulkcopy.BulkCopyTimeout = 0
+                            $bulkCopy.BatchSize = $BatchSize
+                            $bulkCopy.NotifyAfter = $NotifyAfter
+                            $bulkCopy.EnableStreaming = $true
+
+                            # Auto-create column mapping from Parquet schema for name-based matching
+                            if (-not $KeepOrdinalOrder -and -not $Column) {
+                                if ($ColumnMap) {
+                                    Write-Message -Level Verbose -Message "ColumnMap was supplied. Additional auto-mapping will not be attempted."
+                                } else {
+                                    try {
+                                        $ColumnMap = @{ }
+                                        foreach ($df in $dataFields) {
+                                            Write-Message -Level Verbose -Message "Adding $($df.Name) to ColumnMap"
+                                            $ColumnMap.Add($df.Name, $df.Name)
+                                        }
+                                    } catch {
+                                        # oh well, we tried
+                                        Write-Message -Level Verbose -Message "Couldn't auto create ColumnMap from Parquet schema"
+                                        $ColumnMap = $null
+                                    }
+                                }
+                            }
+
+                            if ($ColumnMap) {
+                                foreach ($columnname in $ColumnMap) {
+                                    foreach ($key in $columnname.Keys | Sort-Object) {
+                                        #sort added in case of column maps done by ordinal
+                                        $null = $bulkcopy.ColumnMappings.Add($key, $columnname[$key])
+                                    }
+                                }
+                            }
+
+                            if ($Column) {
+                                foreach ($columnname in $Column) {
+                                    $null = $bulkcopy.ColumnMappings.Add($columnname, $columnname)
+                                }
+                            }
+
+                            # Add static column mappings for metadata tagging
                             if ($PSBoundParameters.StaticColumns) {
-                                $splatNewSqlTable.StaticColumns = $StaticColumns
+                                foreach ($key in $StaticColumns.Keys) {
+                                    $null = $bulkcopy.ColumnMappings.Add($key, $key)
+                                }
                             }
-                            New-SqlTable @splatNewSqlTable
-                            $createdFatTable = $true
+
                         } catch {
                             Stop-Function -Continue -Message "Failure" -ErrorRecord $_
                         }
-                    }
-                } else {
-                    Write-Message -Level Verbose -Message "Table exists"
-                }
 
-                # Truncate if specified. Remember, this will occur within a transaction, so if the script fails, the
-                # truncate will not be committed.
-                if ($Truncate) {
-                    $sql = "TRUNCATE TABLE [$schema].[$table]"
-                    if ($PSCmdlet.ShouldProcess($instance, "Performing TRUNCATE TABLE [$schema].[$table] on $Database")) {
-                        $sqlcmd = New-Object Microsoft.Data.SqlClient.SqlCommand($sql, $sqlconn, $transaction)
+                        # Write to server
                         try {
-                            $null = $sqlcmd.ExecuteNonQuery()
+
+                            # The legacy bulk copy library uses a 4 byte integer to track the RowsCopied, so the only option is to use
+                            # integer wrap so that copy operations of row counts greater than [int32]::MaxValue will report accurate numbers.
+                            # See https://github.com/dataplat/dbatools/issues/6927 for more details
+                            $script:prevRowsCopied = [int64]0
+                            $script:totalRowsCopied = [int64]0
+
+                            # Add rowcount output
+                            $bulkCopy.Add_SqlRowsCopied( {
+                                    $script:totalRowsCopied += (Get-AdjustedTotalRowsCopied -ReportedRowsCopied $args[1].RowsCopied -PreviousRowsCopied $script:prevRowsCopied).NewRowCountAdded
+
+                                    Write-Message -Level Verbose -FunctionName "Import-DbaParquet" -Message " Total rows copied = $($script:totalRowsCopied)"
+                                    # save the previous count of rows copied to be used on the next event notification
+                                    $script:prevRowsCopied = $args[1].RowsCopied
+                                })
+
+                            for ($rgIndex = 0; $rgIndex -lt $parquetReader.RowGroupCount; $rgIndex++) {
+                                $dataTable = Get-ParquetDataTable -Reader $parquetReader -Column $Column -StaticColumns $StaticColumns -RowGroupIndex $rgIndex
+
+                                if (-not $NoProgress) {
+                                    $timetaken = [math]::Round($elapsed.Elapsed.TotalSeconds, 2)
+                                    $percent = [int]((($rgIndex + 1) / $parquetReader.RowGroupCount) * 100)
+                                    Write-ProgressHelper -StepNumber $percent -TotalSteps 100 -Activity "Importing from $file" -Message ([System.String]::Format("Progress: {0} rows {1}% in {2} seconds", $script:totalRowsCopied, $percent, $timetaken))
+                                }
+
+                                $dataReader = $dataTable.CreateDataReader()
+                                $bulkCopy.WriteToServer($dataReader)
+                                $dataReader.Dispose()
+                                $dataTable.Dispose()
+                            }
+
+                            $completed = $true
                         } catch {
-                            Stop-Function -Continue -Message "Could not truncate $schema.$table" -ErrorRecord $_
-                        }
-                    }
-                }
-
-                # Setup bulk copy
-                Write-Message -Level Verbose -Message "Starting bulk copy for $(Split-Path $file -Leaf)"
-
-                # Setup bulk copy options
-                [int]$bulkCopyOptions = ([Microsoft.Data.SqlClient.SqlBulkCopyOptions]::Default)
-                $options = "TableLock", "CheckConstraints", "FireTriggers", "KeepIdentity"
-                foreach ($option in $options) {
-                    $optionValue = Get-Variable $option -ValueOnly -ErrorAction SilentlyContinue
-                    if ($optionValue -eq $true) {
-                        $bulkCopyOptions += $([Microsoft.Data.SqlClient.SqlBulkCopyOptions]::$option).value__
-                    }
-                }
-
-                if ($PSCmdlet.ShouldProcess($instance, "Performing import from $file")) {
-                    try {
-                        # Create SqlBulkCopy using default options, or options specified in command line.
-                        if ($bulkCopyOptions) {
-                            $bulkcopy = New-Object Microsoft.Data.SqlClient.SqlBulkCopy($sqlconn, $bulkCopyOptions, $transaction)
-                        } else {
-                            $bulkcopy = New-Object Microsoft.Data.SqlClient.SqlBulkCopy($sqlconn, ([Microsoft.Data.SqlClient.SqlBulkCopyOptions]::Default), $transaction)
-                        }
-
-                        $bulkcopy.DestinationTableName = "[$schema].[$table]"
-                        $bulkcopy.BulkCopyTimeout = 0
-                        $bulkCopy.BatchSize = $BatchSize
-                        $bulkCopy.NotifyAfter = $NotifyAfter
-                        $bulkCopy.EnableStreaming = $true
-
-                        # Auto-create column mapping from Parquet schema for name-based matching
-                        if (-not $KeepOrdinalOrder -and -not $Column) {
-                            if ($ColumnMap) {
-                                Write-Message -Level Verbose -Message "ColumnMap was supplied. Additional auto-mapping will not be attempted."
-                            } else {
-                                try {
-                                    $ColumnMap = @{ }
-                                    foreach ($df in $dataFields) {
-                                        Write-Message -Level Verbose -Message "Adding $($df.Name) to ColumnMap"
-                                        $ColumnMap.Add($df.Name, $df.Name)
-                                    }
-                                } catch {
-                                    # oh well, we tried
-                                    Write-Message -Level Verbose -Message "Couldn't auto create ColumnMap from Parquet schema"
-                                    $ColumnMap = $null
-                                }
-                            }
-                        }
-
-                        if ($ColumnMap) {
-                            foreach ($columnname in $ColumnMap) {
-                                foreach ($key in $columnname.Keys | Sort-Object) {
-                                    #sort added in case of column maps done by ordinal
-                                    $null = $bulkcopy.ColumnMappings.Add($key, $columnname[$key])
-                                }
-                            }
-                        }
-
-                        if ($Column) {
-                            foreach ($columnname in $Column) {
-                                $null = $bulkcopy.ColumnMappings.Add($columnname, $columnname)
-                            }
-                        }
-
-                        # Add static column mappings for metadata tagging
-                        if ($PSBoundParameters.StaticColumns) {
-                            foreach ($key in $StaticColumns.Keys) {
-                                $null = $bulkcopy.ColumnMappings.Add($key, $key)
-                            }
-                        }
-
-                    } catch {
-                        Stop-Function -Continue -Message "Failure" -ErrorRecord $_
-                    }
-
-                    # Write to server
-                    try {
-
-                        # The legacy bulk copy library uses a 4 byte integer to track the RowsCopied, so the only option is to use
-                        # integer wrap so that copy operations of row counts greater than [int32]::MaxValue will report accurate numbers.
-                        # See https://github.com/dataplat/dbatools/issues/6927 for more details
-                        $script:prevRowsCopied = [int64]0
-                        $script:totalRowsCopied = [int64]0
-
-                        # Add rowcount output
-                        $bulkCopy.Add_SqlRowsCopied( {
-                                $script:totalRowsCopied += (Get-AdjustedTotalRowsCopied -ReportedRowsCopied $args[1].RowsCopied -PreviousRowsCopied $script:prevRowsCopied).NewRowCountAdded
-
-                                Write-Message -Level Verbose -FunctionName "Import-DbaParquet" -Message " Total rows copied = $($script:totalRowsCopied)"
-                                # save the previous count of rows copied to be used on the next event notification
-                                $script:prevRowsCopied = $args[1].RowsCopied
-                            })
-
-                        for ($rgIndex = 0; $rgIndex -lt $parquetReader.RowGroupCount; $rgIndex++) {
-                            $dataTable = Get-ParquetDataTable -Reader $parquetReader -Column $Column -StaticColumns $StaticColumns -RowGroupIndex $rgIndex
-
-                            if (-not $NoProgress) {
-                                $timetaken = [math]::Round($elapsed.Elapsed.TotalSeconds, 2)
-                                $percent = [int]((($rgIndex + 1) / $parquetReader.RowGroupCount) * 100)
-                                Write-ProgressHelper -StepNumber $percent -TotalSteps 100 -Activity "Importing from $file" -Message ([System.String]::Format("Progress: {0} rows {1}% in {2} seconds", $script:totalRowsCopied, $percent, $timetaken))
-                            }
-
-                            $dataReader = $dataTable.CreateDataReader()
-                            $bulkCopy.WriteToServer($dataReader)
-                            $dataReader.Dispose()
-                            $dataTable.Dispose()
-                        }
-
-                        $completed = $true
-                    } catch {
-                        $completed = $false
-                        Stop-Function -Continue -Message "Failure" -ErrorRecord $_
-                    } finally {
-                        try {
-                            if ($parquetReader) {
-                                $parquetReader.Dispose()
-                                $parquetReader = $null
-                            }
-                        } catch {
-                        }
-
-                        if (-not $NoTransaction) {
-                            if ($completed) {
-                                try {
-                                    $null = $transaction.Commit()
-                                } catch {
-                                }
-
-                                # Optimize column sizes after commit if we created a fat table
-                                if ($createdFatTable -and -not $NoColumnOptimize) {
-                                    try {
-                                        Optimize-ColumnSize -SqlConn $sqlconn -Schema $schema -Table $table
-                                    } catch {
-                                        Write-Message -Level Warning -Message "Column size optimization failed: $($_.Exception.Message)"
-                                    }
-                                }
-                            } else {
-                                try {
-                                    $null = $transaction.Rollback()
-                                } catch {
-                                }
-                            }
-                        } elseif ($completed -and $createdFatTable -and -not $NoColumnOptimize) {
-                            # NoTransaction mode - still optimize if we created a fat table
+                            $completed = $false
+                            Stop-Function -Continue -Message "Failure" -ErrorRecord $_
+                        } finally {
                             try {
-                                Optimize-ColumnSize -SqlConn $sqlconn -Schema $schema -Table $table
+                                if ($parquetReader) {
+                                    $parquetReader.Dispose()
+                                    $parquetReader = $null
+                                }
                             } catch {
-                                Write-Message -Level Warning -Message "Column size optimization failed: $($_.Exception.Message)"
                             }
-                        }
 
-                        # Only close connection if we created it (not user-provided)
+                            if (-not $NoTransaction) {
+                                if ($completed) {
+                                    try {
+                                        $null = $transaction.Commit()
+                                    } catch {
+                                    }
+
+                                    # Optimize column sizes after commit if we created a fat table
+                                    if ($createdFatTable -and -not $NoColumnOptimize) {
+                                        try {
+                                            Optimize-ColumnSize -SqlConn $sqlconn -Schema $schema -Table $table
+                                        } catch {
+                                            Write-Message -Level Warning -Message "Column size optimization failed: $($_.Exception.Message)"
+                                        }
+                                    }
+                                } else {
+                                    try {
+                                        $null = $transaction.Rollback()
+                                    } catch {
+                                    }
+                                }
+                            } elseif ($completed -and $createdFatTable -and -not $NoColumnOptimize) {
+                                # NoTransaction mode - still optimize if we created a fat table
+                                try {
+                                    Optimize-ColumnSize -SqlConn $sqlconn -Schema $schema -Table $table
+                                } catch {
+                                    Write-Message -Level Warning -Message "Column size optimization failed: $($_.Exception.Message)"
+                                }
+                            }
+
+                            # Only close connection if we created it (not user-provided)
+                            if (-not $startedWithAnOpenConnection) {
+                                try {
+                                    $sqlconn.Close()
+                                    $sqlconn.Dispose()
+                                } catch {
+                                }
+                            } elseif ($openedCallerConnection) {
+                                # Closed only, not disposed: the server object of the caller opens it again on its next use.
+                                try {
+                                    $sqlconn.Close()
+                                } catch {
+                                }
+                            }
+                            # Done with the connection, so the finally of the attempt does not close it again after the output,
+                            # when a command after this one may have opened it for the caller.
+                            $sqlconn = $null
+
+                            try {
+                                $bulkCopy.Close()
+                                $bulkcopy.Dispose()
+                            } catch {
+                            }
+
+                            $finalRowCountReported = Get-BulkRowsCopiedCount $bulkCopy
+
+                            # -1 signals that the reflection lookup failed, not a wrapped counter, so it must not
+                            # reach Get-AdjustedTotalRowsCopied: fed in as a row count it inflates the total by
+                            # billions of rows (see #10675). The running total from the notifications is then the
+                            # best number available.
+                            if ($finalRowCountReported -ge 0) {
+                                $script:totalRowsCopied += (Get-AdjustedTotalRowsCopied -ReportedRowsCopied $finalRowCountReported -PreviousRowsCopied $script:prevRowsCopied).NewRowCountAdded
+                            }
+
+                            if ($completed) {
+                                Write-Progress -Id 1 -Activity "Inserting $($script:totalRowsCopied) rows" -Status "Complete" -Completed
+                            } else {
+                                Write-Progress -Id 1 -Activity "Inserting $($script:totalRowsCopied) rows" -Status "Failed" -Completed
+                            }
+                            Write-Progress -Activity "Importing from $file" -Completed
+                        }
+                    }
+                    # Clean up Parquet reader if ShouldProcess was skipped (WhatIf mode)
+                    if ($parquetReader) {
+                        try { $parquetReader.Dispose() } catch { }
+                        $parquetReader = $null
+                    }
+                    if ($PSCmdlet.ShouldProcess($instance, "Finalizing import")) {
+                        if ($completed) {
+                            # "Note: This count does not take into consideration the number of rows actually inserted when Ignore Duplicates is set to ON."
+                            $rowsPerSec = [math]::Round($script:totalRowsCopied / $elapsed.ElapsedMilliseconds * 1000.0, 1)
+
+                            Write-Message -Level Verbose -Message "$($script:totalRowsCopied) total rows copied"
+
+                            [PSCustomObject]@{
+                                ComputerName  = $server.ComputerName
+                                InstanceName  = $server.ServiceName
+                                SqlInstance   = $server.DomainInstanceName
+                                Database      = $Database
+                                Table         = $table
+                                Schema        = $schema
+                                RowsCopied    = $script:totalRowsCopied
+                                Elapsed       = [prettytimespan]$elapsed.Elapsed
+                                RowsPerSecond = $rowsPerSec
+                                Path          = $file
+                            }
+                        } else {
+                            Stop-Function -Message "Transaction rolled back."
+                            return
+                        }
+                    }
+                } finally {
+                    # An attempt that ends before the bulk copy - a missing schema or table, a failed CREATE or TRUNCATE, a failed
+                    # connection, -WhatIf - skips the cleanup that follows the bulk copy. What it left is taken back here: an open
+                    # transaction is rolled back, so that a connection of the caller does not keep it, and the connection is closed
+                    # when the import opened it. After the bulk copy all of this is done already, and nothing happens.
+                    # The Parquet file is opened before the check of the table, and an open reader keeps it locked.
+                    if ($parquetReader) {
+                        try {
+                            $parquetReader.Dispose()
+                        } catch {
+                            Write-Message -Level Verbose -Message "Could not close the Parquet file of the import on $instance`: $PSItem"
+                        }
+                        $parquetReader = $null
+                    }
+                    # Only a transaction that is the outermost one is rolled back: inside a transaction that the caller began
+                    # with T-SQL, a rollback would take back the work of the caller as well, so it stays as it was.
+                    if ($transaction -and $transaction.Connection) {
+                        try {
+                            $tranCountCommand = New-Object Microsoft.Data.SqlClient.SqlCommand("SELECT @@TRANCOUNT", $transaction.Connection, $transaction)
+                            if ($tranCountCommand.ExecuteScalar() -eq 1) {
+                                $transaction.Rollback()
+                            } else {
+                                Write-Message -Level Verbose -Message "The transaction of the import on $instance is inside one of the caller, so it is not rolled back"
+                            }
+                        } catch {
+                            Write-Message -Level Verbose -Message "Could not roll back the transaction of the import on $instance`: $PSItem"
+                        }
+                    }
+                    if ($sqlconn) {
                         if (-not $startedWithAnOpenConnection) {
                             try {
                                 $sqlconn.Close()
                                 $sqlconn.Dispose()
                             } catch {
+                                Write-Message -Level Verbose -Message "Could not close the connection of the import on $instance`: $PSItem"
+                            }
+                        } elseif ($openedCallerConnection) {
+                            # Closed only, not disposed: the server object of the caller opens it again on its next use.
+                            try {
+                                $sqlconn.Close()
+                            } catch {
+                                Write-Message -Level Verbose -Message "Could not close the connection of the caller on $instance`: $PSItem"
                             }
                         }
-
-                        try {
-                            $bulkCopy.Close()
-                            $bulkcopy.Dispose()
-                        } catch {
-                        }
-
-                        $finalRowCountReported = Get-BulkRowsCopiedCount $bulkCopy
-
-                        # -1 signals that the reflection lookup failed, not a wrapped counter, so it must not
-                        # reach Get-AdjustedTotalRowsCopied: fed in as a row count it inflates the total by
-                        # billions of rows (see #10675). The running total from the notifications is then the
-                        # best number available.
-                        if ($finalRowCountReported -ge 0) {
-                            $script:totalRowsCopied += (Get-AdjustedTotalRowsCopied -ReportedRowsCopied $finalRowCountReported -PreviousRowsCopied $script:prevRowsCopied).NewRowCountAdded
-                        }
-
-                        if ($completed) {
-                            Write-Progress -Id 1 -Activity "Inserting $($script:totalRowsCopied) rows" -Status "Complete" -Completed
-                        } else {
-                            Write-Progress -Id 1 -Activity "Inserting $($script:totalRowsCopied) rows" -Status "Failed" -Completed
-                        }
-                        Write-Progress -Activity "Importing from $file" -Completed
-                    }
-                }
-                # Clean up Parquet reader if ShouldProcess was skipped (WhatIf mode)
-                if ($parquetReader) {
-                    try { $parquetReader.Dispose() } catch { }
-                    $parquetReader = $null
-                }
-                if ($PSCmdlet.ShouldProcess($instance, "Finalizing import")) {
-                    if ($completed) {
-                        # "Note: This count does not take into consideration the number of rows actually inserted when Ignore Duplicates is set to ON."
-                        $rowsPerSec = [math]::Round($script:totalRowsCopied / $elapsed.ElapsedMilliseconds * 1000.0, 1)
-
-                        Write-Message -Level Verbose -Message "$($script:totalRowsCopied) total rows copied"
-
-                        [PSCustomObject]@{
-                            ComputerName  = $server.ComputerName
-                            InstanceName  = $server.ServiceName
-                            SqlInstance   = $server.DomainInstanceName
-                            Database      = $Database
-                            Table         = $table
-                            Schema        = $schema
-                            RowsCopied    = $script:totalRowsCopied
-                            Elapsed       = [prettytimespan]$elapsed.Elapsed
-                            RowsPerSecond = $rowsPerSec
-                            Path          = $file
-                        }
-                    } else {
-                        Stop-Function -Message "Transaction rolled back."
-                        return
                     }
                 }
             }
