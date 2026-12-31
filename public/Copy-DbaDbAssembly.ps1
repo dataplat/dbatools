@@ -163,6 +163,7 @@ function Copy-DbaDbAssembly {
             }
             foreach ($currentAssembly in $sourceAssemblies) {
                 $assemblyName = $currentAssembly.Name
+                $assemblyNameLiteral = $assemblyName.Replace("'", "''")
                 $dbName = $currentAssembly.Parent.Name
                 $destDb = $destServer.Databases[$dbName]
                 Write-Message -Level VeryVerbose -Message "Processing $assemblyName on $dbName"
@@ -198,7 +199,7 @@ function Copy-DbaDbAssembly {
                 if ($currentAssembly.AssemblySecurityLevel -eq "External" -and -not $destDb.Trustworthy) {
                     if ($Pscmdlet.ShouldProcess($destinstance, "Setting $dbName to External")) {
                         Write-Message -Level Verbose -Message "Setting $dbName Security Level to External on $destinstance."
-                        $sql = "ALTER DATABASE $dbName SET TRUSTWORTHY ON"
+                        $sql = "ALTER DATABASE [$($dbName.Replace("]", "]]"))] SET TRUSTWORTHY ON"
                         try {
                             Write-Message -Level Debug -Message $sql
                             $null = $destServer.Query($sql)
@@ -212,7 +213,7 @@ function Copy-DbaDbAssembly {
                     }
                 }
 
-                if ($destDb.Query("SELECT name FROM sys.assemblies WHERE name = '$assemblyName'").name) {
+                if ($destDb.Query("SELECT name FROM sys.assemblies WHERE name = N'$assemblyNameLiteral'").name) {
                     if ($force -eq $false) {
                         if ($Pscmdlet.ShouldProcess($destinstance, "Assembly $assemblyName exists at destination in the $dbName database. Use -Force to drop and migrate.")) {
                             Write-Message -Level Verbose -Message "Assembly $assemblyName exists at destination in the $dbName database. Use -Force to drop and migrate."
@@ -226,12 +227,12 @@ function Copy-DbaDbAssembly {
                             try {
                                 Write-Message -Level Verbose -Message "Dropping assembly $assemblyName."
 
-                                if ($destDb.Query("SELECT a.name FROM sys.assemblies a WHERE a.name = '$assemblyName' AND EXISTS (SELECT 1 FROM sys.assembly_references b WHERE b.assembly_id = a.assembly_id OR b.referenced_assembly_id = a.assembly_id)").name) {
+                                if ($destDb.Query("SELECT a.name FROM sys.assemblies a WHERE a.name = N'$assemblyNameLiteral' AND EXISTS (SELECT 1 FROM sys.assembly_references b WHERE b.assembly_id = a.assembly_id OR b.referenced_assembly_id = a.assembly_id)").name) {
                                     Write-Message -Level Verbose -Message "This won't work if there are dependencies."
                                     throw "$assemblyName has dependencies but this command does not yet support dependent objects"
                                 }
 
-                                $null = $destDb.Query("DROP ASSEMBLY $assemblyName")
+                                $null = $destDb.Query("DROP ASSEMBLY [$($assemblyName.Replace("]", "]]"))]")
                             } catch {
                                 $copyDbAssemblyStatus.Status = "Failed"
                                 $copyDbAssemblyStatus.Notes = "$PSItem"

@@ -73,4 +73,47 @@ Describe "$commandname Integration Tests" -Tag "IntegrationTests" {
         $results.SourceDatabaseID | Should -Be (Get-DbaDatabase -SqlInstance $TestConfig.InstanceCopy1 -Database dbclrassembly).ID
         $results.DestinationDatabaseID | Should -Be (Get-DbaDatabase -SqlInstance $TestConfig.InstanceCopy2 -Database dbclrassembly).ID
     }
+
+    Context "Names with an apostrophe or a closing bracket" {
+        BeforeAll {
+            $oddDbName = "dbatoolsci_odd's]clr"
+            $oddAssembly = "dbatoolsci_odd's]assembly"
+            $quotedDbName = "[$($oddDbName.Replace("]", "]]"))]"
+            foreach ($instance in $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2) {
+                Invoke-DbaQuery -SqlInstance $instance -Query "CREATE DATABASE $quotedDbName" -EnableException
+            }
+            # External access makes the command set the destination database to trustworthy
+            Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query "ALTER DATABASE $quotedDbName SET TRUSTWORTHY ON" -EnableException
+            $oddAssemblyQuery = $createAssemblyQuery.Replace("[resolveDNS]", "[$($oddAssembly.Replace("]", "]]"))]") + " WITH PERMISSION_SET = EXTERNAL_ACCESS"
+            Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Database $oddDbName -Query $oddAssemblyQuery -EnableException
+
+            $splatOddCopy = @{
+                Source      = $TestConfig.InstanceCopy1
+                Destination = $TestConfig.InstanceCopy2
+                Assembly    = "$oddDbName.$oddAssembly"
+            }
+        }
+
+        AfterAll {
+            Get-DbaDatabase -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Database $oddDbName | Remove-DbaDatabase
+        }
+
+        It "copies the assembly" {
+            $results = @(Copy-DbaDbAssembly @splatOddCopy)
+            $results | Should -HaveCount 1
+            $results[0].Notes | Should -BeNullOrEmpty
+            $results[0].Status | Should -Be "Successful"
+            (Get-DbaDbAssembly -SqlInstance $TestConfig.InstanceCopy2 -Database $oddDbName -Name $oddAssembly).Name | Should -Be $oddAssembly
+        }
+
+        It "finds the existing assembly, drops it and creates it again with Force" {
+            $results = @(Copy-DbaDbAssembly @splatOddCopy)
+            $results[0].Status | Should -Be "Skipped"
+
+            $results = @(Copy-DbaDbAssembly @splatOddCopy -Force)
+            $results | Should -HaveCount 1
+            $results[0].Notes | Should -BeNullOrEmpty
+            $results[0].Status | Should -Be "Successful"
+        }
+    }
 }

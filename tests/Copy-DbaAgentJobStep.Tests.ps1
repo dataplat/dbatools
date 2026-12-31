@@ -146,4 +146,45 @@ Describe $CommandName -Tag IntegrationTests {
             $results.Status | Should -Be "Successful"
         }
     }
+
+    Context "Names with an apostrophe and a dollar sign" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # In the replacement text of -replace the characters $' and $& stand for parts of the searched text
+            $oddJobName = "dbatoolsci_odd's`$'`$&_$(Get-Random)"
+            $oddStepName = "odd's step"
+            $null = New-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Job $oddJobName
+            $splatOddStep = @{
+                SqlInstance = $TestConfig.InstanceCopy1
+                Job         = $oddJobName
+                StepName    = $oddStepName
+                Subsystem   = "TransactSql"
+                Command     = "SELECT 'odd'"
+            }
+            $null = New-DbaAgentJobStep @splatOddStep
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Job $oddJobName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Synchronizes the step" {
+            $results = @(Copy-DbaAgentJobStep -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 -Job $oddJobName)
+            $WarnVar | Should -BeNullOrEmpty
+            $results | Should -HaveCount 1
+            $results[0].Status | Should -Be "Successful"
+
+            $destSteps = @(Get-DbaAgentJobStep -SqlInstance $TestConfig.InstanceCopy2 -Job $oddJobName)
+            $destSteps | Should -HaveCount 1
+            $destSteps[0].Name | Should -Be $oddStepName
+            $destSteps[0].Command | Should -Be "SELECT 'odd'"
+        }
+    }
 }

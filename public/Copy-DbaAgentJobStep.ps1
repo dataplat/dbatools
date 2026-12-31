@@ -211,7 +211,9 @@ function Copy-DbaAgentJobStep {
                             Write-Message -Message "Creating step $($sourceStep.Name) in $jobName on $destinstance" -Level Verbose
                             $sql = $sourceStep.Script() | Out-String
                             # Replace @job_id with @job_name since the destination job has a different GUID
-                            $sql = $sql -replace "@job_id=N'[0-9a-fA-F-]+'", "@job_name=N'$($jobName -replace "'", "''")'"
+                            # A $ in the name is doubled, because the replacement text of -replace gives it a meaning of its own
+                            $jobNameLiteral = $jobName.Replace("'", "''").Replace("`$", "`$`$")
+                            $sql = $sql -replace "@job_id=N'[0-9a-fA-F-]+'", "@job_name=N'$jobNameLiteral'"
                             Write-Message -Message $sql -Level Debug
                             $null = $destServer.Query($sql)
                         }
