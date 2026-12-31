@@ -105,7 +105,7 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         It "returns results for table" {
-            $result.Cmd -eq "DBCC CLEANTABLE('tempdb', 'dbo.dbatoolct_example', 1000)" | Should -Be $true
+            $result.Cmd -eq "DBCC CLEANTABLE(N'tempdb', N'dbo.dbatoolct_example', 1000)" | Should -Be $true
             $result.Output.Substring(0, 25) -eq "DBCC execution completed." | Should -Be $true
         }
     }
@@ -116,8 +116,39 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         It "returns results for table" {
-            $result.Cmd -eq "DBCC CLEANTABLE('tempdb', 'dbo.dbatoolct_example') WITH NO_INFOMSGS" | Should -Be $true
+            $result.Cmd -eq "DBCC CLEANTABLE(N'tempdb', N'dbo.dbatoolct_example') WITH NO_INFOMSGS" | Should -Be $true
             $result.Output -eq $null | Should -Be $true
+        }
+    }
+
+    Context "Names with an apostrophe and a closing bracket" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddDbName = "dbatoolsci_odd's]clean_$(Get-Random)"
+            $oddTable = "[odd's]]schema].[odd's]]table]"
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $oddDbName
+            foreach ($setupQuery in "CREATE SCHEMA [odd's]]schema]", "CREATE TABLE $oddTable (id INT, document VARCHAR(100))", "ALTER TABLE $oddTable DROP COLUMN document") {
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -Query $setupQuery
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "returns results for the table" {
+            $result = @(Invoke-DbaDbDbccCleanTable -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -Object $oddTable)
+            $WarnVar | Should -BeNullOrEmpty
+            $result | Should -HaveCount 1
+            $result[0].Database | Should -BeExactly $oddDbName
+            $result[0].Output | Should -BeLike "DBCC execution completed.*"
         }
     }
 }

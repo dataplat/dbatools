@@ -62,8 +62,8 @@ Describe $CommandName -Tag UnitTests {
 
                 $result = Invoke-DbaDbDbccUpdateUsage -SqlInstance "sql1" -Database "db1" -Table "[dbo].[Bad]]Name]" -Confirm:$false
 
-                $script:lastQuery | Should -Be "DBCC UPDATEUSAGE('db1', '[dbo].[Bad]]Name]')"
-                $result.Cmd | Should -Be "DBCC UPDATEUSAGE('db1', '[dbo].[Bad]]Name]')"
+                $script:lastQuery | Should -Be "DBCC UPDATEUSAGE(N'db1', N'[dbo].[Bad]]Name]')"
+                $result.Cmd | Should -Be "DBCC UPDATEUSAGE(N'db1', N'[dbo].[Bad]]Name]')"
             }
         }
     }
@@ -121,4 +121,41 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "Names with an apostrophe and a closing bracket" {
+        BeforeDiscovery {
+            $oddCases = @(
+                @{ Kind = "a database"; Parameters = @{ } }
+                @{ Kind = "a table"; Parameters = @{ Table = "[odd's]]schema].[odd's]]table]" } }
+                @{ Kind = "an index"; Parameters = @{ Table = "[odd's]]schema].[odd's]]table]"; Index = "odd's]index" } }
+            )
+        }
+
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddDbName = "dbatoolsci_odd's]usage$random"
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $oddDbName
+            foreach ($setupQuery in "CREATE SCHEMA [odd's]]schema]", "CREATE TABLE [odd's]]schema].[odd's]]table] (id INT)", "CREATE CLUSTERED INDEX [odd's]]index] ON [odd's]]schema].[odd's]]table] (id)") {
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -Query $setupQuery
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "returns results for <Kind>" -ForEach $oddCases {
+            $result = @(Invoke-DbaDbDbccUpdateUsage -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName @Parameters)
+            $WarnVar | Should -BeNullOrEmpty
+            $result | Should -HaveCount 1
+            $result[0].Database | Should -BeExactly $oddDbName
+            $result[0].Output | Should -BeLike "DBCC execution completed.*"
+        }
+    }
 }

@@ -62,4 +62,39 @@ Describe $CommandName -Tag IntegrationTests {
             $result.DatabaseId | Get-Unique | Should -Be $tempDB.Id
         }
     }
+
+    Context "Database name with an apostrophe and a closing bracket" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddDbName = "dbatoolsci_odd's]opentran_$(Get-Random)"
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $oddDbName
+
+            # A transaction that stays open while the command runs, on a connection of its own
+            $tranServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle -NonPooledConnection
+            $quotedDbName = "[$($oddDbName.Replace("]", "]]"))]"
+            $null = $tranServer.Query("CREATE TABLE $quotedDbName.dbo.opentran (id INT)")
+            $tranServer.ConnectionContext.BeginTransaction()
+            $null = $tranServer.Query("INSERT INTO $quotedDbName.dbo.opentran VALUES (1)")
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $tranServer.ConnectionContext.RollBackTransaction()
+            $null = $tranServer | Disconnect-DbaInstance
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "returns the open transaction" {
+            $result = @(Get-DbaDbDbccOpenTran -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName)
+            $WarnVar | Should -BeNullOrEmpty
+            $result.Database | Select-Object -Unique | Should -BeExactly $oddDbName
+            $result.Output | Select-Object -Unique | Should -Be "Oldest active transaction"
+        }
+    }
 }

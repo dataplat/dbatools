@@ -118,7 +118,8 @@ function Get-DbaDbDbccOpenTran {
 
                 try {
                     $query = $StringBuilder.ToString()
-                    $query = $query.Replace('#options#', "'$($db.Name)'")
+                    $dbNameLiteral = $db.Name -replace "'", "''"
+                    $query = $query.Replace("#options#", "N'$dbNameLiteral'")
 
                     Write-Message -Message "Query to run: $query" -Level Verbose
                     $results = $server.Query($query)
