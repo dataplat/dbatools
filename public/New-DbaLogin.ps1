@@ -415,6 +415,11 @@ function New-DbaLogin {
                     $SecurePassword = Read-Host -AsSecureString -Prompt "Enter a new password for the SQL Server login(s)"
                 }
 
+                # Azure SQL Database needs the password itself. This has to be checked before -Force drops an existing login.
+                if ($server.DatabaseEngineType -eq "SqlAzureDatabase" -and $loginType -eq "SqlLogin" -and -not $SecurePassword) {
+                    Stop-Function -Message "Azure SQL Database does not accept a hashed password. Use -SecurePassword to create login $loginName on $instance." -Target $loginName -Continue
+                }
+
                 #verify if login exists on the server
                 if (($existingLogin = $server.Logins[$loginName])) {
                     if ($force) {
@@ -537,7 +542,8 @@ function New-DbaLogin {
                                 elseif ($loginType -eq 'Certificate') { $sql = "CREATE LOGIN [$loginName] FROM CERTIFICATE [$currentCertificate]" }
                                 elseif ($loginType -eq 'SqlLogin' -and $server.DatabaseEngineType -eq 'SqlAzureDatabase') {
                                     # Azure SQL doesn't support HASHED so we have to dump out the plain text password :(
-                                    $sql = "CREATE LOGIN [$loginName] WITH PASSWORD = '$($SecurePassword | ConvertFrom-SecurePass)'"
+                                    $escapedPassword = ($SecurePassword | ConvertFrom-SecurePass) -replace "'", "''"
+                                    $sql = "CREATE LOGIN [$loginName] WITH PASSWORD = N'$escapedPassword'"
                                 } elseif ($loginType -in ('ExternalUser', 'ExternalGroup') -and ($server.DatabaseEngineType -eq 'SqlAzureDatabase' -or $server.DatabaseEngineEdition -eq 'SqlManagedInstance' -or $server.VersionMajor -ge 16)) {
                                     # Azure SQL DB, Azure SQL Managed Instance, and SQL Server 2022+ support FROM EXTERNAL PROVIDER syntax
                                     $sql = "CREATE LOGIN [$loginName] FROM EXTERNAL PROVIDER"
@@ -622,7 +628,21 @@ function New-DbaLogin {
 
                         Add-TeppCacheItem -SqlInstance $server -Type login -Name $loginName
 
-                        Get-DbaLogin -SqlInstance $server -Login $loginName
+                        if ($server.DatabaseEngineType -eq "SqlAzureDatabase") {
+                            # Get-DbaLogin does not support Azure SQL Database, so the login is returned in the same form here.
+                            $newLogin = $server.Logins[$loginName]
+                            $azureLoginProperties = @{
+                                ComputerName = $server.ComputerName
+                                InstanceName = $server.ServiceName
+                                SqlInstance  = $server.DomainInstanceName
+                                LastLogin    = $null
+                                SidString    = Convert-ByteToHexString $newLogin.Sid
+                            }
+                            $newLogin | Add-Member -NotePropertyMembers $azureLoginProperties -Force
+                            Select-DefaultView -InputObject $newLogin -Property ComputerName, InstanceName, SqlInstance, Name, LoginType, CreateDate, LastLogin, HasAccess, IsLocked, IsDisabled, MustChangePassword
+                        } else {
+                            Get-DbaLogin -SqlInstance $server -Login $loginName
+                        }
 
                     } catch {
                         Stop-Function -Message "Failed to create login $loginName on $instance." -Target $credential -InnerErrorRecord $_ -Continue

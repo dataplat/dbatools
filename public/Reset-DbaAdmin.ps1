@@ -123,21 +123,6 @@ function Reset-DbaAdmin {
 
     begin {
         #region Utility functions
-        function ConvertTo-PlainText {
-            <#
-                .SYNOPSIS
-                Internal function.
-            #>
-            [CmdletBinding()]
-            param (
-                [Parameter(Mandatory)]
-                [Security.SecureString]$Password
-            )
-            $marshal = [Runtime.InteropServices.Marshal]
-            $plaintext = $marshal::PtrToStringAuto($marshal::SecureStringToBSTR($Password))
-            return $plaintext
-        }
-
         function Invoke-ResetSqlCmd {
             <#
                 .SYNOPSIS
@@ -364,20 +349,29 @@ function Reset-DbaAdmin {
                     }
                 }
 
+                # CREATE LOGIN and ALTER LOGIN take no parameters, so the name and the password are quoted for the T-SQL here.
+                $escapedLogin = $Login.Replace("'", "''")
+                $loginIdentifier = "[" + $Login.Replace("]", "]]") + "]"
+
                 # Get login. If it doesn't exist, create it.
                 if ($pscmdlet.ShouldProcess($instance, "Adding login $Login if it doesn't exist")) {
                     Write-ProgressHelper -StepNumber ($stepCounter++) -Message "Adding login $Login if it doesn't exist"
                     if ($windowslogin) {
-                        $sql = "IF NOT EXISTS (SELECT name FROM master.sys.server_principals WHERE name = '$Login')
-                    BEGIN CREATE LOGIN [$Login] FROM WINDOWS END"
+                        $sql = @"
+IF NOT EXISTS (SELECT name FROM master.sys.server_principals WHERE name = N'$escapedLogin')
+BEGIN CREATE LOGIN $loginIdentifier FROM WINDOWS END
+"@
                         if (-not (Invoke-ResetSqlCmd -instance $instance -Sql $sql)) {
                             Write-Message -Level Warning -Message "Couldn't create Windows login."
                         }
 
                     } elseif ($Login -ne "sa") {
                         # Create new sql user
-                    $sql = "IF NOT EXISTS (SELECT name FROM master.sys.server_principals WHERE name = '$Login')
-                    BEGIN CREATE LOGIN [$Login] WITH PASSWORD = '$(ConvertTo-PlainText $password)', CHECK_POLICY = OFF, CHECK_EXPIRATION = OFF END"
+                        $escapedPassword = ($password | ConvertFrom-SecurePass).Replace("'", "''")
+                        $sql = @"
+IF NOT EXISTS (SELECT name FROM master.sys.server_principals WHERE name = N'$escapedLogin')
+BEGIN CREATE LOGIN $loginIdentifier WITH PASSWORD = N'$escapedPassword', CHECK_POLICY = OFF, CHECK_EXPIRATION = OFF END
+"@
                         if (-not (Invoke-ResetSqlCmd -instance $instance -Sql $sql)) {
                             Write-Message -Level Warning -Message "Couldn't create SQL login."
                         }
@@ -393,8 +387,11 @@ function Reset-DbaAdmin {
                             Write-Message -Level Warning -Message "Couldn't set to Mixed Mode."
                         }
 
-                        $sql = "ALTER LOGIN [$Login] WITH CHECK_POLICY = OFF
-                    ALTER LOGIN [$Login] WITH PASSWORD = '$(ConvertTo-PlainText $password)' UNLOCK"
+                        $escapedPassword = ($password | ConvertFrom-SecurePass).Replace("'", "''")
+                        $sql = @"
+ALTER LOGIN $loginIdentifier WITH CHECK_POLICY = OFF
+ALTER LOGIN $loginIdentifier WITH PASSWORD = N'$escapedPassword' UNLOCK
+"@
                         if (-not (Invoke-ResetSqlCmd -instance $instance -Sql $sql)) {
                             Write-Message -Level Warning -Message "Couldn't unlock account."
                         }
@@ -403,7 +400,7 @@ function Reset-DbaAdmin {
 
                 if ($pscmdlet.ShouldProcess($instance, "Enabling $Login")) {
                     Write-ProgressHelper -StepNumber ($stepCounter++) -Message "Ensuring login is enabled"
-                    $sql = "ALTER LOGIN [$Login] ENABLE"
+                    $sql = "ALTER LOGIN $loginIdentifier ENABLE"
                     if (-not (Invoke-ResetSqlCmd -instance $instance -Sql $sql)) {
                         Write-Message -Level Warning -Message "Couldn't enable login."
                     }
@@ -412,7 +409,7 @@ function Reset-DbaAdmin {
                 if ($Login -ne "sa") {
                     if ($pscmdlet.ShouldProcess($instance, "Ensuring $Login exists within sysadmin role")) {
                         Write-ProgressHelper -StepNumber ($stepCounter++) -Message "Ensuring $Login exists within sysadmin role"
-                        $sql = "EXEC sp_addsrvrolemember '$Login', 'sysadmin'"
+                        $sql = "EXEC sp_addsrvrolemember N'$escapedLogin', N'sysadmin'"
                         if (-not (Invoke-ResetSqlCmd -instance $instance -Sql $sql)) {
                             Write-Message -Level Warning -Message "Couldn't add to sysadmin role."
                         }
