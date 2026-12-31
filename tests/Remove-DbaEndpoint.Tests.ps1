@@ -41,4 +41,23 @@ Describe $CommandName -Tag IntegrationTests {
         @($results).Count | Should -Be 1
         $results.Status | Should -Be "Removed"
     }
+
+    Context "When the value of -Endpoint is empty" {
+        It "Stops instead of taking every endpoint" {
+            # With -WhatIf, so that nothing is changed if the command does not stop
+            $splatEmptyName = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Endpoint    = $null
+                WhatIf      = $true
+            }
+            $results = Remove-DbaEndpoint @splatEmptyName
+            $results | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*You must specify AllEndpoints or Endpoint*"
+        }
+
+        It "Still takes every endpoint with -AllEndpoints" {
+            $null = Remove-DbaEndpoint -SqlInstance $TestConfig.InstanceSingle -AllEndpoints -WhatIf
+            $WarnVar | Should -BeNullOrEmpty
+        }
+    }
 }

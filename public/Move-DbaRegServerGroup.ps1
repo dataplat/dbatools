@@ -90,7 +90,7 @@ function Move-DbaRegServerGroup {
         [switch]$EnableException
     )
     begin {
-        if ((Test-Bound -ParameterName SqlInstance) -and (Test-Bound -Not -ParameterName Group)) {
+        if ((Test-Bound -ParameterName SqlInstance) -and (-not $Group)) {
             Stop-Function -Message "Group must be specified when using -SqlInstance"
         }
     }

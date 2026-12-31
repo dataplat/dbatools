@@ -134,4 +134,18 @@ Describe $CommandName -Tag IntegrationTests {
             { $callerServer.ConnectionContext.ExecuteScalar("SELECT COUNT(*) FROM #dbatoolsci_marker") } | Should -Not -Throw
         }
     }
+
+    Context "When the value of -Name is empty" {
+        It "Stops instead of taking every registered server" {
+            # With -WhatIf, so that nothing is changed if the command does not stop
+            $splatEmptyName = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Name        = $null
+                WhatIf      = $true
+            }
+            $results = Move-DbaRegServer @splatEmptyName
+            $results | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*Name or ServerName must be specified*"
+        }
+    }
 }

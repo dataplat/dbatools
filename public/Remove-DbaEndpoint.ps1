@@ -88,7 +88,7 @@ function Remove-DbaEndpoint {
         [switch]$EnableException
     )
     process {
-        if ((Test-Bound -ParameterName SqlInstance) -and (Test-Bound -Not -ParameterName Endpoint, AllEndpoints)) {
+        if ((Test-Bound -ParameterName SqlInstance) -and (-not $Endpoint) -and (-not $AllEndpoints)) {
             Stop-Function -Message "You must specify AllEndpoints or Endpoint when using the SqlInstance parameter."
             return
         }

@@ -111,4 +111,19 @@ Describe $CommandName -Tag IntegrationTests {
             { $callerServer.ConnectionContext.ExecuteScalar("SELECT COUNT(*) FROM #dbatoolsci_marker") } | Should -Not -Throw
         }
     }
+
+    Context "When the value of -Group is empty" {
+        It "Stops instead of taking every group" {
+            # With -WhatIf, so that nothing is changed if the command does not stop
+            $splatEmptyName = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Group       = $null
+                NewGroup    = "Default"
+                WhatIf      = $true
+            }
+            $results = Move-DbaRegServerGroup @splatEmptyName
+            $results | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*Group must be specified*"
+        }
+    }
 }

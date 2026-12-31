@@ -60,3 +60,19 @@ Describe $CommandName -Tag IntegrationTests -Skip:$env:appveyor {
         }
     }
 }
+
+Describe $CommandName -Tag IntegrationTests {
+    Context "When the value of -AvailabilityGroup is empty" {
+        It "Stops instead of taking every availability group" {
+            # With -WhatIf, so that nothing is changed if the command does not stop
+            $splatEmptyName = @{
+                SqlInstance       = $TestConfig.InstanceHadr
+                AvailabilityGroup = $null
+                WhatIf            = $true
+            }
+            $results = Remove-DbaAvailabilityGroup @splatEmptyName
+            $results | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*You must specify AllAvailabilityGroups*"
+        }
+    }
+}

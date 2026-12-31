@@ -95,4 +95,19 @@ Describe $CommandName -Tag IntegrationTests {
             $results.PortNumber | Should -Be $listenerPort
         }
     }
+
+    Context "When the value of -AvailabilityGroup is empty" {
+        It "Stops instead of taking every availability group" {
+            # With -WhatIf, so that nothing is changed if the command does not stop
+            $splatEmptyName = @{
+                SqlInstance       = $TestConfig.InstanceHadr
+                AvailabilityGroup = $null
+                Port              = 14330
+                WhatIf            = $true
+            }
+            $results = Add-DbaAgListener @splatEmptyName
+            $results | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*You must specify one or more Availability Groups*"
+        }
+    }
 }

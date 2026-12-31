@@ -131,4 +131,19 @@ Describe $CommandName -Tag IntegrationTests {
             $openIds | Should -BeNullOrEmpty
         }
     }
+
+    Context "When the value of -Database is empty" {
+        It "Stops instead of taking every database" {
+            # With -WhatIf, so that nothing is changed if the command does not stop
+            $splatEmptyName = @{
+                Primary  = $TestConfig.InstanceCopy1
+                Database = $null
+                Mirror   = $TestConfig.InstanceCopy2
+                WhatIf   = $true
+            }
+            $results = Invoke-DbaDbMirroring @splatEmptyName
+            $results | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*Database is required when Primary is specified*"
+        }
+    }
 }

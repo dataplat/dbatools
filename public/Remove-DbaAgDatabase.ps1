@@ -97,7 +97,7 @@ function Remove-DbaAgDatabase {
         }
 
         if ((Test-Bound -ParameterName SqlInstance)) {
-            if ((Test-Bound -Not -ParameterName Database)) {
+            if (-not $Database) {
                 Stop-Function -Message "You must specify one or more databases when using the SqlInstance parameter."
                 return
             }

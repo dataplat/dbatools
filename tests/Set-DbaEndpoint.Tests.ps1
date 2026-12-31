@@ -24,3 +24,20 @@ Describe $CommandName -Tag UnitTests {
         }
     }
 }
+
+Describe $CommandName -Tag IntegrationTests {
+    Context "When the value of -Endpoint is empty" {
+        It "Stops instead of taking every endpoint" {
+            # With -WhatIf, so that nothing is changed if the command does not stop
+            $splatEmptyName = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Endpoint    = $null
+                Owner       = "sa"
+                WhatIf      = $true
+            }
+            $results = Set-DbaEndpoint @splatEmptyName
+            $results | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*You must specify AllEndpoints or Endpoint*"
+        }
+    }
+}

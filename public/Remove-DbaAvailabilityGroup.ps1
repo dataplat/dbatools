@@ -103,7 +103,7 @@ function Remove-DbaAvailabilityGroup {
             return
         }
 
-        if ((Test-Bound -ParameterName SqlInstance) -and (Test-Bound -Not -ParameterName AvailabilityGroup, AllAvailabilityGroups)) {
+        if ((Test-Bound -ParameterName SqlInstance) -and (-not $AvailabilityGroup) -and (-not $AllAvailabilityGroups)) {
             Stop-Function -Message "You must specify AllAvailabilityGroups groups or AvailabilityGroups when using the SqlInstance parameter."
             return
         }

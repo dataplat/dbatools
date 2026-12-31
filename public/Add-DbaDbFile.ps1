@@ -154,7 +154,7 @@ function Add-DbaDbFile {
             return
         }
 
-        if ((Test-Bound -ParameterName SqlInstance) -and (Test-Bound -Not -ParameterName Database)) {
+        if ((Test-Bound -ParameterName SqlInstance) -and (-not $Database)) {
             Stop-Function -Message "Database is required when SqlInstance is specified"
             return
         }

@@ -107,4 +107,19 @@ Describe $CommandName -Tag IntegrationTests {
             $fileGroup6 | Should -BeNullOrEmpty
         }
     }
+
+    Context "When the value of -Database is empty" {
+        It "Stops instead of taking every database" {
+            # With -WhatIf, so that nothing is changed if the command does not stop
+            $splatEmptyName = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $null
+                FileGroup   = "dbatoolsci_filegroup"
+                WhatIf      = $true
+            }
+            $results = Remove-DbaDbFileGroup @splatEmptyName
+            $results | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*Database is required when SqlInstance is specified*"
+        }
+    }
 }

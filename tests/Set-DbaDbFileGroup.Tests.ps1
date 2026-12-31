@@ -109,4 +109,20 @@ Describe $CommandName -Tag IntegrationTests {
             $results.AutoGrowAllFiles | Should -Be $true, $true
         }
     }
+
+    Context "When the value of -Database is empty" {
+        It "Stops instead of taking every database" {
+            # With -WhatIf, so that nothing is changed if the command does not stop
+            $splatEmptyName = @{
+                SqlInstance      = $TestConfig.InstanceSingle
+                Database         = $null
+                FileGroup        = "PRIMARY"
+                AutoGrowAllFiles = $true
+                WhatIf           = $true
+            }
+            $results = Set-DbaDbFileGroup @splatEmptyName
+            $results | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*Database is required when SqlInstance is specified*"
+        }
+    }
 }

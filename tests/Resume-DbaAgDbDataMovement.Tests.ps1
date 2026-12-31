@@ -60,12 +60,39 @@ Describe $CommandName -Tag IntegrationTests {
         $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
     }
 
+    Context "honors the AvailabilityGroup filter" {
+        It "changes nothing when the database is in another availability group" {
+            $splatOtherGroup = @{
+                SqlInstance       = $TestConfig.InstanceHadr
+                AvailabilityGroup = "dbatoolsci_othergroup"
+                Database          = $dbname
+            }
+            $results = Resume-DbaAgDbDataMovement @splatOtherGroup
+            $results | Should -BeNullOrEmpty
+            (Get-DbaAgDatabase -SqlInstance $TestConfig.InstanceHadr -Database $dbname).IsSuspended | Should -BeTrue
+        }
+    }
+
     Context "resumes  data movement" {
         It "returns resumed results" {
             $results = Resume-DbaAgDbDataMovement -SqlInstance $TestConfig.InstanceHadr -Database $dbname
             $results.AvailabilityGroup | Should -Be $agname
             $results.Name | Should -Be $dbname
             $results.SynchronizationState | Should -Be 'Synchronized'
+        }
+    }
+
+    Context "When the value of -Database is empty" {
+        It "Stops instead of taking every database" {
+            # With -WhatIf, so that nothing is changed if the command does not stop
+            $splatEmptyName = @{
+                SqlInstance = $TestConfig.InstanceHadr
+                Database    = $null
+                WhatIf      = $true
+            }
+            $results = Resume-DbaAgDbDataMovement @splatEmptyName
+            $results | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*You must specify one or more databases*"
         }
     }
 }

@@ -73,4 +73,19 @@ Describe $CommandName -Tag IntegrationTests {
             $results.DtcSupportEnabled | Should -Be $true
         }
     }
+
+    Context "When the value of -AvailabilityGroup is empty" {
+        It "Stops instead of taking every availability group" {
+            # With -WhatIf, so that nothing is changed if the command does not stop
+            $splatEmptyName = @{
+                SqlInstance       = $TestConfig.InstanceHadr
+                AvailabilityGroup = $null
+                DtcSupportEnabled = $true
+                WhatIf            = $true
+            }
+            $results = Set-DbaAvailabilityGroup @splatEmptyName
+            $results | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*You must specify AllAvailabilityGroups*"
+        }
+    }
 }
