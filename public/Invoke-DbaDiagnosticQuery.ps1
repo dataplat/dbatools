@@ -416,6 +416,8 @@ function Invoke-DbaDiagnosticQuery {
                     } elseif ($scriptpart.DBSpecific -and !$instanceOnly) {
 
                         foreach ($currentdb in $databases) {
+                            # reset per database as well, otherwise a failing query returns the rows of the previous database
+                            $result = $null
                             if ($ExportQueries) {
                                 $null = New-Item -Path $OutputPath -ItemType Directory -Force
                                 $FileName = Remove-InvalidFileNameChars ('{0}-{1}-{2}.sql' -f $server.DomainInstanceName, $currentDb, $Scriptpart.QueryName)
