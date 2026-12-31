@@ -363,6 +363,265 @@ Describe $CommandName -Tag IntegrationTests -Skip:(-not (Get-Command -Name sqlcm
         }
     }
 
+    Context "When the command that sends the events fails" {
+        BeforeAll {
+            # PowerShell does not run the end block of a command when the command before it fails, so nothing that is written
+            # while the events arrive may depend on it (#10926). The source looks for a file with its statement after the
+            # command received the event, and then fails. The event names a column that no other replay names. The batch is
+            # larger than the buffer of the staging file, so that it is on disk by then.
+            $upstreamColumn = "dbatoolsci_replay_upstream_$(Get-Random)"
+            $upstreamTempPath = [System.IO.Path]::GetTempPath()
+            $upstreamState = @{ FilesDuring = $null }
+            $failingSource = {
+                [PSCustomObject]@{
+                    Name       = "sql_batch_completed"
+                    batch_text = "SELECT 1 AS $upstreamColumn /* $("x" * 200000) */"
+                }
+                $filesDuring = @(Get-ChildItem -Path $upstreamTempPath -Filter "dbatools-replay-*" | Where-Object { Test-OwnReplayFile -Path $PSItem.FullName -Name $upstreamColumn })
+                $upstreamState.FilesDuring = $filesDuring.Count
+                throw "dbatoolsci_source_failed"
+            }
+            $upstreamError = $null
+            try {
+                $null = & $failingSource | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle -EnableException
+            } catch {
+                $upstreamError = $PSItem
+            }
+            $upstreamFilesLeft = @(Get-ChildItem -Path $upstreamTempPath -Filter "dbatools-replay-*" | Where-Object { Test-OwnReplayFile -Path $PSItem.FullName -Name $upstreamColumn })
+        }
+
+        AfterAll {
+            if ($upstreamFilesLeft) {
+                Remove-Item -Path $upstreamFilesLeft.FullName -ErrorAction SilentlyContinue
+            }
+        }
+
+        It "passes on the failure of the source" {
+            $upstreamError.Exception.Message | Should -BeLike "*dbatoolsci_source_failed*"
+        }
+
+        It "shows no file with the statements while the events arrive" {
+            $upstreamState.FilesDuring | Should -Be 0
+        }
+
+        It "leaves no file with the statements" {
+            $upstreamFilesLeft | Should -BeNullOrEmpty
+        }
+    }
+
+    Context "When a statement cannot be staged" {
+        BeforeAll {
+            # The batch text of the second event throws when it is turned into text. The first event creates a table, which
+            # shows whether sqlcmd replayed it without the second one.
+            $stagingTable = "dbatoolsci_replay_staging_$(Get-Random)"
+            $brokenBatch = New-Object -TypeName PSObject
+            Add-Member -InputObject $brokenBatch -MemberType ScriptMethod -Name ToString -Value { throw "dbatoolsci_batch_broken" } -Force
+            $stagingEvents = @(
+                [PSCustomObject]@{
+                    Name       = "sql_batch_completed"
+                    batch_text = "CREATE TABLE tempdb.dbo.$stagingTable (Id int NOT NULL);"
+                },
+                [PSCustomObject]@{
+                    Name       = "sql_batch_completed"
+                    batch_text = $brokenBatch
+                }
+            )
+            $stagingResults = $stagingEvents | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle -WarningAction SilentlyContinue
+            $stagingWarnings = @($WarnVar)
+            $stagingError = $null
+            try {
+                $null = $stagingEvents | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle -EnableException
+            } catch {
+                $stagingError = $PSItem
+            }
+            $splatStagingTable = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = "tempdb"
+                Query           = "SELECT COUNT(*) AS TableCount FROM sys.tables WHERE name = N'$stagingTable'"
+                EnableException = $true
+            }
+            $stagingTableCount = (Invoke-DbaQuery @splatStagingTable).TableCount
+            $stagingFilesLeft = @(Get-ChildItem -Path ([System.IO.Path]::GetTempPath()) -Filter "dbatools-replay-*" | Where-Object { Test-OwnReplayFile -Path $PSItem.FullName -Name $stagingTable })
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "IF OBJECT_ID(N'dbo.$stagingTable') IS NOT NULL DROP TABLE dbo.$stagingTable;"
+            if ($stagingFilesLeft) {
+                Remove-Item -Path $stagingFilesLeft.FullName -ErrorAction SilentlyContinue
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "warns that nothing is replayed" {
+            $stagingResults | Should -BeNullOrEmpty
+            $stagingWarnings.Count | Should -Be 1
+            "$stagingWarnings" | Should -BeLike "*Could not stage a statement*so nothing is replayed*"
+        }
+
+        It "throws the error of the statement with -EnableException, with the name of the event as the target" {
+            $stagingError.Exception.Message | Should -BeLike "*dbatoolsci_batch_broken*"
+            # dbatools keeps the target in its error log, where a captured statement does not belong
+            $stagingError.TargetObject | Should -Be "sql_batch_completed"
+        }
+
+        It "does not replay the other statement and leaves no file with it" {
+            $stagingTableCount | Should -Be 0
+            $stagingFilesLeft | Should -BeNullOrEmpty
+        }
+    }
+
+    Context "When sqlcmd is not installed" {
+        BeforeAll {
+            $pathBefore = $env:PATH
+            $noSqlcmdError = $null
+            try {
+                $env:PATH = ""
+                $noSqlcmdBatch = [PSCustomObject]@{
+                    Name       = "sql_batch_completed"
+                    batch_text = "SELECT 1 AS dbatoolsci_replay_nosqlcmd"
+                }
+                $splatNoSqlcmd = @{
+                    SqlInstance   = $TestConfig.InstanceSingle
+                    WarningAction = "SilentlyContinue"
+                    ErrorVariable = "noSqlcmdError"
+                    ErrorAction   = "SilentlyContinue"
+                }
+                $noSqlcmdResults = $noSqlcmdBatch | Invoke-DbaXEReplay @splatNoSqlcmd
+                $noSqlcmdWarning = $WarnVar
+            } finally {
+                $env:PATH = $pathBefore
+            }
+        }
+
+        It "warns about it and stops without another error" {
+            $noSqlcmdResults | Should -BeNullOrEmpty
+            "$noSqlcmdWarning" | Should -BeLike "*sqlcmd is not installed*"
+            $noSqlcmdError | Where-Object { "$PSItem" -notlike "*sqlcmd is not installed*" } | Should -BeNullOrEmpty
+        }
+    }
+
+    Context "When the statements need more than one staging file" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A staging file takes 64 MB. Each of the 70 batches is a little more than 1 MB of comment lines and one row.
+            $manyCount = 70
+            $manyTable = "dbatoolsci_replay_many_$(Get-Random)"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "CREATE TABLE dbo.$manyTable (Id int IDENTITY(1, 1) NOT NULL, Batch int NOT NULL);"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $manyPadding = ("-- $("x" * 1000)`r`n") * 1050
+            $manySource = {
+                foreach ($batchNumber in 1..$manyCount) {
+                    [PSCustomObject]@{
+                        Name       = "sql_batch_completed"
+                        batch_text = "$($manyPadding)INSERT INTO tempdb.dbo.$manyTable (Batch) VALUES ($batchNumber);"
+                    }
+                }
+            }
+            $null = & $manySource | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle
+            $manyWarnings = $WarnVar
+            $manyMessage = (Get-DbatoolsLog | Where-Object { $PSItem.FunctionName -eq $CommandName -and "$($PSItem.Message)" -like "Writing the replay file*" } | Select-Object -Last 1).Message
+            $splatManyRows = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = "tempdb"
+                Query           = "SELECT Batch FROM dbo.$manyTable ORDER BY Id"
+                EnableException = $true
+            }
+            $manyRows = (Invoke-DbaQuery @splatManyRows).Batch
+            $manyFilesLeft = @(Get-ChildItem -Path ([System.IO.Path]::GetTempPath()) -Filter "dbatools-replay-*" | Where-Object { Test-OwnReplayFile -Path $PSItem.FullName -Name $manyTable })
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "IF OBJECT_ID(N'dbo.$manyTable') IS NOT NULL DROP TABLE dbo.$manyTable;"
+            if ($manyFilesLeft) {
+                Remove-Item -Path $manyFilesLeft.FullName -ErrorAction SilentlyContinue
+            }
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "stages them in two files" {
+            $manyMessage | Should -BeLike "* from 2 staging file(s)"
+        }
+
+        It "replays every statement once and in order" {
+            $manyWarnings | Should -BeNullOrEmpty
+            $manyRows | Should -Be (1..$manyCount)
+        }
+
+        It "leaves no file with the statements" {
+            $manyFilesLeft | Should -BeNullOrEmpty
+        }
+    }
+
+    Context "When a statement is larger than the room left in a staging file" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A staging file takes 64 MB. The first 60 batches are a little more than 1 MB of comment lines and one row each,
+            # which leaves less than 4 MB of the first staging file. The last batch has about 4 MB and does not fit into that
+            # room. Small batches, because sqlcmd takes minutes for a single batch of tens of MB.
+            $largeCount = 61
+            $largeTable = "dbatoolsci_replay_large_$(Get-Random)"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "CREATE TABLE dbo.$largeTable (Id int IDENTITY(1, 1) NOT NULL, Batch int NOT NULL);"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $largeLine = "-- $("x" * 1000)`r`n"
+            $largeSource = {
+                foreach ($batchNumber in 1..$largeCount) {
+                    if ($batchNumber -lt $largeCount) {
+                        $largePadding = $largeLine * 1050
+                    } else {
+                        $largePadding = $largeLine * 4000
+                    }
+                    [PSCustomObject]@{
+                        Name       = "sql_batch_completed"
+                        batch_text = "$($largePadding)INSERT INTO tempdb.dbo.$largeTable (Batch) VALUES ($batchNumber);"
+                    }
+                }
+            }
+            $null = & $largeSource | Invoke-DbaXEReplay -SqlInstance $TestConfig.InstanceSingle
+            $largeWarnings = $WarnVar
+            $largeMessage = (Get-DbatoolsLog | Where-Object { $PSItem.FunctionName -eq $CommandName -and "$($PSItem.Message)" -like "Writing the replay file*" } | Select-Object -Last 1).Message
+            $splatLargeRows = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = "tempdb"
+                Query           = "SELECT Batch FROM dbo.$largeTable ORDER BY Id"
+                EnableException = $true
+            }
+            $largeRows = (Invoke-DbaQuery @splatLargeRows).Batch
+            $largeFilesLeft = @(Get-ChildItem -Path ([System.IO.Path]::GetTempPath()) -Filter "dbatools-replay-*" | Where-Object { Test-OwnReplayFile -Path $PSItem.FullName -Name $largeTable })
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "IF OBJECT_ID(N'dbo.$largeTable') IS NOT NULL DROP TABLE dbo.$largeTable;"
+            if ($largeFilesLeft) {
+                Remove-Item -Path $largeFilesLeft.FullName -ErrorAction SilentlyContinue
+            }
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "splits it across two staging files" {
+            $largeMessage | Should -BeLike "* from 2 staging file(s)"
+        }
+
+        It "replays every statement once and in order" {
+            $largeWarnings | Should -BeNullOrEmpty
+            $largeRows | Should -Be (1..$largeCount)
+        }
+
+        It "leaves no file with the statements" {
+            $largeFilesLeft | Should -BeNullOrEmpty
+        }
+    }
+
     Context "Reporting a replay that sqlcmd cannot run" {
         BeforeAll {
             # Connect-DbaInstance does not open the database, sqlcmd does, so a database that does not exist lets the
