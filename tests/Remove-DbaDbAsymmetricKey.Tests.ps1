@@ -91,4 +91,24 @@ Describe $CommandName -Tag IntegrationTests {
             $removeResults.Name | Should -Be $keyname
         }
     }
+
+    Context "Remove a key with a special name" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddKeyName = "odd's]key"
+            $createKey = "CREATE ASYMMETRIC KEY [odd's]]key] WITH ALGORITHM = RSA_2048 ENCRYPTION BY PASSWORD = N'ThisIsThePassword1'"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $database -Query $createKey
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Should remove the key" {
+            $removeResults = @(Remove-DbaDbAsymmetricKey -SqlInstance $TestConfig.InstanceSingle -Name $oddKeyName -Database $database)
+            $WarnVar | Should -BeNullOrEmpty
+            $removeResults | Should -HaveCount 1
+            $removeResults[0].Name | Should -BeExactly $oddKeyName
+            Get-DbaDbAsymmetricKey -SqlInstance $TestConfig.InstanceSingle -Name $oddKeyName -Database $database | Should -BeNullOrEmpty
+        }
+    }
 }

@@ -96,9 +96,10 @@ function Remove-DbaDbAsymmetricKey {
 
             if ($Pscmdlet.ShouldProcess($server.Name, "Dropping the Asymmetric key named $Name for database $db")) {
                 try {
+                    $quotedKeyName = "[$($askey.Name.Replace("]", "]]"))]"
                     # erroractionprefs are not invoked for .net methods suddenly (??), so use Invoke-DbaQuery
                     # Avoids modifying the collection
-                    Invoke-DbaQuery -SqlInstance $server -Database $db.Name -Query "DROP ASYMMETRIC KEY $($askey.Name)" -EnableException
+                    Invoke-DbaQuery -SqlInstance $server -Database $db.Name -Query "DROP ASYMMETRIC KEY $quotedKeyName" -EnableException
                     Write-Message -Level Verbose -Message "Successfully removed asymmetric key named $Name from the $db database on $server"
                     [PSCustomObject]@{
                         ComputerName = $server.ComputerName
