@@ -116,4 +116,46 @@ Describe $CommandName -Tag IntegrationTests {
             $singleDbResults.ExtentsChanged | Should -BeGreaterOrEqual 0
         }
     }
+
+    Context "Database name with an apostrophe and a closing bracket" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddDbName = "dbatoolsci_odd's]extent"
+            $null = $server.Query("CREATE DATABASE [$($oddDbName.Replace("]", "]]"))]")
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "returns the extents" {
+            $result = @(Get-DbaDbExtentDiff -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName)
+            $WarnVar | Should -BeNullOrEmpty
+            $result | Should -HaveCount 1
+            $result[0].DatabaseName | Should -Be $oddDbName
+            $result[0].ExtentsTotal | Should -BeGreaterThan 0
+        }
+
+        It "returns the extents with the query for builds before SQL Server 2016 SP2" {
+            # No test instance is that old, but DBCC PAGE works on all versions. So only the version of the real server is changed.
+            $oldServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            $oldServer | Add-Member -Force -MemberType NoteProperty -Name Version -Value ([version]"13.0.4001")
+            Mock -ModuleName dbatools -CommandName Connect-DbaInstance -MockWith { $oldServer }
+
+            $result = @(Get-DbaDbExtentDiff -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName)
+            $WarnVar | Should -BeNullOrEmpty
+            Should -Invoke -ModuleName dbatools -CommandName Connect-DbaInstance -Times 1 -Exactly
+            $result | Should -HaveCount 1
+            $result[0].DatabaseName | Should -Be $oddDbName
+            $result[0].ExtentsTotal | Should -BeGreaterThan 0
+            $result[0].ExtentsChanged | Should -BeGreaterThan 0
+        }
+    }
 }
