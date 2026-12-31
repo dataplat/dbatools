@@ -245,4 +245,68 @@ Describe $CommandName -Tag IntegrationTests {
             $contextAfter | Should -Be $contextBefore
         }
     }
+
+    Context "Names with an apostrophe and a closing bracket" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddDbName = "dbatoolsci_odd's]orphan_$(Get-Random)"
+            $oddUserName = "dbatoolsci_odd's]user_$(Get-Random)"
+            $quotedUserName = "[$($oddUserName.Replace("]", "]]"))]"
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $oddDbName
+            $oddServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            $null = $oddServer.Query("CREATE LOGIN $quotedUserName WITH PASSWORD = N'dbatools.IO', CHECK_POLICY = OFF")
+
+            # The user owns a schema of its own name, a schema without objects and a schema with a table
+            $setupQueries = @(
+                "CREATE USER $quotedUserName FOR LOGIN $quotedUserName",
+                "CREATE SCHEMA $quotedUserName AUTHORIZATION $quotedUserName",
+                "CREATE SCHEMA [odd's]]empty] AUTHORIZATION $quotedUserName",
+                "CREATE SCHEMA [odd's]]used] AUTHORIZATION $quotedUserName",
+                "CREATE TABLE [odd's]]used].orphantest (id INT)"
+            )
+            foreach ($setupQuery in $setupQueries) {
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -Query $setupQuery
+            }
+            $null = $oddServer.Query("DROP LOGIN $quotedUserName")
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatOddOrphan = @{
+                SqlInstance   = $TestConfig.InstanceSingle
+                Database      = $oddDbName
+                Force         = $true
+                WarningAction = "SilentlyContinue"
+            }
+            $oddResults = @(Remove-DbaDbOrphanUser @splatOddOrphan)
+            $oddWarnings = @($WarnVar)
+            $schemaQuery = "SELECT name, USER_NAME(principal_id) AS owner FROM sys.schemas"
+            $oddSchemas = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -Query $schemaQuery
+            $oddUsers = Get-DbaDbUser -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName
+            $null = $oddServer.Query("IF SUSER_ID(N'$($oddUserName.Replace("'", "''"))') IS NOT NULL DROP LOGIN $quotedUserName")
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "removes the user" {
+            $oddResults | Should -HaveCount 3
+            $oddUsers.Name | Should -Contain "dbo"
+            $oddUsers.Name | Should -Not -Contain $oddUserName
+            # The change of the owner of a schema without objects is announced, nothing else is
+            $oddWarnings | Should -HaveCount 1
+            "$oddWarnings" | Should -BeLike "*Ownership will be changed to 'dbo'*"
+        }
+
+        It "drops the schema of the same name and hands the others over to dbo" {
+            $oddSchemas.name | Should -Not -Contain $oddUserName
+            ($oddSchemas | Where-Object name -eq "odd's]empty").owner | Should -Be "dbo"
+            ($oddSchemas | Where-Object name -eq "odd's]used").owner | Should -Be "dbo"
+        }
+    }
 }

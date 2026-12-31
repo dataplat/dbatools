@@ -182,4 +182,36 @@ Describe $CommandName -Tag IntegrationTests {
             @($restoreWarnings | Where-Object { $PSItem -like "*attempting to restore*" }).Count | Should -Be 1
         }
     }
+
+    Context "Names with an apostrophe and a closing bracket" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddDbName = "dbatoolsci_odd's]snap_$(Get-Random)"
+            $oddSnapName = "$($oddDbName)_snapshot"
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $oddDbName
+            $null = New-DbaDbSnapshot -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -Name $oddSnapName
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -Query "CREATE TABLE dbo.aftersnapshot (id INT)"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDbSnapshot -SqlInstance $TestConfig.InstanceSingle -Snapshot $oddSnapName
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "restores the database from the snapshot" {
+            $result = @(Restore-DbaDbSnapshot -SqlInstance $TestConfig.InstanceSingle -Snapshot $oddSnapName -Force)
+            $WarnVar | Should -BeNullOrEmpty
+            $result | Should -HaveCount 1
+            $result[0].Name | Should -BeExactly $oddDbName
+            $tableQuery = "SELECT COUNT(*) AS tables FROM sys.tables WHERE name = N'aftersnapshot'"
+            (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -Query $tableQuery).tables | Should -Be 0
+        }
+    }
 }

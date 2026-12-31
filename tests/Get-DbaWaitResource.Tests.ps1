@@ -182,4 +182,41 @@ Describe $CommandName -Tag IntegrationTests {
             ($WarnVar -join " ") | Should -BeLike "*Failure*"
         }
     }
+
+    Context "A KEY resource of a table with a special name" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $WaitResourceDB -Query "CREATE SCHEMA [odd's]]schema]"
+            $oddKeyQuery = "
+                CREATE TABLE [odd's]]schema].[odd's]]table] (col1 INT, col2 VARCHAR(5));
+                CREATE CLUSTERED INDEX idx_odd ON [odd's]]schema].[odd's]]table] (col1);
+                INSERT INTO [odd's]]schema].[odd's]]table] VALUES (1, 'frodo');
+                DECLARE @hobt_id BIGINT;
+                SELECT @hobt_id = hobt_id FROM sys.partitions WHERE object_id = OBJECT_ID(N'[odd''s]]schema].[odd''s]]table]');
+                SELECT 'KEY: ' + CONVERT(VARCHAR(10), DB_ID()) + ':' + CONVERT(VARCHAR(30), @hobt_id) + ' ' + %%lockres%% AS waitresource FROM [odd's]]schema].[odd's]]table];"
+            $oddKey = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $WaitResourceDB -Query $oddKeyQuery).waitresource
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Should return the row" {
+            $result = @(Get-DbaWaitResource -SqlInstance $TestConfig.InstanceSingle -WaitResource $oddKey -Row)
+            $WarnVar | Should -BeNullOrEmpty
+            $result | Should -HaveCount 1
+            $result[0].ObjectName | Should -BeExactly "odd's]table"
+            $result[0].ObjectData.col2 | Should -Be "frodo"
+        }
+    }
+
+    Context "A PAGE resource that belongs to no object" {
+        It "Should warn that the object is not found" {
+            # Page 1 of a file holds the free space information, its object is not in sys.all_objects
+            $freeSpacePage = "PAGE: $((Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $WaitResourceDB).ID):1:1"
+            $result = Get-DbaWaitResource -SqlInstance $TestConfig.InstanceSingle -WaitResource $freeSpacePage -WarningAction SilentlyContinue
+            "$WarnVar" | Should -BeLike "*Object could not be found*"
+            $result.DatabaseName | Should -Be $WaitResourceDB
+            $result.ObjectName | Should -BeNullOrEmpty
+        }
+    }
 }

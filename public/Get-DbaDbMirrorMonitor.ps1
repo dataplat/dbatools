@@ -121,7 +121,8 @@ function Get-DbaDbMirrorMonitor {
             'LastTwoDays' { 5 }
             'Last100Rows' { 6 }
             'Last500Rows' { 7 }
-            'Last1000000Rows' { 8 }
+            'Last1000Rows' { 8 }
+            'Last1000000Rows' { 9 }
         }
         $updatebool = switch ($Update) {
             $false { 0 }
@@ -138,7 +139,8 @@ function Get-DbaDbMirrorMonitor {
                 Stop-Function -Continue -Message "msdb.dbo.dbm_monitor_data not found. Please run Add-DbaDbMirrorMonitor then you can get monitor stats."
             }
             try {
-                $sql = "EXEC msdb.dbo.sp_dbmmonitorresults @database_name = '$db', @mode = $rows, @update_table = $updatebool"
+                $dbNameLiteral = $db.Name.Replace("'", "''")
+                $sql = "EXEC msdb.dbo.sp_dbmmonitorresults @database_name = N'$dbNameLiteral', @mode = $rows, @update_table = $updatebool"
                 $results = $db.Parent.Query($sql)
 
                 foreach ($result in $results) {

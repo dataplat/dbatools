@@ -220,6 +220,7 @@ function Remove-DbaDbOrphanUser {
                                         Write-Message -Level Verbose -Message "User $dbuser owns one or more schemas."
 
                                         foreach ($sch in $Schemas) {
+                                            $quotedSchemaName = "[$($sch.Name.Replace("]", "]]"))]"
                                             <#
                                                 On sql server 2008 or lower the EnumObjects method does not accept empty parameter.
                                                 0x1FFFFFFF is the way we can say we want everything known by those versions
@@ -237,7 +238,7 @@ function Remove-DbaDbOrphanUser {
                                                     Write-Message -Level Verbose -Message "Parameter -Force was used! The schema '$($sch.Name)' have $NumberObjects underlying objects. We will change schema owner to 'dbo' and drop the user."
 
                                                     if ($Pscmdlet.ShouldProcess($db.Name, "Changing schema '$($sch.Name)' owner to 'dbo'. -Force used.")) {
-                                                        $AlterSchemaOwner += "ALTER AUTHORIZATION ON SCHEMA::[$($sch.Name)] TO [dbo]$eol"
+                                                        $AlterSchemaOwner += "ALTER AUTHORIZATION ON SCHEMA::$quotedSchemaName TO [dbo]$eol"
 
                                                         [PSCustomObject]@{
                                                             ComputerName      = $server.ComputerName
@@ -260,7 +261,7 @@ function Remove-DbaDbOrphanUser {
                                                     Write-Message -Level Verbose -Message "The schema '$($sch.Name)' have the same name as user $dbuser. Schema will be dropped."
 
                                                     if ($Pscmdlet.ShouldProcess($db.Name, "Dropping schema '$($sch.Name)'.")) {
-                                                        $DropSchema += "DROP SCHEMA [$($sch.Name)]"
+                                                        $DropSchema += "DROP SCHEMA $quotedSchemaName"
 
                                                         [PSCustomObject]@{
                                                             ComputerName      = $server.ComputerName
@@ -277,7 +278,7 @@ function Remove-DbaDbOrphanUser {
                                                     Write-Message -Level Warning -Message "Schema '$($sch.Name)' does not have any underlying object. Ownership will be changed to 'dbo' so the user can be dropped. Remember to re-check permissions on this schema."
 
                                                     if ($Pscmdlet.ShouldProcess($db.Name, "Changing schema '$($sch.Name)' owner to 'dbo'.")) {
-                                                        $AlterSchemaOwner += "ALTER AUTHORIZATION ON SCHEMA::[$($sch.Name)] TO [dbo]$eol"
+                                                        $AlterSchemaOwner += "ALTER AUTHORIZATION ON SCHEMA::$quotedSchemaName TO [dbo]$eol"
 
                                                         [PSCustomObject]@{
                                                             ComputerName      = $server.ComputerName
