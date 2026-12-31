@@ -313,6 +313,12 @@ Describe $CommandName -Tag UnitTests {
                 @{ ColumnName = "StreetPaidTo"; Expected = "Address" }
                 @{ ColumnName = "ContactNo_Individual"; Expected = "Phone" }
                 @{ ColumnName = "WebAddressIsValid"; Expected = "Website" }
+                @{ ColumnName = "AcctNo_Plaid"; Expected = "Bank Account" }
+                @{ ColumnName = "AcctNoPlaid"; Expected = "Bank Account" }
+                @{ ColumnName = "AcctNo_Plaid_US"; Expected = "Bank Account" }
+                @{ ColumnName = "acctno_plaid"; Expected = "Bank Account" }
+                @{ ColumnName = "acctnoplaid"; Expected = "Bank Account" }
+                @{ ColumnName = "AcctNoHybrid"; Expected = "Bank Account" }
             )
 
             # The short forms start and end with a word: an underscore, a digit or a capital after a small letter. These
@@ -369,6 +375,14 @@ Describe $CommandName -Tag UnitTests {
                 @{ ColumnName = "StreetGUID_1"; NotExpected = "Address" }
                 @{ ColumnName = "AccountNumberSEPAType"; NotExpected = "Bank Account" }
                 @{ ColumnName = "AccountNumberSEPAIdentifier"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AccountNumberSEPAId"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AcctNo_CampaignId"; NotExpected = "Bank Account" }
+                @{ ColumnName = "ACCTNO_ID"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AcctNo_Plaid_Id"; NotExpected = "Bank Account" }
+                @{ ColumnName = "StreetNameIDFK"; NotExpected = "Address" }
+                @{ ColumnName = "Street_IDFK"; NotExpected = "Address" }
+                @{ ColumnName = "CustomerCTYGUID"; NotExpected = "City" }
+                @{ ColumnName = "Streetnameid"; NotExpected = "Address" }
             )
 
             $patternCases = @(
@@ -903,8 +917,8 @@ INSERT dbo.NationalId (FrValid, FrUnknownMonth, FrInvalidMonth, FiValid, FiInval
 
             # Created here, after the scan at the top, which reads every table of the database
             $shortFormSql = @"
-CREATE TABLE dbo.ShortForm (Id INT IDENTITY(1,1) NOT NULL, BirthDate DATE NOT NULL, Contact_Number VARCHAR(30) NOT NULL, AccountNumber INT NOT NULL, Post_Code VARCHAR(10) NOT NULL, Item_Name VARCHAR(30) NOT NULL, Job_Date DATE NOT NULL, HotelNo INT NOT NULL, AccountId INT NOT NULL, Extra1 VARCHAR(30) NOT NULL, Extra2 VARCHAR(30) NOT NULL, Remark VARCHAR(30) NOT NULL, AccountNumberPaidTo VARCHAR(30) NOT NULL, AccountNumberId INT NOT NULL);
-INSERT dbo.ShortForm (BirthDate, Contact_Number, AccountNumber, Post_Code, Item_Name, Job_Date, HotelNo, AccountId, Extra1, Extra2, Remark, AccountNumberPaidTo, AccountNumberId) VALUES ('19800101', 'a', 1, 'b', 'c', '20200101', 2, 3, 'Suite 5', 'c/o John Doe', 'a suite of tools', 'j', 7), ('19810101', 'd', 4, 'e', 'f', '20210101', 5, 6, 'g', 'h', 'i', 'k', 8);
+CREATE TABLE dbo.ShortForm (Id INT IDENTITY(1,1) NOT NULL, BirthDate DATE NOT NULL, Contact_Number VARCHAR(30) NOT NULL, AccountNumber INT NOT NULL, Post_Code VARCHAR(10) NOT NULL, Item_Name VARCHAR(30) NOT NULL, Job_Date DATE NOT NULL, HotelNo INT NOT NULL, AccountId INT NOT NULL, Extra1 VARCHAR(30) NOT NULL, Extra2 VARCHAR(30) NOT NULL, Remark VARCHAR(30) NOT NULL, AccountNumberPaidTo VARCHAR(30) NOT NULL, AccountNumberId INT NOT NULL, AcctNo_Plaid VARCHAR(32) NOT NULL, AcctNo_Plaid_US VARCHAR(32) NOT NULL);
+INSERT dbo.ShortForm (BirthDate, Contact_Number, AccountNumber, Post_Code, Item_Name, Job_Date, HotelNo, AccountId, Extra1, Extra2, Remark, AccountNumberPaidTo, AccountNumberId, AcctNo_Plaid, AcctNo_Plaid_US) VALUES ('19800101', 'a', 1, 'b', 'c', '20200101', 2, 3, 'Suite 5', 'c/o John Doe', 'a suite of tools', 'j', 7, 'l', 'm'), ('19810101', 'd', 4, 'e', 'f', '20210101', 5, 6, 'g', 'h', 'i', 'k', 8, 'n', 'o');
 "@
             $splatShortFormTable = @{
                 SqlInstance = $TestConfig.InstanceSingle
@@ -935,6 +949,8 @@ INSERT dbo.ShortForm (BirthDate, Contact_Number, AccountNumber, Post_Code, Item_
             ($shortFormNames | Where-Object Column -eq "Contact_Number")."PII-Name" | Should -Be "Phone"
             ($shortFormNames | Where-Object Column -eq "AccountNumber")."PII-Name" | Should -Be "Bank Account"
             ($shortFormNames | Where-Object Column -eq "AccountNumberPaidTo")."PII-Name" | Should -Be "Bank Account"
+            ($shortFormNames | Where-Object Column -eq "AcctNo_Plaid")."PII-Name" | Should -Be "Bank Account"
+            ($shortFormNames | Where-Object Column -eq "AcctNo_Plaid_US")."PII-Name" | Should -Be "Bank Account"
             ($shortFormNames | Where-Object Column -eq "Post_Code")."PII-Name" | Should -Be "Zipcode"
         }
 

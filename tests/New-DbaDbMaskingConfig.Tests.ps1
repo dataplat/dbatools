@@ -499,7 +499,7 @@ SELECT 1000 + 2 * n FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NU
             $splatContactTable = @{
                 SqlInstance     = $TestConfig.InstanceSingle
                 Database        = $maskingDbName
-                Query           = "CREATE TABLE dbo.Contact (Id INT IDENTITY PRIMARY KEY, BirthDate DATE NOT NULL, Contact_Number VARCHAR(30) NOT NULL, AccountNumber INT NOT NULL, Account_Number VARCHAR(20) NOT NULL, Item_Name VARCHAR(50) NOT NULL, Job_Date DATE NOT NULL, AcctNoPaidTo VARCHAR(32) NOT NULL, AcctNo_Individual VARCHAR(32) NOT NULL, AcctId VARCHAR(32) NOT NULL); INSERT dbo.Contact VALUES ('19800101', 'a', 1, 'b', 'c', '20200101', 'g', 'h', 'i'), ('19810101', 'd', 2, 'e', 'f', '20210101', 'j', 'k', 'l');"
+                Query           = "CREATE TABLE dbo.Contact (Id INT IDENTITY PRIMARY KEY, BirthDate DATE NOT NULL, Contact_Number VARCHAR(30) NOT NULL, AccountNumber INT NOT NULL, Account_Number VARCHAR(20) NOT NULL, Item_Name VARCHAR(50) NOT NULL, Job_Date DATE NOT NULL, AcctNoPaidTo VARCHAR(32) NOT NULL, AcctNo_Individual VARCHAR(32) NOT NULL, AcctId VARCHAR(32) NOT NULL, AcctNo_Plaid VARCHAR(32) NOT NULL, AcctType VARCHAR(32) NOT NULL, AccountNumberId VARCHAR(32) NOT NULL); INSERT dbo.Contact VALUES ('19800101', 'a', 1, 'b', 'c', '20200101', 'g', 'h', 'i', 'm', 'n', 'o'), ('19810101', 'd', 2, 'e', 'f', '20210101', 'j', 'k', 'l', 'p', 'q', 'r');"
                 EnableException = $true
             }
             $null = Invoke-DbaQuery @splatContactTable
@@ -527,7 +527,10 @@ SELECT 1000 + 2 * n FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NU
             # The letters of ID in Paid and Individual are no ID
             $contactMasking["AcctNoPaidTo"] | Should -Be "Finance/Account"
             $contactMasking["AcctNo_Individual"] | Should -Be "Finance/Account"
+            $contactMasking["AcctNo_Plaid"] | Should -Be "Finance/Account"
             $contactMasking["AcctId"] | Should -Be "Random/String2"
+            $contactMasking["AcctType"] | Should -Be "Random/String2"
+            $contactMasking["AccountNumberId"] | Should -Be "Random/String2"
 
             $splatMasking = @{
                 SqlInstance = $TestConfig.InstanceSingle
