@@ -43,12 +43,39 @@ Describe $CommandName -Tag IntegrationTests {
         $null = Remove-DbaDatabase -SqlInstance $server -Database $dbname
         Remove-Item -Path $backupPath -Recurse
     }
+    Context "honors the AvailabilityGroup filter" {
+        It "changes nothing when the database is in another availability group" {
+            $splatOtherGroup = @{
+                SqlInstance       = $TestConfig.InstanceHadr
+                AvailabilityGroup = "dbatoolsci_othergroup"
+                Database          = $dbname
+            }
+            $results = Suspend-DbaAgDbDataMovement @splatOtherGroup
+            $results | Should -BeNullOrEmpty
+            (Get-DbaAgDatabase -SqlInstance $TestConfig.InstanceHadr -Database $dbname).IsSuspended | Should -BeFalse
+        }
+    }
+
     Context "Suspends data movement" {
         It "Should return suspended results" {
             $results = Suspend-DbaAgDbDataMovement -SqlInstance $TestConfig.InstanceHadr -Database $dbname
             $results.AvailabilityGroup | Should -Be $agname
             $results.Name | Should -Be $dbname
             $results.SynchronizationState | Should -Be 'NotSynchronizing'
+        }
+    }
+
+    Context "When the value of -Database is empty" {
+        It "Stops instead of taking every database" {
+            # With -WhatIf, so that nothing is changed if the command does not stop
+            $splatEmptyName = @{
+                SqlInstance = $TestConfig.InstanceHadr
+                Database    = $null
+                WhatIf      = $true
+            }
+            $results = Suspend-DbaAgDbDataMovement @splatEmptyName
+            $results | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*You must specify one or more databases*"
         }
     }
 }

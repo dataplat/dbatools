@@ -105,18 +105,24 @@ function Suspend-DbaAgDbDataMovement {
         }
 
         if ((Test-Bound -ParameterName SqlInstance)) {
-            if ((Test-Bound -Not -ParameterName Database) -and (Test-Bound -Not -ParameterName AvailabilityGroup)) {
+            if ((-not $Database) -and (-not $AvailabilityGroup)) {
                 Stop-Function -Message "You must specify one or more databases and one Availability Groups when using the SqlInstance parameter."
                 return
             }
         }
 
         foreach ($instance in $SqlInstance) {
-            $InputObject += Get-DbaAgDatabase -SqlInstance $instance -SqlCredential $SqlCredential -Database $Database
+            $splatGetAgDatabase = @{
+                SqlInstance       = $instance
+                SqlCredential     = $SqlCredential
+                Database          = $Database
+                AvailabilityGroup = $AvailabilityGroup
+            }
+            $InputObject += Get-DbaAgDatabase @splatGetAgDatabase
         }
 
         foreach ($agdb in $InputObject) {
-            if ($Pscmdlet.ShouldProcess($ag.Parent.Name, "Seting availability group $db to $($db.Parent.Name)")) {
+            if ($Pscmdlet.ShouldProcess($agdb.Parent.Parent.Name, "Suspending data movement of $($agdb.Name) in availability group $($agdb.Parent.Name)")) {
                 try {
                     $null = $agdb.SuspendDataMovement()
                     $agdb
