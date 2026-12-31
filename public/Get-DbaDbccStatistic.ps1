@@ -145,9 +145,9 @@ function Get-DbaDbccStatistic {
         }
 
         $statList =
-        "SELECT Object, Target, name FROM
+        "SELECT Object, QuotedObject, Target, name FROM
         (
-            SELECT SCHEMA_NAME(o.schema_id) + '.' + o.name AS Object, st.name AS Target, o.name
+            SELECT SCHEMA_NAME(o.schema_id) + '.' + o.name AS Object, QUOTENAME(SCHEMA_NAME(o.schema_id)) + '.' + QUOTENAME(o.name) AS QuotedObject, st.name AS Target, o.name
             FROM sys.stats st
             INNER JOIN sys.objects o
                 ON o.object_id = st.object_id
@@ -185,20 +185,21 @@ function Get-DbaDbccStatistic {
 
                 if ((Test-Bound -ParameterName Object) -and (Test-Bound -ParameterName Target)) {
                     $query = $StringBuilder.ToString()
-                    $query = $query.Replace('#options#', "'$Object', '$Target'")
+                    $query = $query.Replace('#options#', "N'$($Object.Replace("'", "''"))', N'$($Target.Replace("'", "''"))'")
 
                     $queryList += New-Object -TypeName PSObject -Property @{Object = $Object;
                         Target                                                     = $Target;
                         Query                                                      = $query
                     }
                 } elseif (Test-Bound -ParameterName Object) {
-                    $whereFilter = " WHERE (Object = '$object' or name = '$object')"
+                    $objectLiteral = $Object.Replace("'", "''")
+                    $whereFilter = " WHERE (Object = N'$objectLiteral' or name = N'$objectLiteral')"
                     $statListFiltered = $statList + $whereFilter
                     Write-Message -Level Verbose -Message "Query to execute: $statListFiltered"
                     $statListData = $db.Query($statListFiltered)
                     foreach ($statisticObj in  $statListData) {
                         $query = $StringBuilder.ToString()
-                        $query = $query.Replace('#options#', "'$($statisticObj.Object)', '$($statisticObj.Target)'")
+                        $query = $query.Replace('#options#', "N'$($statisticObj.QuotedObject.Replace("'", "''"))', N'$($statisticObj.Target.Replace("'", "''"))'")
                         $queryList += New-Object -TypeName PSObject -Property @{Object = $statisticObj.Object;
                             Target                                                     = $statisticObj.Target;
                             Query                                                      = $query
@@ -208,7 +209,7 @@ function Get-DbaDbccStatistic {
                     $statListData = $db.Query($statList)
                     foreach ($statisticObj in  $statListData) {
                         $query = $StringBuilder.ToString()
-                        $query = $query.Replace('#options#', "'$($statisticObj.Object)', '$($statisticObj.Target)'")
+                        $query = $query.Replace('#options#', "N'$($statisticObj.QuotedObject.Replace("'", "''"))', N'$($statisticObj.Target.Replace("'", "''"))'")
                         $queryList += New-Object -TypeName PSObject -Property @{Object = $statisticObj.Object;
                             Target                                                     = $statisticObj.Target;
                             Query                                                      = $query
