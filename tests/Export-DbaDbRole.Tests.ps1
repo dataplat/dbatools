@@ -144,4 +144,96 @@ Describe $CommandName -Tag IntegrationTests {
             ($resultsWithMember -join [Environment]::NewLine) | Should -Match ([regex]::Escape("ALTER ROLE [$dbRole] ADD MEMBER [$user1];"))
         }
     }
+
+    Context "Names that have to be quoted" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $quotedRole = "dbatoolsci_ro'le]$random"
+            $roleIdentifier = "[" + $quotedRole.Replace("]", "]]") + "]"
+            $userIdentifier = "[dbatoolsci_us'er]]$random]"
+            $appRoleIdentifier = "[dbatoolsci_app'role]]$random]"
+
+            $setupStatements = @(
+                "CREATE USER $userIdentifier WITHOUT LOGIN",
+                "CREATE ROLE $roleIdentifier",
+                "ALTER ROLE $roleIdentifier ADD MEMBER $userIdentifier",
+                "CREATE SCHEMA [own'ed]]schema] AUTHORIZATION $roleIdentifier",
+                "CREATE SCHEMA [sche'ma]]]",
+                "CREATE TABLE [sche'ma]]].[ta'ble]]] ([col'umn]]1] INT, [column & 2] INT, column3 INT)",
+                "CREATE TYPE [sche'ma]]].[ty'pe]]] FROM INT",
+                "CREATE XML SCHEMA COLLECTION [sche'ma]]].[coll'ection]]] AS N'<xsd:schema xmlns:xsd=`"http://www.w3.org/2001/XMLSchema`"><xsd:element name=`"a`"/></xsd:schema>'",
+                "GRANT VIEW DEFINITION TO $roleIdentifier",
+                "GRANT EXECUTE ON SCHEMA::[sche'ma]]] TO $roleIdentifier",
+                "GRANT INSERT ON [sche'ma]]].[ta'ble]]] TO $roleIdentifier WITH GRANT OPTION",
+                "DENY SELECT ON [sche'ma]]].[ta'ble]]] ([col'umn]]1], [column & 2]) TO $roleIdentifier",
+                "GRANT UPDATE ON [sche'ma]]].[ta'ble]]] (column3) TO $roleIdentifier",
+                "GRANT REFERENCES ON TYPE::[sche'ma]]].[ty'pe]]] TO $roleIdentifier",
+                "GRANT EXECUTE ON XML SCHEMA COLLECTION::[sche'ma]]].[coll'ection]]] TO $roleIdentifier",
+                "GRANT VIEW DEFINITION ON USER::$userIdentifier TO $roleIdentifier",
+                "CREATE APPLICATION ROLE $appRoleIdentifier WITH PASSWORD = N'GoodPass1234!'",
+                "GRANT VIEW DEFINITION ON APPLICATION ROLE::$appRoleIdentifier TO $roleIdentifier",
+                "GRANT SELECT ON sys.tables TO $roleIdentifier"
+            )
+            foreach ($statement in $setupStatements) {
+                $null = $server.Databases[$dbname1].ExecuteNonQuery($statement)
+            }
+
+            $splatRoleState = @{
+                SqlInstance  = $server
+                Database     = $dbname1
+                SqlParameter = @{ roleName = $quotedRole }
+                Query        = @"
+SELECT (state_desc + N' ' + permission_name + N' ' + class_desc) COLLATE DATABASE_DEFAULT + N' ' + CAST(major_id AS NVARCHAR(11)) + N' ' + CAST(minor_id AS NVARCHAR(11)) AS Entry
+FROM sys.database_permissions
+WHERE USER_NAME(grantee_principal_id) = @roleName
+UNION ALL
+SELECT N'MEMBER ' + USER_NAME(member_principal_id)
+FROM sys.database_role_members
+WHERE USER_NAME(role_principal_id) = @roleName
+UNION ALL
+SELECT N'OWNER OF ' + name
+FROM sys.schemas
+WHERE USER_NAME(principal_id) = @roleName
+ORDER BY Entry
+"@
+            }
+            $stateBefore = (Invoke-DbaQuery @splatRoleState).Entry
+
+            $splatExport = @{
+                SqlInstance       = $server
+                Database          = $dbname1
+                Role              = $quotedRole
+                IncludeRoleMember = $true
+                Passthru          = $true
+            }
+            $exportedScript = (Export-DbaDbRole @splatExport) -join [Environment]::NewLine
+
+            $dropStatements = @(
+                "ALTER AUTHORIZATION ON SCHEMA::[own'ed]]schema] TO dbo",
+                "ALTER ROLE $roleIdentifier DROP MEMBER $userIdentifier",
+                "DROP ROLE $roleIdentifier"
+            )
+            foreach ($statement in $dropStatements) {
+                $null = $server.Databases[$dbname1].ExecuteNonQuery($statement)
+            }
+            $stateDropped = (Invoke-DbaQuery @splatRoleState).Entry
+
+            $splatRunScript = @{
+                SqlInstance = $server
+                Database    = $dbname1
+                Query       = $exportedScript
+            }
+            $null = Invoke-DbaQuery @splatRunScript
+            $stateAfter = (Invoke-DbaQuery @splatRoleState).Entry
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "exports a script that recreates the role with its permissions, members and schemas" {
+            @($stateBefore).Count | Should -Be 13
+            $stateDropped | Should -BeNullOrEmpty
+            $stateAfter | Should -Be $stateBefore
+        }
+    }
 }

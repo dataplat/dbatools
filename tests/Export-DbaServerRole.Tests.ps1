@@ -132,4 +132,69 @@ Describe $CommandName -Tag IntegrationTests {
             $results -match "GRANT VIEW ANY DATABASE TO \[$svRole\];" | Should -BeTrue
         }
     }
+
+    Context "Names that have to be quoted" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $quotedRole = "dbatoolsci_ro'le]$random"
+            $quotedLogin = "dbatoolsci_lo'gin]$random"
+            $roleIdentifier = "[" + $quotedRole.Replace("]", "]]") + "]"
+            $loginIdentifier = "[" + $quotedLogin.Replace("]", "]]") + "]"
+
+            $null = $server.Query("CREATE LOGIN $loginIdentifier WITH PASSWORD = 'GoodPass1234!'")
+            $null = $server.Query("CREATE SERVER ROLE $roleIdentifier")
+            $null = $server.Query("ALTER SERVER ROLE $roleIdentifier ADD MEMBER $loginIdentifier")
+            $null = $server.Query("GRANT VIEW ANY DEFINITION TO $roleIdentifier")
+            $null = $server.Query("DENY ALTER TRACE TO $roleIdentifier")
+
+            $splatRoleState = @{
+                SqlInstance  = $server
+                SqlParameter = @{ roleName = $quotedRole }
+                Query        = @"
+SELECT (state_desc + N' ' + permission_name) COLLATE DATABASE_DEFAULT AS Entry
+FROM sys.server_permissions
+WHERE SUSER_NAME(grantee_principal_id) = @roleName
+UNION ALL
+SELECT N'MEMBER ' + SUSER_NAME(member_principal_id)
+FROM sys.server_role_members
+WHERE SUSER_NAME(role_principal_id) = @roleName
+ORDER BY Entry
+"@
+            }
+            $stateBefore = (Invoke-DbaQuery @splatRoleState).Entry
+
+            $splatExport = @{
+                SqlInstance       = $TestConfig.InstanceSingle
+                ServerRole        = $quotedRole
+                IncludeRoleMember = $true
+                Passthru          = $true
+            }
+            $exportedScript = (Export-DbaServerRole @splatExport) -join [Environment]::NewLine
+
+            $null = $server.Query("ALTER SERVER ROLE $roleIdentifier DROP MEMBER $loginIdentifier")
+            $null = $server.Query("DROP SERVER ROLE $roleIdentifier")
+            $stateDropped = (Invoke-DbaQuery @splatRoleState).Entry
+
+            $null = Invoke-DbaQuery -SqlInstance $server -Query $exportedScript
+            $stateAfter = (Invoke-DbaQuery @splatRoleState).Entry
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaServerRole -SqlInstance $TestConfig.InstanceSingle -ServerRole $quotedRole
+            $null = Remove-DbaLogin -SqlInstance $TestConfig.InstanceSingle -Login $quotedLogin
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "exports a script that recreates the role with its permissions and members" {
+            @($stateBefore).Count | Should -Be 3
+            $stateDropped | Should -BeNullOrEmpty
+            $stateAfter | Should -Be $stateBefore
+        }
+    }
 }
