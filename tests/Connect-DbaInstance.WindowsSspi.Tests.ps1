@@ -442,6 +442,61 @@ Describe "$CommandName Windows SSPI" -Tag IntegrationTests {
             }
         }
 
+        It "leaves another connection with the same connection string in the cache when Invoke-DbaQuery runs on a piped database" {
+            # The provider is not part of the connection string, so a connection of the account that runs the tests can have the
+            # string of the connection that Invoke-DbaQuery opens and closes for the piped database.
+            $splatConnect = @{
+                SqlInstance            = $TestConfig.InstanceSingle
+                SqlCredential          = $script:sspiCredential
+                TrustServerCertificate = $true
+                ErrorAction            = "Stop"
+            }
+            $server = Connect-DbaInstance @splatConnect
+
+            try {
+                $splatDerived = @{
+                    SqlInstance         = $server
+                    Database            = "msdb"
+                    NonPooledConnection = $true
+                }
+                $derivedServer = Connect-DbaInstance @splatDerived
+                $derivedConnectionString = $derivedServer.ConnectionContext.ConnectionString
+                $derivedServer.ConnectionContext.Disconnect()
+
+                $ordinaryConnection = New-Object -TypeName Microsoft.Data.SqlClient.SqlConnection -ArgumentList $derivedConnectionString
+                $ordinaryServer = Connect-DbaInstance -SqlInstance $ordinaryConnection
+                $ordinaryServer.ConnectionContext.ConnectionString | Should -BeExactly $derivedConnectionString
+                @(Get-DbaConnectedInstance | Where-Object { $PSItem.ConnectionObject -contains $ordinaryServer }) | Should -HaveCount 1
+
+                $queryLogin = $server.Databases["msdb"] | Invoke-DbaQuery -Query "SELECT ORIGINAL_LOGIN() AS OriginalLogin, DB_NAME() AS DatabaseName"
+                $WarnVar | Should -BeNullOrEmpty
+                $queryLogin.OriginalLogin | Should -Be $script:sspiPrincipal
+                $queryLogin.DatabaseName | Should -Be "msdb"
+
+                $cachedOrdinary = @(Get-DbaConnectedInstance | Where-Object { $PSItem.ConnectionObject -contains $ordinaryServer })
+                $cachedOrdinary | Should -HaveCount 1
+                $ordinaryConnection.State | Should -Be "Open"
+                $null = $cachedOrdinary | Disconnect-DbaInstance
+                $ordinaryConnection.State | Should -Be "Closed"
+            } finally {
+                if ($ordinaryServer) {
+                    # Also takes it out of the connection cache when the test stopped early
+                    $null = $ordinaryServer | Disconnect-DbaInstance
+                }
+                if ($ordinaryConnection) {
+                    $ordinaryConnection.Dispose()
+                }
+                # Connections with the provider are kept out of the connection hash, so they are released by hand.
+                $sspiConnection = $server.ConnectionContext.SqlConnectionObject
+                $sspiProvider = $sspiConnection.SspiContextProvider
+                $server.ConnectionContext.Disconnect()
+                $sspiConnection.Dispose()
+                if ($sspiProvider) {
+                    $sspiProvider.Dispose()
+                }
+            }
+        }
+
         It "still caches a Server input that follows an SSPI connection in the same call" {
             # The SSPI provider path suppresses connection caching for its own instance.
             # That suppression is tracked in a single loop variable, so a later element of

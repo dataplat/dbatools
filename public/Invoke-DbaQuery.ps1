@@ -483,8 +483,15 @@ function Invoke-DbaQuery {
                 $executionError = $_
             } finally {
                 if ($isNewDatabaseConnection) {
-                    # Close the non-pooled connection that Connect-DbaInstance opened for this database.
-                    $null = $databaseServer | Disconnect-DbaInstance -Verbose:$false -WhatIf:$false -Confirm:$false
+                    # Close the non-pooled connection that Connect-DbaInstance opened for this database. It is not in the
+                    # connection cache, and Disconnect-DbaInstance removes the cache entry of its connection string, which can
+                    # be another connection: one without the provider has the same string.
+                    try {
+                        $null = $databaseServer.ConnectionContext.Disconnect()
+                    } catch {
+                        # A failed disconnect must not hide the error of the query
+                        Write-Message -Level Warning -Message "[$db] Failed to close the connection to the database" -ErrorRecord $_ -Target $server
+                    }
                 }
             }
             if ($executionError) {
