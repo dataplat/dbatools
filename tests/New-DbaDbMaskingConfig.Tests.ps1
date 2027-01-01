@@ -131,6 +131,11 @@ Describe $CommandName -Tag UnitTests {
                     @{ ColumnName = "ProductName"; DataTypeName = "nvarchar"; MaximumLength = 40; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
                     @{ ColumnName = "ProductName"; DataTypeName = "varchar"; MaximumLength = -1; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
                     @{ ColumnName = "ProductName"; DataTypeName = "ntext"; MaximumLength = 16; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    # The letters of ip in another word are no IP address
+                    @{ ColumnName = "Zipcode"; DataTypeName = "varchar"; MaximumLength = 15; ExpectedType = "Address"; ExpectedSubType = "Zipcode" }
+                    @{ ColumnName = "ShipAddress"; DataTypeName = "nvarchar"; MaximumLength = 60; ExpectedType = "Address"; ExpectedSubType = "StreetAddress" }
+                    @{ ColumnName = "Description"; DataTypeName = "nvarchar"; MaximumLength = 60; ExpectedType = "Random"; ExpectedSubType = "String2" }
+                    @{ ColumnName = "IPAdresse"; DataTypeName = "varchar"; MaximumLength = 45; ExpectedType = "Internet"; ExpectedSubType = "Ip" }
                     # Names that match nothing, so the data type decides. Random/Date is no valid combination.
                     @{ ColumnName = "Opened"; DataTypeName = "smalldatetime"; MaximumLength = 4; ExpectedType = "Date"; ExpectedSubType = "Past" }
                     @{ ColumnName = "Opened"; DataTypeName = "time"; MaximumLength = 5; ExpectedType = "Date"; ExpectedSubType = "Past" }

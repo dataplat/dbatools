@@ -321,6 +321,35 @@ Describe $CommandName -Tag UnitTests {
                 @{ ColumnName = "AcctNoHybrid"; Expected = "Bank Account" }
             )
 
+            # IP is a word of its own in these names, or follows or precedes a word of a network in a name without capitals
+            $ipKnownNameCases = @(
+                "IP", "ip", "IPs", "IP1", "ClientIP", "client_ip", "LastLoginIP", "DescriptionIp", "IPNumber", "IPRange", "VPNIPRange",
+                "clientip", "CLIENTIP", "srcip", "hostip", "remoteip", "iprange", "ipfrom", "ip_subnet_mask",
+                "IPAddress", "ipaddress", "IP_Address", "IpAddr", "RemoteIPAddress", "srcipaddr",
+                "IPv4", "ServerIPv6", "start_ipv6_address", "ip_v4", "IPAdresse", "ipadresse", "AdresseIP", "adresse_ip", "DireccionIP"
+            )
+
+            # The letters of ip are a part of another word here
+            $notIpKnownNameCases = @(
+                "Zipcode", "ZIP", "ZIPCode", "TaxZIP", "Description", "event_description", "Recipient", "RecipientName",
+                "ShipDate", "SHIPDATE", "ship_via", "ShipName", "ShipAddress", "SHIPADDRESS", "ShipAdresse", "is_ms_shipped",
+                "Membership", "Relationship", "Tip", "TripId", "Equipment", "Script", "Principal", "principal_id", "Receipt", "iPhone", "ipad_id"
+            )
+
+            # These hold personal data, but were only found as IP addresses or behind that rule
+            $formerIpKnownNameCases = @(
+                @{ ColumnName = "ShipAddress"; Expected = "Address" }
+                @{ ColumnName = "ship_address"; Expected = "Address" }
+                @{ ColumnName = "ShippingAddress"; Expected = "Address" }
+                @{ ColumnName = "ShipToAddress"; Expected = "Address" }
+                @{ ColumnName = "RecipientAddress"; Expected = "Address" }
+                @{ ColumnName = "ShipAdresse"; Expected = "Address" }
+                @{ ColumnName = "Lieferadresse"; Expected = "Address" }
+                @{ ColumnName = "Zipcode"; Expected = "Zipcode" }
+                @{ ColumnName = "ShipPostalCode"; Expected = "Zipcode" }
+                @{ ColumnName = "RecipientPhone"; Expected = "Phone" }
+            )
+
             # The short forms start and end with a word: an underscore, a digit or a capital after a small letter. These
             # names have one inside of another word, or are the ID or the type of what the rule looks for.
             $notShortKnownNameCases = @(
@@ -514,6 +543,20 @@ Describe $CommandName -Tag UnitTests {
 
         It "finds the short form <ColumnName> as <Expected>" -ForEach $shortKnownNameCases {
             Get-KnownNameMatch -ColumnName $ColumnName | Should -Contain $Expected
+        }
+
+        It "finds the name <_> as an IP address and not as a street address" -ForEach $ipKnownNameCases {
+            $ipMatches = Get-KnownNameMatch -ColumnName $PSItem
+            $ipMatches | Should -Contain "IPAddress"
+            $ipMatches | Should -Not -Contain "Address"
+        }
+
+        It "does not find the name <_> as an IP address" -ForEach $notIpKnownNameCases {
+            Get-KnownNameMatch -ColumnName $PSItem | Should -Not -Contain "IPAddress"
+        }
+
+        It "finds <ColumnName>, which has the letters of ip, as <Expected>" -ForEach $formerIpKnownNameCases {
+            Get-KnownNameMatch -ColumnName $ColumnName | Should -Be $Expected
         }
 
         It "does not find a short form in <ColumnName>, so it is no <NotExpected>" -ForEach $notShortKnownNameCases {
@@ -908,6 +951,32 @@ INSERT dbo.NationalId (FrValid, FrUnknownMonth, FrInvalidMonth, FiValid, FiInval
         It "Reports only the three valid columns" {
             @($nationalIdResults | Where-Object { $null -eq $PSItem }).Count | Should -Be 0
             $nationalIdResults.Count | Should -Be 3
+        }
+    }
+
+    Context "When scanning names that have the letters of ip" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Created here, after the scan at the top, which reads every table of the database
+            $shippingSql = @"
+CREATE TABLE dbo.Shipping (Id INT IDENTITY(1,1) NOT NULL, ShipDate DATE NOT NULL, ShipVia INT NOT NULL, Description VARCHAR(30) NOT NULL, ShipAddress VARCHAR(60) NOT NULL, Zipcode VARCHAR(10) NOT NULL, ClientIP VARCHAR(45) NOT NULL);
+INSERT dbo.Shipping (ShipDate, ShipVia, Description, ShipAddress, Zipcode, ClientIP) VALUES ('20200101', 1, 'a', 'b', 'c', 'd');
+"@
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $nationalIdDb -Query $shippingSql
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $shippingResults = @(Invoke-DbaDbPiiScan -SqlInstance $TestConfig.InstanceSingle -Database $nationalIdDb -Table Shipping)
+            $shippingWarnings = @($WarnVar)
+        }
+
+        It "Finds the address, the zip code and the IP address and nothing else" {
+            $shippingWarnings | Should -BeNullOrEmpty
+            $shippingResults.Count | Should -Be 3
+            ($shippingResults | Where-Object Column -eq "ShipAddress")."PII-Name" | Should -Be "Address"
+            ($shippingResults | Where-Object Column -eq "Zipcode")."PII-Name" | Should -Be "Zipcode"
+            ($shippingResults | Where-Object Column -eq "ClientIP")."PII-Name" | Should -Be "IPAddress"
         }
     }
 
