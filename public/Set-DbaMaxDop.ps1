@@ -215,45 +215,30 @@ function Set-DbaMaxDop {
                 $row.PreviousInstanceMaxDopValue = $row.CurrentInstanceMaxDop
 
                 try {
-                    if ($UseRecommended) {
-                        if ($dbScopedConfiguration) {
-                            $row.PreviousDatabaseMaxDopValue = $row.DatabaseMaxDop
-
-                            if ($resetDatabases) {
-                                Write-Message -Level Verbose -Message "Changing $($row.Database) database max DOP to $($row.DatabaseMaxDop)."
-                                $server.Databases["$($row.Database)"].MaxDop = $row.DatabaseMaxDop
-                            } else {
-                                Write-Message -Level Verbose -Message "Changing $($row.Database) database max DOP from $($row.DatabaseMaxDop) to $($row.RecommendedMaxDop)."
-                                $server.Databases["$($row.Database)"].MaxDop = $row.RecommendedMaxDop
-                                $row.DatabaseMaxDop = $row.RecommendedMaxDop
-                            }
-
-                        } else {
-                            Write-Message -Level Verbose -Message "Changing $server SQL Server max DOP from $($row.CurrentInstanceMaxDop) to $($row.RecommendedMaxDop)."
-                            $server.Configuration.MaxDegreeOfParallelism.ConfigValue = $row.RecommendedMaxDop
-                            $row.CurrentInstanceMaxDop = $row.RecommendedMaxDop
-                        }
-                    } else {
-                        if ($dbScopedConfiguration) {
-                            $row.PreviousDatabaseMaxDopValue = $row.DatabaseMaxDop
-
-                            Write-Message -Level Verbose -Message "Changing $($row.Database) database max DOP from $($row.DatabaseMaxDop) to $MaxDop."
-                            $server.Databases["$($row.Database)"].MaxDop = $MaxDop
-                            $row.DatabaseMaxDop = $MaxDop
-                        } else {
-                            Write-Message -Level Verbose -Message "Changing $instance SQL Server max DOP from $($row.CurrentInstanceMaxDop) to $MaxDop."
-                            $server.Configuration.MaxDegreeOfParallelism.ConfigValue = $MaxDop
-                            $row.CurrentInstanceMaxDop = $MaxDop
-                        }
-                    }
+                    # The new value is only assigned to the SMO objects and to the rows of the caller when it is really set.
+                    # Otherwise -WhatIf would leave it there, and the next Alter() of the caller would send it to the server.
+                    $newMaxDop = if ($UseRecommended) { $row.RecommendedMaxDop } else { $MaxDop }
+                    $resultDatabaseMaxDop = $row.DatabaseMaxDop
+                    $resultInstanceMaxDop = $row.CurrentInstanceMaxDop
 
                     if ($dbScopedConfiguration) {
+                        $row.PreviousDatabaseMaxDopValue = $row.DatabaseMaxDop
+                        $resultDatabaseMaxDop = $newMaxDop
+
+                        Write-Message -Level Verbose -Message "Changing $($row.Database) database max DOP from $($row.DatabaseMaxDop) to $newMaxDop."
                         if ($Pscmdlet.ShouldProcess($row.Database, "Setting max dop on database")) {
+                            $server.Databases["$($row.Database)"].MaxDop = $newMaxDop
                             $server.Databases["$($row.Database)"].Alter()
+                            $row.DatabaseMaxDop = $newMaxDop
                         }
                     } else {
+                        $resultInstanceMaxDop = $newMaxDop
+
+                        Write-Message -Level Verbose -Message "Changing $instance SQL Server max DOP from $($row.CurrentInstanceMaxDop) to $newMaxDop."
                         if ($Pscmdlet.ShouldProcess($instance, "Setting max dop on instance")) {
+                            $server.Configuration.MaxDegreeOfParallelism.ConfigValue = $newMaxDop
                             $server.Configuration.Alter()
+                            $row.CurrentInstanceMaxDop = $newMaxDop
                         }
                     }
 
@@ -263,8 +248,8 @@ function Set-DbaMaxDop {
                         SqlInstance                 = $server.DomainInstanceName
                         InstanceVersion             = $row.InstanceVersion
                         Database                    = $row.Database
-                        DatabaseMaxDop              = $row.DatabaseMaxDop
-                        CurrentInstanceMaxDop       = $row.CurrentInstanceMaxDop
+                        DatabaseMaxDop              = $resultDatabaseMaxDop
+                        CurrentInstanceMaxDop       = $resultInstanceMaxDop
                         RecommendedMaxDop           = $row.RecommendedMaxDop
                         PreviousDatabaseMaxDopValue = $row.PreviousDatabaseMaxDopValue
                         PreviousInstanceMaxDopValue = $row.PreviousInstanceMaxDopValue

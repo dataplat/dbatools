@@ -247,6 +247,49 @@ Describe $CommandName -Tag IntegrationTests {
             }
         }
 
+        It "Leaves the database objects of the caller alone with -WhatIf" {
+            $callerServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti2
+            $callerDatabase = $callerServer.Databases[$singledb]
+            $callerDatabase.MaxDop | Should -Be 1
+
+            $results = Set-DbaMaxDop -SqlInstance $callerServer -MaxDop 3 -AllDatabases -WhatIf
+            $WarnVar | Should -BeNullOrEmpty
+            ($results | Where-Object Database -eq $singledb).DatabaseMaxDop | Should -Be 3
+            $callerDatabase.MaxDop | Should -Be 1
+
+            # Changing something else on the same object must not bring the previewed value to the server
+            $callerDatabase.AutoClose = $false
+            $callerDatabase.Alter()
+            (Get-StoredMaxDop)[$singledb] | Should -Be 1
+        }
+
+        It "Leaves the piped rows and the database objects alone with -WhatIf and the recommended value" {
+            $callerServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti2
+            $callerDatabase = $callerServer.Databases[$singledb]
+            $callerRow = Test-DbaMaxDop -SqlInstance $callerServer | Where-Object Database -eq $singledb
+            # Not the real recommendation, which depends on the processors and could be the current value
+            $callerRow.RecommendedMaxDop = 5
+
+            $results = $callerRow | Set-DbaMaxDop -AllDatabases -WhatIf
+            $WarnVar | Should -BeNullOrEmpty
+            $results.DatabaseMaxDop | Should -Be 5
+            $callerRow.DatabaseMaxDop | Should -Be 1
+            $callerDatabase.MaxDop | Should -Be 1
+        }
+
+        It "Leaves the configuration object of the caller alone with -WhatIf" {
+            $callerServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti2
+            $callerServer.Configuration.MaxDegreeOfParallelism.ConfigValue | Should -Be 2
+
+            $results = Set-DbaMaxDop -SqlInstance $callerServer -MaxDop 3 -WhatIf
+            $WarnVar | Should -BeNullOrEmpty
+            $results.CurrentInstanceMaxDop | Should -Be 3
+            $callerServer.Configuration.MaxDegreeOfParallelism.ConfigValue | Should -Be 2
+
+            $callerServer.Configuration.Alter()
+            (Get-StoredMaxDop)["Instance"] | Should -Be 2
+        }
+
         It "Sets the instance and no database with -AllDatabases:`$false" {
             $null = Set-DbaMaxDop @splatNewMaxDop -AllDatabases:$false
             $WarnVar | Should -BeNullOrEmpty
