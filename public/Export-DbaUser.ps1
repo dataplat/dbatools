@@ -67,6 +67,8 @@ function Export-DbaUser {
     .PARAMETER Template
         Replaces actual usernames and login names with placeholders {templateUser} and {templateLogin} in the generated script.
         Use this when creating reusable deployment scripts that can be parameterized for different environments or applications.
+        Only the names of the user and of its login are replaced. A role or a schema keeps its name, also when it has the name of the user or of the login.
+        The placeholders stand between brackets, as in [{templateUser}], or in string literals, as in N'{templateUser}'. When you fill them in, double a ] of the name between brackets and a ' of the name in string literals.
 
     .PARAMETER WhatIf
         Shows what would happen if the command were to run. No actions are actually performed.
@@ -317,7 +319,7 @@ function Export-DbaUser {
 
                     #setting database
                     if (((Test-Bound ScriptingOptionsObject) -and $ScriptingOptionsObject.IncludeDatabaseContext) -or - (Test-Bound ScriptingOptionsObject -Not)) {
-                        $useDatabase = "USE [" + $db.Name + "]"
+                        $useDatabase = "USE [" + $db.Name.Replace("]", "]]") + "]"
                     }
 
                     try {
@@ -396,13 +398,25 @@ function Export-DbaUser {
                             }
                             $permissionScript = $dbUserPermissionScript.ToString()
                             if ($Template) {
-                                $escapedUsername = [regex]::Escape($dbuser.Name)
-                                $permissionScript = $permissionScript -replace "\`[$escapedUsername\`]", '[{templateUser}]'
-                                $permissionScript = $permissionScript -replace "'$escapedUsername'", "'{templateUser}'"
+                                # Only where SMO writes the name of the user or of its login: a role or a schema can have the same name,
+                                # and the login can have the name of the user. SMO doubles a ] between brackets and a ' in a string literal.
+                                # With the Permissions scripting option SMO also writes the permissions on the user, one grantee each, as in
+                                # GRANT IMPERSONATE ON USER::[user] TO [grantee] AS [grantor]. After TO and AS the name is a database principal,
+                                # so it is the user: a role cannot have the name of a user. With ExtendedProperties SMO names the user in
+                                # fn_listextendedproperty and sp_addextendedproperty, and with IncludeHeaders in the header of the script.
+                                $userIdentifier = "[" + $dbuser.Name.Replace("]", "]]") + "]"
+                                $userLiteral = "N'" + $dbuser.Name.Replace("'", "''") + "'"
+                                foreach ($userPrefix in "CREATE USER ", "DROP USER ", "DROP USER IF EXISTS ", "ADD MEMBER ", "ON USER::", " TO ", " AS ", "Object:  User ") {
+                                    $permissionScript = $permissionScript.Replace($userPrefix + $userIdentifier, $userPrefix + "[{templateUser}]")
+                                }
+                                foreach ($userPrefix in "WHERE name = ", "@membername = ", "@name_in_db = ", "sp_revokedbaccess ", "N'USER',", "@level0type=N'USER',@level0name=") {
+                                    $permissionScript = $permissionScript.Replace($userPrefix + $userLiteral, $userPrefix + "N'{templateUser}'")
+                                }
                                 if ($dbuser.Login) {
-                                    $escapedLogin = [regex]::Escape($dbuser.Login)
-                                    $permissionScript = $permissionScript -replace "\`[$escapedLogin\`]", '[{templateLogin}]'
-                                    $permissionScript = $permissionScript -replace "'$escapedLogin'", "'{templateLogin}'"
+                                    $loginIdentifier = "[" + $dbuser.Login.Replace("]", "]]") + "]"
+                                    $loginLiteral = "N'" + $dbuser.Login.Replace("'", "''") + "'"
+                                    $permissionScript = $permissionScript.Replace("FOR LOGIN " + $loginIdentifier, "FOR LOGIN [{templateLogin}]")
+                                    $permissionScript = $permissionScript.Replace("@loginame = " + $loginLiteral, "@loginame = N'{templateLogin}'")
                                 }
 
                             }
@@ -424,7 +438,9 @@ function Export-DbaUser {
                                 $grantee = $databasePermission.Grantee
                             }
 
-                            $outsql += "$($grantDatabasePermission) $($databasePermission.PermissionType) TO [$grantee]$withGrant AS [$($databasePermission.Grantor)];"
+                            $granteeIdentifier = "[" + $grantee.Replace("]", "]]") + "]"
+                            $grantorIdentifier = "[" + ([string]$databasePermission.Grantor).Replace("]", "]]") + "]"
+                            $outsql += "$($grantDatabasePermission) $($databasePermission.PermissionType) TO $granteeIdentifier$withGrant AS $grantorIdentifier;"
                         }
 
                         #Database Object Permissions
@@ -502,72 +518,74 @@ function Export-DbaUser {
                         }
 
                         foreach ($objectPermission in $perms | Where-Object { @("sa", "dbo", "information_schema", "sys") -notcontains $_.Grantee -and $_.Grantee -notlike "##*" -and $_.Grantee -eq $dbuser.Name }) {
+                            $objectNameIdentifier = "[" + ([string]$objectPermission.ObjectName).Replace("]", "]]") + "]"
+                            $objectSchemaIdentifier = "[" + ([string]$objectPermission.ObjectSchema).Replace("]", "]]") + "]"
                             switch ($objectPermission.ObjectClass) {
                                 'ApplicationRole' {
-                                    $object = 'APPLICATION ROLE::[{0}]' -f $objectPermission.ObjectName
+                                    $object = "APPLICATION ROLE::$objectNameIdentifier"
                                 }
                                 'AsymmetricKey' {
-                                    $object = 'ASYMMETRIC KEY::[{0}]' -f $objectPermission.ObjectName
+                                    $object = "ASYMMETRIC KEY::$objectNameIdentifier"
                                 }
                                 'Certificate' {
-                                    $object = 'CERTIFICATE::[{0}]' -f $objectPermission.ObjectName
+                                    $object = "CERTIFICATE::$objectNameIdentifier"
                                 }
                                 'DatabaseRole' {
-                                    $object = 'ROLE::[{0}]' -f $objectPermission.ObjectName
+                                    $object = "ROLE::$objectNameIdentifier"
                                 }
                                 'FullTextCatalog' {
-                                    $object = 'FULLTEXT CATALOG::[{0}]' -f $objectPermission.ObjectName
+                                    $object = "FULLTEXT CATALOG::$objectNameIdentifier"
                                 }
                                 'FullTextStopList' {
-                                    $object = 'FULLTEXT STOPLIST::[{0}]' -f $objectPermission.ObjectName
+                                    $object = "FULLTEXT STOPLIST::$objectNameIdentifier"
                                 }
                                 'MessageType' {
-                                    $object = 'Message Type::[{0}]' -f $objectPermission.ObjectName
+                                    $object = "Message Type::$objectNameIdentifier"
                                 }
                                 'ObjectOrColumn' {
                                     if ($scriptVersion -ne "Version80") {
-                                        $object = 'OBJECT::[{0}].[{1}]' -f $objectPermission.ObjectSchema, $objectPermission.ObjectName
+                                        $object = "OBJECT::$objectSchemaIdentifier.$objectNameIdentifier"
                                         if ($null -ne $objectPermission.ColumnName) {
-                                            $object += '([{0}])' -f $objectPermission.ColumnName
+                                            $object += "([" + $objectPermission.ColumnName.Replace("]", "]]") + "])"
                                         }
                                     }
                                     #At SQL Server 2000 OBJECT did not exists
                                     else {
-                                        $object = '[{0}].[{1}]' -f $objectPermission.ObjectSchema, $objectPermission.ObjectName
+                                        $object = "$objectSchemaIdentifier.$objectNameIdentifier"
                                     }
                                 }
                                 'RemoteServiceBinding' {
-                                    $object = 'REMOTE SERVICE BINDING::[{0}]' -f $objectPermission.ObjectName
+                                    $object = "REMOTE SERVICE BINDING::$objectNameIdentifier"
                                 }
                                 'Schema' {
-                                    $object = 'SCHEMA::[{0}]' -f $objectPermission.ObjectName
+                                    $object = "SCHEMA::$objectNameIdentifier"
                                 }
                                 'SearchPropertyList' {
-                                    $object = 'SEARCH PROPERTY LIST::[{0}]' -f $objectPermission.ObjectName
+                                    $object = "SEARCH PROPERTY LIST::$objectNameIdentifier"
                                 }
                                 'Service' {
-                                    $object = 'SERVICE::[{0}]' -f $objectPermission.ObjectName
+                                    $object = "SERVICE::$objectNameIdentifier"
                                 }
                                 'ServiceContract' {
-                                    $object = 'CONTRACT::[{0}]' -f $objectPermission.ObjectName
+                                    $object = "CONTRACT::$objectNameIdentifier"
                                 }
                                 'ServiceRoute' {
-                                    $object = 'ROUTE::[{0}]' -f $objectPermission.ObjectName
+                                    $object = "ROUTE::$objectNameIdentifier"
                                 }
                                 'SqlAssembly' {
-                                    $object = 'ASSEMBLY::[{0}]' -f $objectPermission.ObjectName
+                                    $object = "ASSEMBLY::$objectNameIdentifier"
                                 }
                                 'SymmetricKey' {
-                                    $object = 'SYMMETRIC KEY::[{0}]' -f $objectPermission.ObjectName
+                                    $object = "SYMMETRIC KEY::$objectNameIdentifier"
                                 }
                                 'User' {
-                                    $object = 'USER::[{0}]' -f $objectPermission.ObjectName
+                                    $object = "USER::$objectNameIdentifier"
                                 }
                                 'UserDefinedType' {
-                                    $object = 'TYPE::[{0}].[{1}]' -f $objectPermission.ObjectSchema, $objectPermission.ObjectName
+                                    $object = "TYPE::$objectSchemaIdentifier.$objectNameIdentifier"
                                 }
                                 'XmlNamespace' {
-                                    $object = 'XML SCHEMA COLLECTION::[{0}]' -f $objectPermission.ObjectName
+                                    $object = "XML SCHEMA COLLECTION::$objectSchemaIdentifier.$objectNameIdentifier"
                                 }
                             }
 
@@ -584,7 +602,9 @@ function Export-DbaUser {
                                 $grantee = $objectPermission.Grantee
                             }
 
-                            $outsql += "$grantObjectPermission $($objectPermission.PermissionType) ON $object TO [$grantee]$withGrant AS [$($objectPermission.Grantor)];"
+                            $granteeIdentifier = "[" + $grantee.Replace("]", "]]") + "]"
+                            $grantorIdentifier = "[" + ([string]$objectPermission.Grantor).Replace("]", "]]") + "]"
+                            $outsql += "$grantObjectPermission $($objectPermission.PermissionType) ON $object TO $granteeIdentifier$withGrant AS $grantorIdentifier;"
                         }
 
                         #Schema Ownership
@@ -604,7 +624,7 @@ function Export-DbaUser {
                             } else {
                                 $ownerName = $schema.Owner
                             }
-                            $outsql += "ALTER AUTHORIZATION ON SCHEMA::[{0}] TO [{1}];" -f $schema.Name, $ownerName
+                            $outsql += "ALTER AUTHORIZATION ON SCHEMA::[{0}] TO [{1}];" -f $schema.Name.Replace("]", "]]"), $ownerName.Replace("]", "]]")
                         }
 
                     } catch {

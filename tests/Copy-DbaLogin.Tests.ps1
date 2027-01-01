@@ -248,6 +248,73 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "Object level permissions of a user whose name has an apostrophe and a closing bracket" {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The login has the same SID on both instances and a user of its name in a database on each, but the user on
+            # the destination lacks the SELECT permission. -ObjectLevel fills the template of Export-DbaUser in with the
+            # name of that user, which has to be quoted both between brackets and in the string literals of the template.
+            $objectLevelRandom = Get-Random
+            $objectLevelLogin = "dbatoolsci_objectlevel'x]$objectLevelRandom"
+            $objectLevelDb = "dbatoolsci_objectlevel_$objectLevelRandom"
+            $objectLevelIdentifier = "[" + $objectLevelLogin.Replace("]", "]]") + "]"
+
+            $splatSourceLogin = @{
+                SqlInstance  = $TestConfig.InstanceCopy1
+                Query        = "CREATE LOGIN $objectLevelIdentifier WITH PASSWORD = N'dbatools.IO.Source1', CHECK_POLICY = OFF; SELECT CONVERT(VARCHAR(100), SUSER_SID(@loginName), 1) AS Sid;"
+                SqlParameter = @{ loginName = $objectLevelLogin }
+            }
+            $objectLevelSid = (Invoke-DbaQuery @splatSourceLogin).Sid
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query "CREATE LOGIN $objectLevelIdentifier WITH PASSWORD = N'dbatools.IO.Dest1', SID = $objectLevelSid, CHECK_POLICY = OFF;"
+
+            foreach ($instance in $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2) {
+                $null = Invoke-DbaQuery -SqlInstance $instance -Query "CREATE DATABASE [$objectLevelDb];"
+                $null = Invoke-DbaQuery -SqlInstance $instance -Database $objectLevelDb -Query "CREATE TABLE dbo.dbatoolsci_objectlevel (C1 INT); CREATE USER $objectLevelIdentifier FOR LOGIN $objectLevelIdentifier;"
+            }
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Database $objectLevelDb -Query "GRANT SELECT ON OBJECT::dbo.dbatoolsci_objectlevel TO $objectLevelIdentifier;"
+
+            $splatObjectLevel = @{
+                Source         = $TestConfig.InstanceCopy1
+                Destination    = $TestConfig.InstanceCopy2
+                Login          = $objectLevelLogin
+                ObjectLevel    = $true
+                UpdateExisting = $true
+            }
+
+            # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Database $objectLevelDb
+            $objectLevelCleanupQuery = "DECLARE @dropLogin NVARCHAR(MAX) = N'DROP LOGIN ' + QUOTENAME(@loginName); IF SUSER_ID(@loginName) IS NOT NULL EXEC (@dropLogin);"
+            foreach ($instance in $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2) {
+                $null = Invoke-DbaQuery -SqlInstance $instance -Query $objectLevelCleanupQuery -SqlParameter @{ loginName = $objectLevelLogin }
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "grants the object permission of the source user to the user on the destination" {
+            $result = Copy-DbaLogin @splatObjectLevel
+
+            $WarnVar | Should -BeNullOrEmpty
+            $result.Status | Should -Be "Successful"
+            $splatGrantCheck = @{
+                SqlInstance  = $TestConfig.InstanceCopy2
+                Database     = $objectLevelDb
+                Query        = "SELECT COUNT(*) AS SelectCount FROM sys.database_permissions WHERE grantee_principal_id = DATABASE_PRINCIPAL_ID(@userName) AND class = 1 AND permission_name = 'SELECT' AND state = 'G' AND major_id = OBJECT_ID(N'dbo.dbatoolsci_objectlevel')"
+                SqlParameter = @{ userName = $objectLevelLogin }
+            }
+            (Invoke-DbaQuery @splatGrantCheck).SelectCount | Should -Be 1
+        }
+    }
+
     Context "Linux SQL Server protection for BUILTIN\Administrators" -Skip:(-not $TestConfig.instanceLinux) {
         It "Should skip BUILTIN\Administrators on Linux source with -Force" {
             $splatCopy = @{
