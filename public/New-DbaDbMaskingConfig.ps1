@@ -343,13 +343,6 @@ function New-DbaDbMaskingConfig {
             "Address/StreetAddress" = 30
             "Internet/Url"          = 24
         }
-        # These write as many characters as MaxValue allows, which is 2147483647 for a text column. That takes more
-        # memory than there is, and the column is left unmasked.
-        $unboundedTextGenerators = @(
-            "Finance/Account",
-            "Internet/Password",
-            "Lorem/Letter"
-        )
         # Only the Date generators and a date of birth can be written to these data types
         $dateDataTypes = @(
             "date",
@@ -666,7 +659,9 @@ function New-DbaDbMaskingConfig {
                             $isCompatible = $result.MaskingType -eq "Random" -and $result.MaskingSubType -in "Guid", "Uuid"
                         } elseif ($columnType -in $dateDataTypes) {
                             $isCompatible = $result.MaskingType -eq "Date" -or "$($result.MaskingType)/$($result.MaskingSubType)" -eq "Person/DateOfBirth"
-                        } elseif ($columnType -eq "text" -and "$($result.MaskingType)/$($result.MaskingSubType)" -in $unboundedTextGenerators) {
+                        } elseif ($columnType -eq "text" -and "$($result.MaskingType)/$($result.MaskingSubType)" -eq "Finance/Account") {
+                            # An account number gets as many digits as MaxValue allows, which is 2147483647 for a text column. That takes
+                            # more memory than there is, and the column is left unmasked.
                             Write-Message -Level Verbose -Message "Column [$($columnobject.Name)] matches $($result."PII-Name") ($($result.MaskingType)/$($result.MaskingSubType)), which writes as many characters as the column takes. Using Random/KeepFormat instead, which keeps the length and the format of every value."
                             $result.MaskingType = "Random"
                             $result.MaskingSubType = "KeepFormat"

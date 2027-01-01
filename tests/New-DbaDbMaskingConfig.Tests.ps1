@@ -92,10 +92,8 @@ Describe $CommandName -Tag UnitTests {
                     @{ ColumnName = "TelNoSince"; DataTypeName = "datetime2"; MaximumLength = 8; ExpectedType = "Date"; ExpectedSubType = "Past" }
                     @{ ColumnName = "BirthDate"; DataTypeName = "date"; MaximumLength = 3; ExpectedType = "Person"; ExpectedSubType = "DateOfBirth" }
                     @{ ColumnName = "BirthDate"; DataTypeName = "smalldatetime"; MaximumLength = 4; ExpectedType = "Person"; ExpectedSubType = "DateOfBirth" }
-                    # These generators write as many characters as the column takes, which are too many for a text column
+                    # An account number gets as many digits as the column takes, which are too many for a text column
                     @{ ColumnName = "AccountNumber"; DataTypeName = "text"; MaximumLength = 16; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
-                    @{ ColumnName = "Password"; DataTypeName = "text"; MaximumLength = 16; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
-                    @{ ColumnName = "Resume"; DataTypeName = "text"; MaximumLength = 16; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
                     @{ ColumnName = "AccountNumber"; DataTypeName = "varchar"; MaximumLength = 5; ExpectedType = "Finance"; ExpectedSubType = "Account" }
                     @{ ColumnName = "StreetNo"; DataTypeName = "text"; MaximumLength = 16; ExpectedType = "Address"; ExpectedSubType = "StreetAddress" }
                     # No length is known for the values of the other generators, so their recommendation stays
