@@ -184,6 +184,24 @@ Describe $CommandName -Tag IntegrationTests {
         } catch { <#nbd #> }
         $null = New-DbaDbCertificate $server1 -Name $certificateName -Password $null
 
+        # Straight from the server, because the logins of a server object are cached and another connection changes them.
+        $getSid = {
+            param($Name)
+            $server1.Query("SELECT CONVERT(varchar(200), sid, 1) AS sid FROM sys.server_principals WHERE name = '$Name'").sid
+        }
+        $removeLogin = {
+            param($Server, $Name)
+            $Server.Logins.Refresh()
+            $loginToRemove = $Server.Logins[$Name]
+            if ($loginToRemove) {
+                # A login with a credential cannot be dropped.
+                foreach ($credentialName in $loginToRemove.EnumCredentials()) {
+                    $loginToRemove.DropCredential($credentialName)
+                }
+                $loginToRemove.Drop()
+            }
+        }
+
         # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
         $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
     }
@@ -393,6 +411,192 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "Names with brackets" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $bracketSuffix = Get-Random
+            $bracketLogin = "dbatoolsci_a]b[c$bracketSuffix"
+            $plainLogin = "dbatoolsci_abc$bracketSuffix"
+            $bracketDbName = "dbatoolsci_db]x$bracketSuffix"
+            $bracketCredential = "dbatoolsci_cred]x$bracketSuffix"
+
+            $null = New-DbaDatabase -SqlInstance $server1 -Name $bracketDbName
+            $null = $server1.Query("CREATE CREDENTIAL [$($bracketCredential.Replace("]", "]]"))] WITH IDENTITY = 'dbatoolsci'")
+            $null = New-DbaLogin -SqlInstance $server1 -Login $plainLogin -SecurePassword $securePassword
+            $plainSid = & $getSid $plainLogin
+
+            $splatBracket = @{
+                SqlInstance     = $server1
+                Login           = $bracketLogin
+                SecurePassword  = $securePassword
+                DefaultDatabase = $bracketDbName
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            foreach ($name in $bracketLogin, $plainLogin) {
+                & $removeLogin $server1 $name
+            }
+            $null = $server1.Query("DROP CREDENTIAL [$($bracketCredential.Replace("]", "]]"))]")
+            $null = Remove-DbaDatabase -SqlInstance $server1 -Database $bracketDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Creates the login with the name as given" {
+            $result = New-DbaLogin @splatBracket -MapToCredential $bracketCredential
+            $WarnVar | Should -BeNullOrEmpty
+            $result.Name | Should -Be $bracketLogin
+            $result.DefaultDatabase | Should -Be $bracketDbName
+            $result.EnumCredentials() | Should -Be $bracketCredential
+        }
+
+        It "Replaces only the login with that name with -Force" {
+            & $removeLogin $server1 $bracketLogin
+            $null = $server1.Query("CREATE LOGIN [$($bracketLogin.Replace("]", "]]"))] WITH PASSWORD = 'Str0ng!Passw0rd', CHECK_POLICY = OFF")
+            $server1.Logins.Refresh()
+            $sidBefore = & $getSid $bracketLogin
+            $sidBefore | Should -Not -BeNullOrEmpty
+
+            $result = New-DbaLogin @splatBracket -Force
+            $WarnVar | Should -BeNullOrEmpty
+            $result.Name | Should -Be $bracketLogin
+            $sidAfter = & $getSid $bracketLogin
+            $sidAfter | Should -Not -BeNullOrEmpty
+            $sidAfter | Should -Not -Be $sidBefore
+            & $getSid $plainLogin | Should -Be $plainSid
+        }
+
+        It "Names a missing default database in the warning" {
+            $splatMissingDb = @{
+                SqlInstance     = $server1
+                Login           = "dbatoolsci_nodb$bracketSuffix"
+                SecurePassword  = $securePassword
+                DefaultDatabase = "dbatoolsci_missing]x$bracketSuffix"
+                WarningAction   = "SilentlyContinue"
+            }
+            $result = New-DbaLogin @splatMissingDb
+            $result | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*The database 'dbatoolsci_missing]x$bracketSuffix' does not exist*"
+        }
+    }
+
+    Context "When -Force cannot create the new login" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $keptName = "dbatoolsci_kept$(Get-Random)"
+            $keptCallerName = "dbatoolsci_caller$(Get-Random)"
+            $null = New-DbaLogin -SqlInstance $server1 -Login $keptName -SecurePassword $securePassword
+            $keptSid = & $getSid $keptName
+            $keptServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti1 -NonPooledConnection
+
+            $splatKept = @{
+                SqlInstance     = $keptServer
+                Login           = $keptName
+                SecurePassword  = $securePassword
+                DefaultDatabase = "dbatoolsci_missing$(Get-Random)"
+                Force           = $true
+                WarningAction   = "SilentlyContinue"
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = $keptServer | Disconnect-DbaInstance
+            foreach ($name in $keptName, $keptCallerName) {
+                & $removeLogin $server1 $name
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Keeps the existing login" {
+            $result = New-DbaLogin @splatKept
+            $result | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*does not exist*"
+            $keptServer.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT") | Should -Be 0
+            & $getSid $keptName | Should -Be $keptSid
+        }
+
+        It "Keeps the existing login with -EnableException" {
+            { New-DbaLogin @splatKept -EnableException } | Should -Throw
+            $keptServer.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT") | Should -Be 0
+            & $getSid $keptName | Should -Be $keptSid
+        }
+
+        It "Keeps the transaction of the caller and the work in it" {
+            $keptServer.ConnectionContext.BeginTransaction()
+            $null = $keptServer.Query("CREATE LOGIN [$keptCallerName] WITH PASSWORD = 'Str0ng!Passw0rd', CHECK_POLICY = OFF")
+            $null = New-DbaLogin @splatKept
+            $tranCount = $keptServer.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT")
+            $keptServer.ConnectionContext.CommitTransaction()
+
+            $tranCount | Should -Be 1
+            & $getSid $keptName | Should -Be $keptSid
+            & $getSid $keptCallerName | Should -Not -BeNullOrEmpty
+        }
+
+        It "Replaces the login when nothing fails" {
+            $splatKept.DefaultDatabase = "tempdb"
+            $result = New-DbaLogin @splatKept
+            $WarnVar | Should -BeNullOrEmpty
+            $keptServer.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT") | Should -Be 0
+            $result.DefaultDatabase | Should -Be "tempdb"
+            $newSid = & $getSid $keptName
+            $newSid | Should -Not -BeNullOrEmpty
+            $newSid | Should -Not -Be $keptSid
+        }
+    }
+
+    Context "Copying several logins of which one has a credential" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $copySuffix = Get-Random
+            $copyCredential = "dbatoolsci_copycred$copySuffix"
+            # The one with the credential comes first.
+            $copyLogins = "dbatoolsci_copy1_$copySuffix", "dbatoolsci_copy2_$copySuffix"
+            foreach ($copyServer in $servers) {
+                $null = $copyServer.Query("CREATE CREDENTIAL [$copyCredential] WITH IDENTITY = 'dbatoolsci'")
+            }
+            $null = New-DbaLogin -SqlInstance $server1 -Login $copyLogins[0] -SecurePassword $securePassword -MapToCredential $copyCredential
+            $null = New-DbaLogin -SqlInstance $server1 -Login $copyLogins[1] -SecurePassword $securePassword
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            foreach ($copyServer in $servers) {
+                foreach ($name in $copyLogins) {
+                    & $removeLogin $copyServer $name
+                }
+                $null = $copyServer.Query("DROP CREDENTIAL [$copyCredential]")
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Gives the credential only to the login that has it" {
+            $sourceLogins = foreach ($name in $copyLogins) { Get-DbaLogin -SqlInstance $server1 -Login $name }
+            $result = New-DbaLogin -SqlInstance $server2 -InputObject $sourceLogins
+            $WarnVar | Should -BeNullOrEmpty
+            $result.Name | Should -Be $copyLogins
+            $result[0].EnumCredentials() | Should -Be $copyCredential
+            $result[1].EnumCredentials() | Should -BeNullOrEmpty
+        }
+    }
+
     Context "On Azure SQL Database" {
         BeforeDiscovery {
             # Azure SQL Database takes no hashed password, so the command sends the password itself there. No CI
@@ -470,6 +674,31 @@ Describe $CommandName -Tag IntegrationTests {
                 $WarnVar | Should -BeLike "*does not accept a hashed password*"
             } finally {
                 $null = $azureMaster.Query("IF EXISTS (SELECT 1 FROM sys.sql_logins WHERE name = '$keptLogin') DROP LOGIN [$keptLogin]")
+            }
+        }
+
+        It "keeps an existing login when -Force cannot create the new one" -Skip:(-not $hasAzureSqlDb) {
+            $failedLogin = "dbatoolsci_failed$(Get-Random)"
+            $null = $azureMaster.Query("CREATE LOGIN [$failedLogin] WITH PASSWORD = 'Str0ng!Passw0rd'")
+            $azureMaster.Logins.Refresh()
+            try {
+                $sidQuery = "SELECT CONVERT(varchar(200), sid, 1) AS sid FROM sys.sql_logins WHERE name = '$failedLogin'"
+                $failedSid = $azureMaster.Query($sidQuery).sid
+                $splatWeak = @{
+                    SqlInstance    = $azureMaster
+                    Login          = $failedLogin
+                    SecurePassword = ConvertTo-SecureString -String "a" -AsPlainText -Force
+                    Force          = $true
+                    WarningAction  = "SilentlyContinue"
+                }
+                $result = New-DbaLogin @splatWeak
+
+                $result | Should -BeNullOrEmpty
+                $WarnVar | Should -Not -BeNullOrEmpty
+                $failedSid | Should -Not -BeNullOrEmpty
+                $azureMaster.Query($sidQuery).sid | Should -Be $failedSid
+            } finally {
+                $null = $azureMaster.Query("IF EXISTS (SELECT 1 FROM sys.sql_logins WHERE name = '$failedLogin') DROP LOGIN [$failedLogin]")
             }
         }
 
