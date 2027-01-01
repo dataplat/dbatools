@@ -242,7 +242,7 @@ function Invoke-DbaDbDataMasking {
                 $max = 10
             }
 
-            if ((-not $MaskColumn.MinValue -or -not $MaskColumn.MaxValue) -and ($MaskColumn.ColumnType -match "date")) {
+            if ((-not $MaskColumn.MinValue -or -not $MaskColumn.MaxValue) -and ($MaskColumn.ColumnType -match "date|time")) {
                 if (-not $MaskColumn.MinValue) {
                     $min = (Get-Date).AddDays(-365)
                 }
@@ -418,7 +418,7 @@ SELECT NewValue, MappingId FROM [$pendingTableName] WHERE $predicate;
             'float',
             'int',
             'money',
-            'nchar', 'ntext', 'nvarchar',
+            'nchar', 'ntext', 'numeric', 'nvarchar',
             'smalldatetime', 'smallint',
             'text', 'time', 'tinyint',
             'uniqueidentifier', 'userdefineddatatype',

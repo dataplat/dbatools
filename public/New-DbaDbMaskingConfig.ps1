@@ -334,15 +334,44 @@ function New-DbaDbMaskingConfig {
         # fr_CA has phone numbers of 23 characters. A date of birth is written as the session writes a date and a
         # time, which is 12/31/1999 12:59:59 PM in en-US.
         $maximumGeneratedLength = @{
-            "Person/Gender"         = 6
-            "Person/DateOfBirth"    = 22
-            "Phone/PhoneNumber"     = 21
-            "Address/Zipcode"       = 10
+            "Person/Gender"            = 6
+            "Person/DateOfBirth"       = 22
+            "Phone/PhoneNumber"        = 21
+            "Address/Zipcode"          = 10
             # The three longest are Alexandrine, 12345 Runolfsdottir Throughway and https://christopher.info
-            "Name/FirstName"        = 11
-            "Address/StreetAddress" = 30
-            "Internet/Url"          = 24
+            "Name/FirstName"           = 11
+            "Address/StreetAddress"    = 30
+            "Internet/Url"             = 24
+            # The longest first name and the longest last name, Runolfsdottir with 13 characters, with what comes between
+            # and after them: North Christopherborough, three last names as in "A, B and C", first.last99@hotmail.com
+            "Name/LastName"            = 13
+            "Name/FullName"            = 25
+            "Address/City"             = 24
+            "Company/CompanyName"      = 46
+            "Internet/Email"           = 39
+            "Internet/Username"        = 27
+            # British Indian Ocean Territory (Chagos Archipelago), South Carolina and Buckinghamshire
+            "Address/Country"          = 51
+            "Address/State"            = 14
+            "Address/County"           = 15
+            # A number between the length bounds of the column with four decimals, such as 4310.2203
+            "Address/Latitude"         = 9
+            "Finance/CreditcardNumber" = 24
+            "Finance/CreditcardCvv"    = 3
+            "Finance/Iban"             = 31
+            "Finance/BitcoinAddress"   = 35
+            "Internet/Ip"              = 15
+            "Internet/Ipv6"            = 39
+            "Person/Phone"             = 21
         }
+        # These write as many characters as MaxValue allows, which is 2147483647 for a text column. An account number of
+        # that length takes more memory than there is, and a password or a resume ends the PowerShell process with a
+        # stack overflow.
+        $lengthDrivenGenerators = @(
+            "Finance/Account",
+            "Internet/Password",
+            "Lorem/Letter"
+        )
         # Only the Date generators and a date of birth can be written to these data types
         $dateDataTypes = @(
             "date",
@@ -480,9 +509,23 @@ function New-DbaDbMaskingConfig {
                         "date" { $maxValue = $null }
                         "datetime" { $maxValue = $null }
                         "datetime2" { $maxValue = $null }
-                        "decimal" {
+                        { $_ -in "decimal", "numeric" } {
                             $minValue = 1.1
                             $maxValue = $null
+                            # Without a MaxValue the masking generates numbers up to 10, which a column with less than two
+                            # digits before the decimal point does not take: a decimal(3,2) ends at 9.99, a decimal(3,3) at 0.999
+                            $decimalScale = $columnobject.DataType.NumericScale
+                            $integerDigits = $columnobject.DataType.NumericPrecision - $decimalScale
+                            if ($integerDigits -lt 2) {
+                                # 15 decimals are what a number in the JSON file keeps in every version of PowerShell
+                                $decimals = "9" * [math]::Min($decimalScale, 15)
+                                if ($integerDigits -eq 1) {
+                                    $maxValue = [decimal]"9.$decimals"
+                                } else {
+                                    $minValue = 0
+                                    $maxValue = [decimal]"0.$decimals"
+                                }
+                            }
                         }
                         "float" {
                             $minValue = 1.1
@@ -536,7 +579,10 @@ function New-DbaDbMaskingConfig {
                     } else {
 
                         if ($columnobject.InPrimaryKey -and $columnobject.DataType.SqlDataType.ToString().ToLowerInvariant() -notmatch 'date') {
-                            $minValue = 2
+                            # A column such as decimal(3,3) or char(1) takes no value between 2 and its MaxValue
+                            if ($null -eq $maxValue -or $maxValue -ge 2) {
+                                $minValue = 2
+                            }
                         }
 
                         if ($columnobject.DataType.Name -eq "geography") {
@@ -659,9 +705,12 @@ function New-DbaDbMaskingConfig {
                             $isCompatible = $result.MaskingType -eq "Random" -and $result.MaskingSubType -in "Guid", "Uuid"
                         } elseif ($columnType -in $dateDataTypes) {
                             $isCompatible = $result.MaskingType -eq "Date" -or "$($result.MaskingType)/$($result.MaskingSubType)" -eq "Person/DateOfBirth"
-                        } elseif ($columnType -eq "text" -and "$($result.MaskingType)/$($result.MaskingSubType)" -eq "Finance/Account") {
-                            # An account number gets as many digits as MaxValue allows, which is 2147483647 for a text column. That takes
-                            # more memory than there is, and the column is left unmasked.
+                        } elseif ($columnType -in $keepFormatTextDataTypes -and "$($result.MaskingType)/$($result.MaskingSubType)" -eq "Commerce/Categories") {
+                            # This generator takes MaxValue as the number of categories and returns a list, which no column takes
+                            Write-Message -Level Verbose -Message "Column [$($columnobject.Name)] matches $($result."PII-Name") ($($result.MaskingType)/$($result.MaskingSubType)), which generates a list instead of a text. Using Random/KeepFormat instead, which keeps the length and the format of every value."
+                            $result.MaskingType = "Random"
+                            $result.MaskingSubType = "KeepFormat"
+                        } elseif ($columnType -eq "text" -and "$($result.MaskingType)/$($result.MaskingSubType)" -in $lengthDrivenGenerators) {
                             Write-Message -Level Verbose -Message "Column [$($columnobject.Name)] matches $($result."PII-Name") ($($result.MaskingType)/$($result.MaskingSubType)), which writes as many characters as the column takes. Using Random/KeepFormat instead, which keeps the length and the format of every value."
                             $result.MaskingType = "Random"
                             $result.MaskingSubType = "KeepFormat"
@@ -735,7 +784,10 @@ function New-DbaDbMaskingConfig {
                                 $subType = "Price"
                             }
                             "smallint" { $subType = "Number" }
-                            "smalldatetime" { $subType = "Date" }
+                            "smalldatetime" {
+                                $type = "Date"
+                                $subType = "Past"
+                            }
                             "text" { $subType = "String" }
                             "time" {
                                 $type = "Date"
