@@ -141,6 +141,29 @@ Describe $CommandName -Tag IntegrationTests {
             $results | Should -BeNullOrEmpty
             ($WarnVar -join " ") | Should -BeLike "*-ExcludeSpid names no session*"
         }
+
+        It "kills no session passed through the pipeline for -ExcludeSpid <CaseName> and warns once" -ForEach $emptyExcludeCases {
+            $pipedClientName = "dbatoolsci_emptyexclude_$(Get-Random)"
+            $firstServer = Connect-DbaInstance @splatProtectedSession -ClientName $pipedClientName
+            $secondServer = Connect-DbaInstance @splatProtectedSession -ClientName $pipedClientName
+            try {
+                $pipedSessions = @(Get-DbaProcess -SqlInstance $TestConfig.InstanceSingle -Program $pipedClientName)
+                $pipedSessions | Should -HaveCount 2
+                # Without -WhatIf, because the sessions are those of this test, and a session that is gone shows a kill
+                $splatEmptyPiped = @{
+                    ExcludeSpid     = $ExcludeValue
+                    WarningVariable = "emptyPipedWarn"
+                    WarningAction   = "SilentlyContinue"
+                }
+                $results = $pipedSessions | Stop-DbaProcess @splatEmptyPiped
+                $results | Should -BeNullOrEmpty
+                @($emptyPipedWarn) | Should -HaveCount 1
+                "$emptyPipedWarn" | Should -BeLike "*-ExcludeSpid names no session*passed through the pipeline*"
+                @(Get-DbaProcess -SqlInstance $TestConfig.InstanceSingle -Program $pipedClientName) | Should -HaveCount 2
+            } finally {
+                $null = $firstServer, $secondServer | Disconnect-DbaInstance -WarningAction SilentlyContinue
+            }
+        }
     }
 
     Context "When sessions are passed through the pipeline together with a filter that selects sessions" {
