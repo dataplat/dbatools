@@ -109,4 +109,44 @@ Describe $CommandName -Tag IntegrationTests {
             $results.Name | Should -Be @("adalsql.msi", "localhost.crt", "localhost.pfx")
         }
     }
+
+    Context "When the column names contain a closing bracket" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $specialTable = "dbatoolsci_special_$(Get-Random)"
+            $specialPath = "$exportPath\special"
+            $null = New-Item -Path $specialPath -ItemType Directory
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "CREATE TABLE dbo.$specialTable ([file]]name] nvarchar(255), [file]]data] varbinary(max)); INSERT INTO dbo.$specialTable VALUES (N'special.txt', 0x414243)"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Query "DROP TABLE dbo.$specialTable"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Exports the file" {
+            $results = Export-DbaBinaryFile -SqlInstance $TestConfig.InstanceSingle -Database tempdb -Table $specialTable -Path $specialPath
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Name | Should -Be "special.txt"
+            Get-Content -Path "$specialPath\special.txt" | Should -Be "ABC"
+        }
+
+        It "Reports the error of the query when it fails" {
+            $splatUnknownColumn = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = "tempdb"
+                Table           = $specialTable
+                Path            = $specialPath
+                FileNameColumn  = "dbatoolsci_unknown"
+                EnableException = $true
+            }
+            { Export-DbaBinaryFile @splatUnknownColumn } | Should -Throw "*dbatoolsci_unknown*"
+        }
+    }
 }
