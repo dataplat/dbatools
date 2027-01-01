@@ -797,7 +797,18 @@ function Connect-DbaInstance {
                         }
                         Write-Message -Level Debug -Message "ConnectionContext.CurrentDatabase was [$inputObjectCurrentDatabase]"
                     }
-                    if ($inputObjectCurrentDatabase -ne $Database) {
+                    # On a case sensitive server appdb and AppDb are two databases, and -ne took them for one: a
+                    # server object of the caller on appdb was returned unchanged for -Database AppDb. The comparer
+                    # of the server compares the names as the server does, and on any other server a name in
+                    # another case still finds the connection of the caller. Without that comparer only the same
+                    # spelling is surely the same database, and a copy on the database asked for is right anyway.
+                    try {
+                        $databaseNameComparer = $inputObject.GetStringComparer()
+                    } catch {
+                        Write-Message -Level Debug -Message "The server gave no string comparer, so the database names are compared exactly: $PSItem"
+                        $databaseNameComparer = [System.StringComparer]::Ordinal
+                    }
+                    if ($databaseNameComparer.Compare($inputObjectCurrentDatabase, $Database) -ne 0) {
                         Write-Message -Level Verbose -Message "Database [$Database] provided. Does not match ConnectionContext.CurrentDatabase [$inputObjectCurrentDatabase], copying ConnectionContext and setting the CurrentDatabase"
                         $copyContext = $true
                         if ($inputObject.ConnectionContext.ConnectAsUserName -ne '') {
@@ -998,6 +1009,28 @@ function Connect-DbaInstance {
                             }
                             $connContext.ConnectionString = $connectionStringBuilder.ConnectionString
                         }
+                        $sourceSspiContextProvider = $inputObject.ConnectionContext.SqlConnectionObject.SspiContextProvider
+                        if ($sourceSspiContextProvider) {
+                            # On PowerShell 7 an explicit Windows credential lives in the SSPI context provider of the
+                            # SqlConnection, not in the connection string and not in the ConnectAsUser properties. Copy()
+                            # does not set the provider on the copy. The copy kept it only through the connection pool:
+                            # the clone shares the pool group of the source, and the key of that group holds the provider.
+                            # A changed connection string - another database, pooling, the dedicated admin connection, an
+                            # application intent - gives the copy a pool without the provider, so the copy logged in as the
+                            # process: under SYSTEM as the computer account, which failed, or as another identity than the
+                            # one that was asked for (#10860). So the copy gets the provider of the source, which, like an
+                            # access token, stays on the SqlConnection whatever its connection string. It can only be set
+                            # on a closed connection. Set on every copy, it also reaches a copy that is made of this copy.
+                            if (-not $connContext.SqlConnectionObject.SspiContextProvider) {
+                                if ($connContext.SqlConnectionObject.State -ne "Closed") {
+                                    $connContext.Disconnect()
+                                }
+                                $connContext.SqlConnectionObject.SspiContextProvider = $sourceSspiContextProvider
+                            }
+                            # Like the server it is copied from, the copy is kept out of the connection cache and of the
+                            # tab completion copies.
+                            $usesCredentialSspiProvider = $true
+                        }
                         if ($databaseNeedsSwitch) {
                             # No new connection can be built, but this engine takes a USE, so the database is
                             # switched on the connection the copy already holds. That keeps every part of the
@@ -1011,7 +1044,7 @@ function Connect-DbaInstance {
                         }
                         $server = New-Object -TypeName Microsoft.SqlServer.Management.Smo.Server -ArgumentList $connContext
                         $connContextTransferred = $true
-                        if ($Database -and $server.ConnectionContext.CurrentDatabase -ne $Database) {
+                        if ($Database -and $databaseNameComparer.Compare($server.ConnectionContext.CurrentDatabase, $Database) -ne 0) {
                             Write-Message -Level Warning -Message "Changing connection context to database $Database was not successful. Current database is $($server.ConnectionContext.CurrentDatabase). Please open an issue on https://github.com/dataplat/dbatools/issues."
                         }
                     } finally {
@@ -1028,6 +1061,11 @@ function Connect-DbaInstance {
                     }
                 } else {
                     $server = $inputObject
+                    if ($server.ConnectionContext.SqlConnectionObject.SspiContextProvider) {
+                        # A server with the provider is kept out of the connection cache, also when it is used again. A
+                        # non-pooled one is appended there, so every query on a piped database added it once more.
+                        $usesCredentialSspiProvider = $true
+                    }
                 }
             } elseif ($inputObjectType -eq 'SqlConnection') {
                 $server = New-Object -TypeName Microsoft.SqlServer.Management.Smo.Server -ArgumentList $inputObject
