@@ -486,66 +486,52 @@ function Copy-DbaLogin {
                     if (-not $currentLoginIsDirect) {
                         Write-Message -Level Verbose -Message "Current login '$currentLogin' is not a direct login on $destinstance"
 
-                        # Check if this is a high-privilege group
-                        # Note: $groupLogin is guaranteed to exist here because we're inside the block
-                        # that checks: if ($null -ne $destServer.Logins.Item($newUserName) -and $force)
-                        $groupLogin = $destServer.Logins.Item($newUserName)
-                        $isHighPrivilege = $false
+                        # sys.login_token holds every Windows group of this connection, also the ones it is only a nested
+                        # member of. The rights that matter here can come from a role of the group as well.
+                        $groupCheckQuery = @"
+WITH grantees AS (
+    SELECT principal_id, name
+    FROM sys.server_principals
+    WHERE principal_id = SUSER_ID(N'$($destServer.Logins.Item($newUserName).Name.Replace("'", "''"))')
+    UNION ALL
+    SELECT roles.principal_id, roles.name
+    FROM grantees
+    JOIN sys.server_role_members members ON members.member_principal_id = grantees.principal_id
+    JOIN sys.server_principals roles ON roles.principal_id = members.role_principal_id
+)
+SELECT
+    CASE WHEN EXISTS (
+        SELECT 1 FROM sys.login_token token JOIN grantees ON grantees.principal_id = token.principal_id
+        WHERE token.type = 'WINDOWS GROUP' AND token.usage = 'GRANT OR DENY'
+    ) THEN 1 ELSE 0 END AS IsMember,
+    CASE WHEN EXISTS (
+        SELECT 1 FROM grantees WHERE name IN ('sysadmin', 'securityadmin', '##MS_LoginManager##')
+    ) OR EXISTS (
+        SELECT 1 FROM sys.server_permissions permissions JOIN grantees ON grantees.principal_id = permissions.grantee_principal_id
+        WHERE permissions.permission_name IN ('ALTER ANY LOGIN', 'CONTROL SERVER') AND permissions.state IN ('G', 'W')
+    ) THEN 1 ELSE 0 END AS IsHighPrivilege
+"@
+                        try {
+                            $groupCheck = $destServer.Query($groupCheckQuery)
 
-                        # Check for sysadmin or securityadmin roles
-                        if ($groupLogin.IsMember("sysadmin") -or $groupLogin.IsMember("securityadmin")) {
-                            $isHighPrivilege = $true
-                        }
-
-                        # Check for ALTER ANY LOGIN permission
-                        if (-not $isHighPrivilege) {
-                            try {
-                                $splatPermissions = @{
-                                    SqlInstance = $destServer
-                                    Login       = $newUserName
-                                }
-                                $permissions = Get-DbaPermission @splatPermissions | Where-Object { $_.Permission -eq "ALTER ANY LOGIN" -and $_.State -eq "GRANT" }
-                                if ($permissions) {
-                                    $isHighPrivilege = $true
-                                }
-                            } catch {
-                                Write-Message -Level Verbose -Message "Could not check ALTER ANY LOGIN permission for $newUserName"
-                            }
-                        }
-
-                        # If this is a high-privilege group, check if current user is a member
-                        if ($isHighPrivilege) {
-                            Write-Message -Level Verbose -Message "Group '$newUserName' has high privileges - checking membership"
-                            try {
-                                $memberCheckQuery = "EXEC xp_logininfo @acctname, @option = 'members'"
-                                $splatMemberCheck = @{
-                                    SqlInstance     = $destServer
-                                    Query           = $memberCheckQuery
-                                    SqlParameter    = @{ acctname = $newUserName }
-                                    EnableException = $true
-                                }
-                                $members = Invoke-DbaQuery @splatMemberCheck
-                                $memberNames = $members."account name"
-
-                                if ($currentLogin -in $memberNames) {
-                                    if ($Pscmdlet.ShouldProcess($destinstance, "Skipping $newUserName - potential lockout risk")) {
-                                        Write-Message -Level Warning -Message "Skipping $newUserName. You appear to access this server only through this Windows group. Dropping it with -Force or changing it with -UpdateExisting may lock you out. Either: 1) Add your individual login first, 2) Use -ExcludeLogin to skip this group, or 3) Ensure you have another way to access this server."
-                                        $copyLoginStatus.Status = "Skipped"
-                                        $copyLoginStatus.Notes = "Potential lockout risk - current user may depend on this group for access"
-                                        $copyLoginStatus | Select-DefaultView -Property DateTime, SourceServer, DestinationServer, Name, Type, Status, Notes -TypeName MigrationObject
-                                    }
-                                    return
-                                }
-                            } catch {
-                                # If we cannot enumerate members (permission issues), err on the side of caution
-                                if ($Pscmdlet.ShouldProcess($destinstance, "Skipping $newUserName - cannot verify group membership")) {
-                                    Write-Message -Level Warning -Message "Cannot enumerate members of $newUserName. If you are a member of this group, dropping or changing it may lock you out. Either: 1) Add your individual login first, 2) Use -ExcludeLogin to skip this group, or 3) Ensure you have another way to access this server."
+                            if ($groupCheck.IsMember -and $groupCheck.IsHighPrivilege) {
+                                if ($Pscmdlet.ShouldProcess($destinstance, "Skipping $newUserName - potential lockout risk")) {
+                                    Write-Message -Level Warning -Message "Skipping $newUserName. You appear to access this server only through this Windows group. Dropping it with -Force or changing it with -UpdateExisting may lock you out. Either: 1) Add your individual login first, 2) Use -ExcludeLogin to skip this group, or 3) Ensure you have another way to access this server."
                                     $copyLoginStatus.Status = "Skipped"
-                                    $copyLoginStatus.Notes = "Cannot verify group membership - potential lockout risk"
+                                    $copyLoginStatus.Notes = "Potential lockout risk - current user may depend on this group for access"
                                     $copyLoginStatus | Select-DefaultView -Property DateTime, SourceServer, DestinationServer, Name, Type, Status, Notes -TypeName MigrationObject
                                 }
                                 return
                             }
+                        } catch {
+                            # If we cannot check the group (permission issues), err on the side of caution
+                            if ($Pscmdlet.ShouldProcess($destinstance, "Skipping $newUserName - cannot verify group membership")) {
+                                Write-Message -Level Warning -Message "Cannot check whether you access this server through $newUserName. If you are a member of this group, dropping or changing it may lock you out. Either: 1) Add your individual login first, 2) Use -ExcludeLogin to skip this group, or 3) Ensure you have another way to access this server."
+                                $copyLoginStatus.Status = "Skipped"
+                                $copyLoginStatus.Notes = "Cannot verify group membership - potential lockout risk"
+                                $copyLoginStatus | Select-DefaultView -Property DateTime, SourceServer, DestinationServer, Name, Type, Status, Notes -TypeName MigrationObject
+                            }
+                            return
                         }
                     }
                 }
