@@ -70,6 +70,13 @@ Describe $CommandName -Tag UnitTests {
 
 
 Describe $CommandName -Tag IntegrationTests {
+    BeforeDiscovery {
+        # Certificates whose names differ only in case exist on a case sensitive instance only. No CI environment has such an
+        # instance, so InstanceCaseSensitive comes from a lab configuration. The value decides a Skip, so it has to exist at
+        # discovery time.
+        $hasCaseSensitive = -not [string]::IsNullOrWhiteSpace($TestConfig.InstanceCaseSensitive)
+    }
+
     BeforeAll {
         # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
         $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
@@ -179,6 +186,19 @@ Describe $CommandName -Tag IntegrationTests {
             Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $parallelTestDatabases.Name | Where-Object EncryptionEnabled | Should -BeNullOrEmpty
         }
 
+        It "should find the certificate of -EncryptorName in another case with -Parallel" {
+            $otherCaseName = "dbatoolsci_TdeCert_$(Get-Random)"
+            $otherCaseServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            $null = $otherCaseServer.Query("CREATE CERTIFICATE [$otherCaseName] ENCRYPTION BY PASSWORD = 'dbatools.IO1!' WITH SUBJECT = 'dbatoolsci'", "master")
+            try {
+                $otherCaseResults = Start-DbaDbEncryption @splatParallelEncryption -EncryptorName $otherCaseName.ToLower() -WhatIf
+                $WarnVar | Should -BeNullOrEmpty
+                $otherCaseResults | Should -BeNullOrEmpty
+            } finally {
+                $null = $otherCaseServer.Query("DROP CERTIFICATE [$otherCaseName]", "master")
+            }
+        }
+
         It "should change nothing with -Parallel and -WhatIf" {
             $whatIfResults = Start-DbaDbEncryption @splatParallelEncryption -WhatIf
             $WarnVar | Should -BeNullOrEmpty
@@ -242,6 +262,152 @@ Describe $CommandName -Tag IntegrationTests {
                 $result.EncryptionEnabled | Should -Be $true
             }
             $results.DatabaseName | Should -Contain $parallelTestDatabases[0].Name
+        }
+    }
+
+    Context "When the certificate differs only in case on a case sensitive instance" -Skip:(-not $hasCaseSensitive) {
+        BeforeDiscovery {
+            $encryptionModes = @(
+                @{
+                    ModeName    = "without -Parallel"
+                    UseParallel = $false
+                },
+                @{
+                    ModeName    = "with -Parallel"
+                    UseParallel = $true
+                }
+            )
+        }
+
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $caseServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCaseSensitive
+            $caseCertName = "dbatoolsci_TdeCert_$(Get-Random)"
+            $null = $caseServer.Query("CREATE CERTIFICATE [$caseCertName] ENCRYPTION BY PASSWORD = 'dbatools.IO1!' WITH SUBJECT = 'dbatoolsci'", "master")
+            $caseMasterKeyQuery = "SELECT COUNT(*) AS KeyCount FROM sys.symmetric_keys WHERE name = '##MS_DatabaseMasterKey##'"
+            $caseMasterKeyBefore = $caseServer.Query($caseMasterKeyQuery, "master").KeyCount
+            $caseDatabase = New-DbaDatabase -SqlInstance $caseServer
+            $caseBackupPath = "$($TestConfig.Temp)\$CommandName-Case-$(Get-Random)"
+            $null = New-Item -Path $caseBackupPath -ItemType Directory
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = $caseDatabase | Remove-DbaDatabase
+            $null = $caseServer.Query("DROP CERTIFICATE [$caseCertName]", "master")
+            # The command only gets to the master key when it takes the wrong certificate
+            if ($caseMasterKeyBefore -eq 0 -and $caseServer.Query($caseMasterKeyQuery, "master").KeyCount -gt 0) {
+                $null = $caseServer.Query("DROP MASTER KEY", "master")
+            }
+            Remove-Item -Path $caseBackupPath -Recurse
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "should warn and change nothing <ModeName>" -ForEach $encryptionModes {
+            $casePassword = ConvertTo-SecureString "dbatools.IO" -AsPlainText -Force
+            $splatCaseEncryption = @{
+                SqlInstance             = $TestConfig.InstanceCaseSensitive
+                Database                = $caseDatabase.Name
+                EncryptorName           = $caseCertName.ToLower()
+                MasterKeySecurePassword = $casePassword
+                BackupSecurePassword    = $casePassword
+                BackupPath              = $caseBackupPath
+                Parallel                = $UseParallel
+                WarningAction           = "SilentlyContinue"
+            }
+            $caseResults = Start-DbaDbEncryption @splatCaseEncryption
+            $WarnVar | Should -HaveCount 1
+            $WarnVar | Should -BeLike "*EncryptorName specified but no matching certificate found*"
+            $caseResults | Should -BeNullOrEmpty
+            Get-ChildItem -Path $caseBackupPath | Should -BeNullOrEmpty
+            $caseServer.Query($caseMasterKeyQuery, "master").KeyCount | Should -Be $caseMasterKeyBefore
+            $caseServer.Query("SELECT COUNT(*) AS KeyCount FROM sys.dm_database_encryption_keys WHERE database_id = DB_ID(N'$($caseDatabase.Name)')").KeyCount | Should -Be 0
+        }
+    }
+
+    Context "When two certificates differ only in case on a case sensitive instance" -Skip:(-not $hasCaseSensitive) {
+        BeforeDiscovery {
+            $pairModes = @(
+                @{
+                    ModeName    = "without -Parallel"
+                    UseParallel = $false
+                },
+                @{
+                    ModeName    = "with -Parallel"
+                    UseParallel = $true
+                }
+            )
+        }
+
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $pairServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCaseSensitive
+            $pairMasterKeyQuery = "SELECT COUNT(*) AS KeyCount FROM sys.symmetric_keys WHERE name = '##MS_DatabaseMasterKey##'"
+            $pairMasterKeyCreated = $false
+            if ($pairServer.Query($pairMasterKeyQuery, "master").KeyCount -eq 0) {
+                $null = $pairServer.Query("CREATE MASTER KEY ENCRYPTION BY PASSWORD = 'dbatools.IO1!'", "master")
+                $pairMasterKeyCreated = $true
+            }
+            $pairUpperName = "dbatoolsci_PairCert_$(Get-Random)"
+            $pairLowerName = $pairUpperName.ToLower()
+            $pairBackupPath = "$($TestConfig.Temp)\$CommandName-Pair-$(Get-Random)"
+            $null = New-Item -Path $pairBackupPath -ItemType Directory
+            # Both have a backup, without which New-DbaDbEncryptionKey stops
+            foreach ($pairName in $pairUpperName, $pairLowerName) {
+                $null = $pairServer.Query("CREATE CERTIFICATE [$pairName] WITH SUBJECT = 'dbatoolsci'", "master")
+                $pairFile = "$pairBackupPath\first_$(Get-Random)"
+                $null = $pairServer.Query("BACKUP CERTIFICATE [$pairName] TO FILE = '$pairFile.bak' WITH PRIVATE KEY (FILE = '$pairFile.key', ENCRYPTION BY PASSWORD = 'dbatools.IO1!')", "master")
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            foreach ($pairName in $pairUpperName, $pairLowerName) {
+                $null = $pairServer.Query("DROP CERTIFICATE [$pairName]", "master")
+            }
+            if ($pairMasterKeyCreated) {
+                $null = $pairServer.Query("DROP MASTER KEY", "master")
+            }
+            Remove-Item -Path $pairBackupPath -Recurse
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "should back up and use only the certificate of the exact name <ModeName>" -ForEach $pairModes {
+            $pairModePath = "$pairBackupPath\$(Get-Random)"
+            $null = New-Item -Path $pairModePath -ItemType Directory
+            $pairDatabase = New-DbaDatabase -SqlInstance $pairServer
+            try {
+                $pairPassword = ConvertTo-SecureString "dbatools.IO" -AsPlainText -Force
+                $splatPairEncryption = @{
+                    SqlInstance             = $TestConfig.InstanceCaseSensitive
+                    Database                = $pairDatabase.Name
+                    EncryptorName           = $pairLowerName
+                    MasterKeySecurePassword = $pairPassword
+                    BackupSecurePassword    = $pairPassword
+                    BackupPath              = $pairModePath
+                    Parallel                = $UseParallel
+                }
+                $pairResults = Start-DbaDbEncryption @splatPairEncryption
+                $WarnVar | Should -BeNullOrEmpty
+                $pairResults.EncryptionEnabled | Should -BeTrue
+                $pairBackups = @(Get-ChildItem -Path $pairModePath -Filter "*PairCert*.cer")
+                $pairBackups | Should -HaveCount 1
+                $pairBackups.Name | Should -BeLikeExactly "*$pairLowerName*"
+                $pairUsed = $pairServer.Query("SELECT c.name FROM sys.dm_database_encryption_keys k JOIN master.sys.certificates c ON c.thumbprint = k.encryptor_thumbprint WHERE k.database_id = DB_ID(N'$($pairDatabase.Name)')").name
+                $pairUsed | Should -BeExactly $pairLowerName
+            } finally {
+                $null = Remove-DbaDatabase -SqlInstance $pairServer -Database $pairDatabase.Name
+            }
         }
     }
 

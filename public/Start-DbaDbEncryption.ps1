@@ -235,7 +235,14 @@ function Start-DbaDbEncryption {
 
                         # before doing anything, see if the master cert is in order
                         if ($EncryptorName) {
-                            $mastercert = Get-DbaDbCertificate -SqlInstance $server -Database master | Where-Object Name -eq $EncryptorName
+                            # On a case sensitive server, TdeCert and tdecert are two certificates
+                            $splatEncryptorFilter = @{
+                                Property = "Name"
+                                Eq       = $true
+                                Value    = $EncryptorName
+                                Comparer = $server.Databases["master"].GetStringComparer()
+                            }
+                            $mastercert = Get-DbaDbCertificate -SqlInstance $server -Database master | Compare-DbaCollationSensitiveObject @splatEncryptorFilter
                             if (-not $mastercert -and $Force) {
                                 $mastercert = New-DbaDbCertificate -SqlInstance $server -Database master -Name $EncryptorName
 
@@ -325,10 +332,9 @@ function Start-DbaDbEncryption {
                             if (-not $mastercerttest) {
                                 # Back up certificate
                                 $null = $server.Databases["master"].Refresh()
+                                # The object and not the name, which Backup-DbaDbCertificate compares without case
                                 $params = @{
-                                    SqlInstance        = $server
-                                    Database           = "master"
-                                    Certificate        = $mastercert.Name
+                                    InputObject        = $mastercert
                                     Path               = $BackupPath
                                     EnableException    = $true
                                     EncryptionPassword = $BackupSecurePassword
@@ -403,10 +409,24 @@ function Start-DbaDbEncryption {
                 }
 
                 # before doing anything, see if the master cert is in order
-                if ($EncryptorType -eq "Certificate" -and $EncryptorName -and -not $Force) {
-                    $mastercert = Get-DbaDbCertificate -SqlInstance $server -Database master | Where-Object Name -eq $EncryptorName
-                    if (-not $mastercert) {
-                        Stop-Function -Message "EncryptorName specified but no matching certificate found on $servername" -Target $server -Continue
+                if ($EncryptorType -eq "Certificate" -and $EncryptorName) {
+                    # On a case sensitive server, TdeCert and tdecert are two certificates
+                    try {
+                        $masterNameComparer = $server.Databases["master"].GetStringComparer()
+                    } catch {
+                        Stop-Function -Message "Could not get the string comparer of master on $servername to match the name of the certificate" -ErrorRecord $_ -Target $server -Continue
+                    }
+                    $splatParallelEncryptorFilter = @{
+                        Property = "Name"
+                        Eq       = $true
+                        Value    = $EncryptorName
+                        Comparer = $masterNameComparer
+                    }
+                    if (-not $Force) {
+                        $mastercert = Get-DbaDbCertificate -SqlInstance $server -Database master | Compare-DbaCollationSensitiveObject @splatParallelEncryptorFilter
+                        if (-not $mastercert) {
+                            Stop-Function -Message "EncryptorName specified but no matching certificate found on $servername" -Target $server -Continue
+                        }
                     }
                 }
 
@@ -456,7 +476,7 @@ function Start-DbaDbEncryption {
                     # Step 2: Ensure certificate or asymmetric key exists
                     if ($EncryptorType -eq "Certificate") {
                         if ($EncryptorName) {
-                            $mastercert = Get-DbaDbCertificate -SqlInstance $server -Database master | Where-Object Name -eq $EncryptorName
+                            $mastercert = Get-DbaDbCertificate -SqlInstance $server -Database master | Compare-DbaCollationSensitiveObject @splatParallelEncryptorFilter
                             if (-not $mastercert -and $Force) {
                                 $mastercert = New-DbaDbCertificate -SqlInstance $server -Database master -Name $EncryptorName
                             }
@@ -487,10 +507,9 @@ function Start-DbaDbEncryption {
                         # Back up certificate if needed
                         $mastercerttest = Get-DbaFile -SqlInstance $server -Path $BackupPath | Where-Object FileName -match "$($mastercert.Name).cer"
                         if (-not $mastercerttest) {
+                            # The object and not the name, which Backup-DbaDbCertificate compares without case
                             $splatBackupCertificate = @{
-                                SqlInstance        = $server
-                                Database           = "master"
-                                Certificate        = $mastercert.Name
+                                InputObject        = $mastercert
                                 Path               = $BackupPath
                                 EnableException    = $true
                                 EncryptionPassword = $BackupSecurePassword
