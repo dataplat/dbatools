@@ -454,6 +454,7 @@ Describe $CommandName -Tag IntegrationTests {
             $forceSuffix = Get-Random
             $forceLogin = "dbatoolsci_forcelogin$forceSuffix"
             $forceOtherLogin = "dbatoolsci_forceother$forceSuffix"
+            $forceCollisionLogin = "dbatoolsci_forcecollision$forceSuffix"
             $forceRole = "dbatoolsci_forcerole$forceSuffix"
             $forceDb = "dbatoolsci_forcedb$forceSuffix"
             $forceJob = "dbatoolsci_forcejob$forceSuffix"
@@ -503,10 +504,10 @@ SELECT CONVERT(varchar(200), SUSER_SID('$forceLogin'), 1) AS LoginSid,
             $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceCopy2 -Database $forceDb
             $null = Remove-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $forceJob
             $null = $forceServer.ConnectionContext.ExecuteNonQuery("IF SUSER_ID('$forceRole') IS NOT NULL DROP SERVER ROLE [$forceRole]")
-            foreach ($name in $forceLogin, $forceOtherLogin) {
+            foreach ($name in $forceLogin, $forceOtherLogin, $forceCollisionLogin) {
                 $null = $forceServer.ConnectionContext.ExecuteNonQuery("IF SUSER_ID('$name') IS NOT NULL DROP LOGIN [$name]")
+                $null = $forceSource.ConnectionContext.ExecuteNonQuery("IF SUSER_ID('$name') IS NOT NULL DROP LOGIN [$name]")
             }
-            $null = $forceSource.ConnectionContext.ExecuteNonQuery("IF SUSER_ID('$forceLogin') IS NOT NULL DROP LOGIN [$forceLogin]")
             $null = $forceServer | Disconnect-DbaInstance
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
@@ -580,6 +581,7 @@ SELECT CONVERT(varchar(200), SUSER_SID('$forceLogin'), 1) AS LoginSid,
         It "Does not leave the login disabled when it cannot be dropped after its sessions were killed" {
             # A login that owns a server role cannot be dropped.
             $null = $forceServer.ConnectionContext.ExecuteNonQuery("CREATE SERVER ROLE [$forceRole] AUTHORIZATION [$forceLogin]")
+            $sidBefore = (& $getForceState).LoginSid
             $forceSession = Connect-DbaInstance @splatForceSession
             try {
                 $forceSession.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()") | Should -Be $forceLogin
@@ -590,7 +592,7 @@ SELECT CONVERT(varchar(200), SUSER_SID('$forceLogin'), 1) AS LoginSid,
                 $result.Notes | Should -Not -BeLike "*was removed*"
 
                 $state = & $getForceState
-                $state.LoginSid | Should -Be $forceSourceSid
+                $state.LoginSid | Should -Be $sidBefore
                 $state.IsDisabled | Should -BeFalse
                 $state.SessionCount | Should -Be 0
             } finally {
@@ -600,22 +602,27 @@ SELECT CONVERT(varchar(200), SUSER_SID('$forceLogin'), 1) AS LoginSid,
         }
 
         It "Gives the reason when the login cannot be created, and says whether the existing one was removed" {
-            # The SID of the source login belongs to another login of the destination, so the create fails.
-            $forceSetup = @"
-DROP LOGIN [$forceLogin];
-CREATE LOGIN [$forceOtherLogin] WITH PASSWORD = 'Str0ng!Passw0rd', SID = $forceSourceSid, CHECK_POLICY = OFF;
-CREATE LOGIN [$forceLogin] WITH PASSWORD = 'Str0ng!Passw0rd', CHECK_POLICY = OFF;
-"@
-            $null = $forceServer.ConnectionContext.ExecuteNonQuery($forceSetup)
-            $forceServer.Logins.Refresh()
+            # A login of its own that owns nothing. The SID it has on the source belongs to another login of the
+            # destination, so the create fails.
+            $null = New-DbaLogin -SqlInstance $forceSource -Login $forceCollisionLogin -SecurePassword $forcePassword
+            $collisionSid = $forceSource.ConnectionContext.ExecuteScalar("SELECT CONVERT(varchar(200), SUSER_SID('$forceCollisionLogin'), 1)")
+            $null = New-DbaLogin -SqlInstance $forceServer -Login $forceCollisionLogin -SecurePassword $forcePassword
+            $null = New-DbaLogin -SqlInstance $forceServer -Login $forceOtherLogin -SecurePassword $forcePassword -Sid $collisionSid
+            $WarnVar | Should -BeNullOrEmpty
 
-            $result = Copy-DbaLogin @splatForceCopy
+            $splatCollisionCopy = @{
+                Source      = $forceSource
+                Destination = $forceServer
+                Login       = $forceCollisionLogin
+                Force       = $true
+            }
+            $result = Copy-DbaLogin @splatCollisionCopy
             @($result).Count | Should -Be 1
             $result.Status | Should -Be "Failed"
             $result.Notes | Should -BeLike "*sid is in use*"
             # The command does not promise that the existing login is lost, only that the notes are true.
-            $isRemoved = [string]::IsNullOrEmpty([string](& $getForceState).LoginSid)
-            $result.Notes -like "The existing login $forceLogin was removed, but creating the replacement failed*" | Should -Be $isRemoved
+            $isRemoved = $forceServer.ConnectionContext.ExecuteScalar("SELECT COUNT(*) FROM sys.server_principals WHERE name = '$forceCollisionLogin'") -eq 0
+            $result.Notes -like "The existing login $forceCollisionLogin was removed, but creating the replacement failed*" | Should -Be $isRemoved
         }
     }
     Context "Existing logins are updated in place with -UpdateExisting (#10772)" {
