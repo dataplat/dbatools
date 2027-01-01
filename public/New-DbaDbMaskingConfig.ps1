@@ -334,11 +334,30 @@ function New-DbaDbMaskingConfig {
         # fr_CA has phone numbers of 23 characters. A date of birth is written as the session writes a date and a
         # time, which is 12/31/1999 12:59:59 PM in en-US.
         $maximumGeneratedLength = @{
-            "Person/Gender"      = 6
-            "Person/DateOfBirth" = 22
-            "Phone/PhoneNumber"  = 21
-            "Address/Zipcode"    = 10
+            "Person/Gender"         = 6
+            "Person/DateOfBirth"    = 22
+            "Phone/PhoneNumber"     = 21
+            "Address/Zipcode"       = 10
+            # The three longest are Alexandrine, 12345 Runolfsdottir Throughway and https://christopher.info
+            "Name/FirstName"        = 11
+            "Address/StreetAddress" = 30
+            "Internet/Url"          = 24
         }
+        # These write as many characters as MaxValue allows, which is 2147483647 for a text column. That takes more
+        # memory than there is, and the column is left unmasked.
+        $unboundedTextGenerators = @(
+            "Finance/Account",
+            "Internet/Password",
+            "Lorem/Letter"
+        )
+        # Only the Date generators and a date of birth can be written to these data types
+        $dateDataTypes = @(
+            "date",
+            "datetime",
+            "datetime2",
+            "smalldatetime",
+            "time"
+        )
         $limitedTextDataTypes = @(
             "char",
             "nchar",
@@ -643,6 +662,14 @@ function New-DbaDbMaskingConfig {
                             }
                         } elseif ($columnType -in $booleanDataTypes) {
                             $isCompatible = $result.MaskingType -eq "Random" -and $result.MaskingSubType -eq "Bool"
+                        } elseif ($columnType -eq "uniqueidentifier") {
+                            $isCompatible = $result.MaskingType -eq "Random" -and $result.MaskingSubType -in "Guid", "Uuid"
+                        } elseif ($columnType -in $dateDataTypes) {
+                            $isCompatible = $result.MaskingType -eq "Date" -or "$($result.MaskingType)/$($result.MaskingSubType)" -eq "Person/DateOfBirth"
+                        } elseif ($columnType -eq "text" -and "$($result.MaskingType)/$($result.MaskingSubType)" -in $unboundedTextGenerators) {
+                            Write-Message -Level Verbose -Message "Column [$($columnobject.Name)] matches $($result."PII-Name") ($($result.MaskingType)/$($result.MaskingSubType)), which writes as many characters as the column takes. Using Random/KeepFormat instead, which keeps the length and the format of every value."
+                            $result.MaskingType = "Random"
+                            $result.MaskingSubType = "KeepFormat"
                         } elseif ($columnType -in $limitedTextDataTypes -and $columnLength -gt 0 -and $generatedLength -gt $columnLength) {
                             # A column of the maximum length, which has -1 here, takes every value. In a shorter one,
                             # Random/KeepFormat replaces every letter and every digit of the value that the row has, so
