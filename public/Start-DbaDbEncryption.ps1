@@ -86,6 +86,7 @@ function Start-DbaDbEncryption {
         Use this when enabling encryption on multiple databases to improve performance.
         Shared resources (master keys and certificates) are created sequentially before parallel processing begins.
         Without this switch, databases are processed sequentially.
+        Asks for confirmation for every database of an instance before anything is changed on the instance. Use -Confirm:$false in scripts that run unattended.
 
     .PARAMETER WhatIf
         Shows what would happen if the command were to run. No actions are actually performed.
@@ -234,7 +235,14 @@ function Start-DbaDbEncryption {
 
                         # before doing anything, see if the master cert is in order
                         if ($EncryptorName) {
-                            $mastercert = Get-DbaDbCertificate -SqlInstance $server -Database master | Where-Object Name -eq $EncryptorName
+                            # On a case sensitive server, TdeCert and tdecert are two certificates
+                            $splatEncryptorFilter = @{
+                                Property = "Name"
+                                Eq       = $true
+                                Value    = $EncryptorName
+                                Comparer = $server.Databases["master"].GetStringComparer()
+                            }
+                            $mastercert = Get-DbaDbCertificate -SqlInstance $server -Database master | Compare-DbaCollationSensitiveObject @splatEncryptorFilter
                             if (-not $mastercert -and $Force) {
                                 $mastercert = New-DbaDbCertificate -SqlInstance $server -Database master -Name $EncryptorName
 
@@ -324,10 +332,9 @@ function Start-DbaDbEncryption {
                             if (-not $mastercerttest) {
                                 # Back up certificate
                                 $null = $server.Databases["master"].Refresh()
+                                # The object and not the name, which Backup-DbaDbCertificate compares without case
                                 $params = @{
-                                    SqlInstance        = $server
-                                    Database           = "master"
-                                    Certificate        = $mastercert.Name
+                                    InputObject        = $mastercert
                                     Path               = $BackupPath
                                     EnableException    = $true
                                     EncryptionPassword = $BackupSecurePassword
@@ -401,6 +408,42 @@ function Start-DbaDbEncryption {
                     continue
                 }
 
+                # before doing anything, see if the master cert is in order
+                if ($EncryptorType -eq "Certificate" -and $EncryptorName) {
+                    # On a case sensitive server, TdeCert and tdecert are two certificates
+                    try {
+                        $masterNameComparer = $server.Databases["master"].GetStringComparer()
+                    } catch {
+                        Stop-Function -Message "Could not get the string comparer of master on $servername to match the name of the certificate" -ErrorRecord $_ -Target $server -Continue
+                    }
+                    $splatParallelEncryptorFilter = @{
+                        Property = "Name"
+                        Eq       = $true
+                        Value    = $EncryptorName
+                        Comparer = $masterNameComparer
+                    }
+                    if (-not $Force) {
+                        $mastercert = Get-DbaDbCertificate -SqlInstance $server -Database master | Compare-DbaCollationSensitiveObject @splatParallelEncryptorFilter
+                        if (-not $mastercert) {
+                            Stop-Function -Message "EncryptorName specified but no matching certificate found on $servername" -Target $server -Continue
+                        }
+                    }
+                }
+
+                # The threads know nothing about -WhatIf and -Confirm, so every database is confirmed here. This is done before
+                # the keys and the certificate are created, so that nothing is changed for a database that is not confirmed,
+                # and before the first thread starts: a prompt that is answered with a stop cannot interrupt a running thread.
+                $confirmedDatabases = foreach ($db in $databases) {
+                    if ($PSCmdlet.ShouldProcess($servername, "Enabling encryption on $($db.Name)")) {
+                        $db
+                    }
+                }
+
+                if (-not $confirmedDatabases) {
+                    Write-Message -Level Verbose -Message "No database was confirmed on $servername"
+                    continue
+                }
+
                 Write-Message -Level Verbose -Message "Pre-creating shared resources for $servername"
 
                 try {
@@ -433,9 +476,13 @@ function Start-DbaDbEncryption {
                     # Step 2: Ensure certificate or asymmetric key exists
                     if ($EncryptorType -eq "Certificate") {
                         if ($EncryptorName) {
-                            $mastercert = Get-DbaDbCertificate -SqlInstance $server -Database master | Where-Object Name -eq $EncryptorName
+                            $mastercert = Get-DbaDbCertificate -SqlInstance $server -Database master | Compare-DbaCollationSensitiveObject @splatParallelEncryptorFilter
                             if (-not $mastercert -and $Force) {
                                 $mastercert = New-DbaDbCertificate -SqlInstance $server -Database master -Name $EncryptorName
+                            }
+                            # Never go on with a certificate of another name than the one that was asked for
+                            if (-not $mastercert) {
+                                Stop-Function -Message "Certificate $EncryptorName was not created on $servername, so no database is encrypted there" -Target $server -Continue
                             }
                         } else {
                             $mastercert = Get-DbaDbCertificate -SqlInstance $server -Database master | Where-Object Name -NotMatch "##"
@@ -460,10 +507,9 @@ function Start-DbaDbEncryption {
                         # Back up certificate if needed
                         $mastercerttest = Get-DbaFile -SqlInstance $server -Path $BackupPath | Where-Object FileName -match "$($mastercert.Name).cer"
                         if (-not $mastercerttest) {
+                            # The object and not the name, which Backup-DbaDbCertificate compares without case
                             $splatBackupCertificate = @{
-                                SqlInstance        = $server
-                                Database           = "master"
-                                Certificate        = $mastercert.Name
+                                InputObject        = $mastercert
                                 Path               = $BackupPath
                                 EnableException    = $true
                                 EncryptionPassword = $BackupSecurePassword
@@ -493,7 +539,7 @@ function Start-DbaDbEncryption {
                 # Step 3: Create a database encryption key in the target database if needed
                 # This has to be done before parallel processing as New-DbaDbEncryptionKey uses Get-DbaDatabase internally
                 # which uses the custom method .Query() that is not present in runspaces due to the way dbatools is loaded there.
-                foreach ($db in $databases) {
+                foreach ($db in $confirmedDatabases) {
                     try {
                         if ($db.HasDatabaseEncryptionKey) {
                             Write-Message -Level Verbose -Message "$($db.Name) on $($db.Parent.Name) already has a database encryption key"
@@ -575,7 +621,7 @@ function Start-DbaDbEncryption {
                 # The finally disposes the threads and closes the pool also when Stop-Function throws under
                 # EnableException and when the pipeline stops early (Ctrl+C, Select-Object -First).
                 try {
-                    foreach ($db in $databases) {
+                    foreach ($db in $confirmedDatabases) {
                         $splatRunspace = @{
                             ServerName      = $servername
                             DatabaseName    = $db.Name

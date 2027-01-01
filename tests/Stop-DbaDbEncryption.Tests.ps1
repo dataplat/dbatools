@@ -118,23 +118,6 @@ Describe $CommandName -Tag IntegrationTests {
                 $parallelDatabases += $parallelDb
             }
 
-            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
-        }
-
-        AfterAll {
-            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
-
-            if ($parallelDatabases) {
-                $parallelDatabases | Remove-DbaDatabase
-            }
-            if ($parallelDelmastercert) {
-                $parallelMastercert | Remove-DbaDbCertificate
-            }
-
-            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
-        }
-
-        It "should disable encryption with -Parallel switch" {
             # Wait for encryption to complete on all databases before trying to disable
             $timeout = 120
             $elapsed = 0
@@ -153,6 +136,90 @@ Describe $CommandName -Tag IntegrationTests {
                 $allEncrypted = ($encryptedCount -eq $parallelDatabases.Count)
             } while (-not $allEncrypted -and $elapsed -lt $timeout)
 
+            # The state on the server: a database that is still encrypted has its key and state 3
+            $splatParallelState = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = "master"
+                Query       = "SELECT DB_NAME(database_id) AS DatabaseName FROM sys.dm_database_encryption_keys WHERE encryption_state = 3"
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            if ($parallelDatabases) {
+                $parallelDatabases | Remove-DbaDatabase
+            }
+            if ($parallelDelmastercert) {
+                $parallelMastercert | Remove-DbaDbCertificate
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "should leave the databases encrypted with -Parallel and -WhatIf" {
+            $whatIfResults = Stop-DbaDbEncryption -SqlInstance $TestConfig.InstanceSingle -Parallel -WhatIf
+            $WarnVar | Should -BeNullOrEmpty
+            $whatIfResults | Where-Object DatabaseName -in $parallelDatabases.Name | Should -BeNullOrEmpty
+            $stillEncrypted = (Invoke-DbaQuery @splatParallelState).DatabaseName
+            foreach ($parallelDb in $parallelDatabases) {
+                $stillEncrypted | Should -Contain $parallelDb.Name
+            }
+        }
+
+        It "should ask for confirmation with -Parallel before it disables the encryption" {
+            # The command runs in a runspace of its own, created by the PowerShell API without a host. It has none of the
+            # default parameter values of the tests, so the command asks, and without a host the question is an error.
+            $askRunspace = [runspacefactory]::CreateRunspace()
+            $askRunspace.Open()
+            try {
+                $importShell = [powershell]::Create()
+                $importShell.Runspace = $askRunspace
+                $manifestPath = Join-Path -Path (Get-Module -Name $ModuleName | Where-Object ModuleType -eq "Script" | Select-Object -First 1).ModuleBase -ChildPath "$ModuleName.psd1"
+                $null = $importShell.AddCommand("Import-Module").AddParameter("Name", $manifestPath).Invoke()
+                $importShell.Dispose()
+
+                $splatAsk = @{
+                    SqlInstance = $TestConfig.InstanceSingle
+                    Parallel    = $true
+                }
+                if ($TestConfig.SqlCred) {
+                    $splatAsk.SqlCredential = $TestConfig.SqlCred
+                }
+                $askShell = [powershell]::Create()
+                $askShell.Runspace = $askRunspace
+                $null = $askShell.AddCommand("Stop-DbaDbEncryption").AddParameters($splatAsk)
+                $null = $askShell.Invoke()
+                $askErrors = @($askShell.Streams.Error | ForEach-Object { "$PSItem" })
+                $askShell.Dispose()
+            } finally {
+                $askRunspace.Dispose()
+            }
+            $stillEncrypted = (Invoke-DbaQuery @splatParallelState).DatabaseName
+            foreach ($parallelDb in $parallelDatabases) {
+                @($askErrors | Where-Object { $PSItem -like "*Disabling encryption on $($parallelDb.Name)*" }) | Should -HaveCount 1
+                $stillEncrypted | Should -Contain $parallelDb.Name
+            }
+        }
+
+        It "should not decrypt a database with -Parallel that was encrypted after its state was read" {
+            # The command gets the old state from the mock, its thread reads the current one from the server
+            $lateDatabase = [PSCustomObject]@{
+                Name              = $parallelDatabases[0].Name
+                EncryptionEnabled = $false
+                Parent            = [PSCustomObject]@{ Name = $parallelDatabases[0].Parent.Name }
+            }
+            Mock -CommandName Get-DbaDatabase -ModuleName $ModuleName -MockWith { $lateDatabase }
+            $lateResults = Stop-DbaDbEncryption -SqlInstance $TestConfig.InstanceSingle -Parallel -WhatIf -WarningAction SilentlyContinue
+            $WarnVar | Should -HaveCount 1
+            $WarnVar | Should -BeLike "*Failed to disable encryption for $($lateDatabase.Name)*not confirmed*"
+            $lateResults | Should -BeNullOrEmpty
+            (Invoke-DbaQuery @splatParallelState).DatabaseName | Should -Contain $lateDatabase.Name
+        }
+
+        It "should disable encryption with -Parallel switch" {
             $results = Stop-DbaDbEncryption -SqlInstance $TestConfig.InstanceSingle -Parallel -WarningVariable warn
             $warn | Should -BeNullOrEmpty
             $results.Count | Should -BeGreaterOrEqual 3
