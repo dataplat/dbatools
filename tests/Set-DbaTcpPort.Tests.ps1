@@ -73,5 +73,28 @@ Describe $CommandName -Tag IntegrationTests {
             $setPort = (Get-DbaTcpPort -SqlInstance $TestConfig.InstanceRestart).Port
             $setPort | Should -Be $originalPort
         }
+
+        It "Does not restart the engine with -Force:`$false for an IP address" {
+            $originalNetConf = Get-DbaNetworkConfiguration -SqlInstance $TestConfig.InstanceRestart -OutputType Full -EnableException
+            $ipAddress = ($originalNetConf.TcpIpAddresses | Where-Object { $PSItem.IpAddress -match "^\d+\." -and $PSItem.IpAddress -ne "127.0.0.1" } | Select-Object -First 1).IpAddress
+            $ipAddress | Should -Not -BeNullOrEmpty
+            $processIdBefore = (Get-DbaService -SqlInstance $TestConfig.InstanceRestart -Type Engine).ProcessId
+            $processIdBefore | Should -Not -BeNullOrEmpty
+
+            try {
+                $splatIpPort = @{
+                    SqlInstance   = $TestConfig.InstanceRestart
+                    IpAddress     = $ipAddress
+                    Port          = $originalPort
+                    Force         = $false
+                    WarningAction = "SilentlyContinue"
+                }
+                $result = Set-DbaTcpPort @splatIpPort
+                $result.RestartNeeded | Should -Be $true
+                (Get-DbaService -SqlInstance $TestConfig.InstanceRestart -Type Engine).ProcessId | Should -Be $processIdBefore
+            } finally {
+                $null = $originalNetConf | Set-DbaNetworkConfiguration -EnableException -WarningAction SilentlyContinue
+            }
+        }
     }
 }

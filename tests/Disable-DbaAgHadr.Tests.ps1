@@ -69,5 +69,15 @@ Describe $CommandName -Tag IntegrationTests {
             (Get-DbaService -SqlInstance $TestConfig.InstanceHadr -Type Agent).State | Should -Be "Stopped"
             $null = Get-DbaService -SqlInstance $TestConfig.InstanceHadr -Type Agent | Start-DbaService
         }
+
+        It "Does not restart the engine with -Force:`$false" {
+            # The tests above leave Hadr as this command sets it, so nothing waits for a restart afterwards.
+            $processIdBefore = (Get-DbaService -SqlInstance $TestConfig.InstanceHadr -Type Engine).ProcessId
+            $results = Disable-DbaAgHadr -SqlInstance $TestConfig.InstanceHadr -Force:$false -WarningAction SilentlyContinue
+            $WarnVar | Should -BeLike "*You must restart the SQL Server for it to take effect*"
+            $results.IsHadrEnabled | Should -BeFalse
+            $processIdBefore | Should -Not -BeNullOrEmpty
+            (Get-DbaService -SqlInstance $TestConfig.InstanceHadr -Type Engine).ProcessId | Should -Be $processIdBefore
+        }
     }
 }

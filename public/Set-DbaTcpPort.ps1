@@ -137,7 +137,7 @@ function Set-DbaTcpPort {
                     $netConf | Set-DbaNetworkConfiguration -Credential $Credential -EnableException:$EnableException -Confirm:$false
                 }
 
-                if (Test-Bound -ParameterName Force) {
+                if ($Force) {
                     if ($PSCmdlet.ShouldProcess($instance, "Force provided, restarting Engine and Agent service for $instance on $computerFullName")) {
                         try {
                             $null = Restart-DbaService -SqlInstance $instance -Type Engine -Force -EnableException

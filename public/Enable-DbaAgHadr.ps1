@@ -128,7 +128,7 @@ function Enable-DbaAgHadr {
                 }
             }
 
-            if (Test-Bound -ParameterName Force) {
+            if ($Force) {
                 if ($PSCmdlet.ShouldProcess($instance, "Force provided, restarting the Engine service, and the Agent service if it is running, for $instance on $computerFullName")) {
                     try {
                         # The Agent depends on the engine, so it is stopped with it, but it is only started again if it
@@ -165,7 +165,7 @@ function Enable-DbaAgHadr {
             }
             $newState = Get-WmiHadr -SqlInstance $instance -Credential $Credential
 
-            if (Test-Bound -Not -ParameterName Force) {
+            if (-not $Force) {
                 Write-Message -Level Warning -Message "You must restart the SQL Server for it to take effect."
             }
 

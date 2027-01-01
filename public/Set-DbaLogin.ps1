@@ -272,12 +272,12 @@ function Set-DbaLogin {
             return
         }
 
-        if ((Test-Bound -ParameterName 'Disable') -and (Test-Bound -ParameterName 'Enable')) {
+        if ($Disable -and $Enable) {
             Stop-Function -Message 'You cannot use both -Enable and -Disable together' -Target $Login
             return
         }
 
-        if ((Test-Bound -ParameterName 'GrantLogin') -and (Test-Bound -ParameterName 'DenyLogin')) {
+        if ($GrantLogin -and $DenyLogin) {
             Stop-Function -Message 'You cannot use both -GrantLogin and -DenyLogin together' -Target $Login
             return
         }
@@ -287,7 +287,7 @@ function Set-DbaLogin {
             return
         }
 
-        if ((Test-Bound -ParameterName 'PasswordHash') -and (Test-Bound -ParameterName 'PasswordMustChange')) {
+        if ((Test-Bound -ParameterName 'PasswordHash') -and $PasswordMustChange) {
             Stop-Function -Message 'You cannot use -PasswordHash with -PasswordMustChange' -Target $Login
             return
         }
@@ -308,12 +308,12 @@ function Set-DbaLogin {
             }
         }
 
-        if ((Test-Bound Unlock) -and (Test-Bound SecurePassword -Not) -and (Test-Bound Force -Not)) {
+        if ($Unlock -and (Test-Bound SecurePassword -Not) -and -not $Force) {
             Stop-Function -Message 'You must specify a password when using the -Unlock parameter or use the -Force parameter. See the help documentation for this command.'
             return
         }
 
-        if ((Test-Bound PasswordMustChange) -and (Test-Bound SecurePassword -Not)) {
+        if ($PasswordMustChange -and (Test-Bound SecurePassword -Not)) {
             Stop-Function -Message 'You must specify a password when using the -PasswordMustChange parameter. See the command help for more details.'
             return
         }
@@ -345,7 +345,7 @@ function Set-DbaLogin {
                 $notes = @()
 
                 # caller wants to unlock a login without a password and has specified the -Force param
-                if ((Test-Bound Unlock) -and (Test-Bound SecurePassword -Not) -and (Test-Bound Force)) {
+                if ($Unlock -and (Test-Bound SecurePassword -Not) -and $Force) {
                     if (-not $l.IsLocked) {
                         Write-Message -Message "Login $l is not locked" -Level Warning
                     } else {
@@ -400,7 +400,7 @@ function Set-DbaLogin {
                 }
 
                 # Disable the login
-                if (Test-Bound -ParameterName 'Disable') {
+                if ($Disable) {
                     if ($l.IsDisabled) {
                         Write-Message -Message "Login $l is already disabled" -Level Verbose
                     } else {
@@ -414,7 +414,7 @@ function Set-DbaLogin {
                 }
 
                 # Enable the login
-                if (Test-Bound -ParameterName 'Enable') {
+                if ($Enable) {
                     if (-not $l.IsDisabled) {
                         Write-Message -Message "Login $l is already enabled" -Level Verbose
                     } else {
@@ -428,7 +428,7 @@ function Set-DbaLogin {
                 }
 
                 # Deny access
-                if (Test-Bound -ParameterName 'DenyLogin') {
+                if ($DenyLogin) {
                     if ($l.DenyWindowsLogin) {
                         Write-Message -Message "Login $l already has login access denied" -Level Verbose
                     } else {
@@ -437,7 +437,7 @@ function Set-DbaLogin {
                 }
 
                 # Grant access
-                if (Test-Bound -ParameterName 'GrantLogin') {
+                if ($GrantLogin) {
                     if (-not $l.DenyWindowsLogin) {
                         Write-Message -Message "Login $l already has login access granted" -Level Verbose
                     } else {
@@ -510,7 +510,7 @@ function Set-DbaLogin {
 
                 # Change the password after the Alter() because the must_change requires the policy settings to be enabled first.
                 if (Test-bound -ParameterName 'SecurePassword') {
-                    if (Test-Bound PasswordMustChange) {
+                    if ($PasswordMustChange) {
                         # Validate if the check_policy and check_expiration options are enabled on the login. These are required for the must_change option for alter login.
                         if ((-not $l.PasswordPolicyEnforced) -or (-not $l.PasswordExpirationEnabled)) {
                             Stop-Function -Message "Unable to change the password and set the must_change option for $l because check_policy = $($l.PasswordPolicyEnforced) and check_expiration = $($l.PasswordExpirationEnabled). See the command help for additional information on the -MustChange parameter." -Target $l -Continue

@@ -125,7 +125,7 @@ function Disable-DbaAgHadr {
                         Stop-Function -Continue -Message "Failure on $($instance.FullName) | This may be because AlwaysOn Availability Groups feature requires the x86(non-WOW) or x64 Enterprise Edition of SQL Server 2012 (or later version) running on Windows Server 2008 (or later version) with WSFC hotfix KB 2494036 installed."
                     }
                 }
-                if (Test-Bound 'Force') {
+                if ($Force) {
                     if ($PSCmdlet.ShouldProcess($instance, "Force provided, restarting the Engine service, and the Agent service if it is running, for $instance on $computerFullName")) {
                         try {
                             # The Agent depends on the engine, so it is stopped with it, but it is only started again if
@@ -162,7 +162,7 @@ function Disable-DbaAgHadr {
                 }
                 $newState = Get-WmiHadr -SqlInstance $instance -Credential $Credential
 
-                if (Test-Bound -Not -ParameterName Force) {
+                if (-not $Force) {
                     Write-Message -Level Warning -Message "You must restart the SQL Server for it to take effect."
                 }
 

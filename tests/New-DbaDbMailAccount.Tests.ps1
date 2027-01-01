@@ -139,4 +139,30 @@ Describe $CommandName -Tag IntegrationTests {
             $results | Should -BeNullOrEmpty
         }
     }
+
+    Context "Does not take -Force:`$false for -Force" {
+        BeforeAll {
+            $forceAccountName = "dbatoolsci_force_$(Get-Random)"
+        }
+
+        AfterAll {
+            $null = Get-DbaDbMailAccount -SqlInstance $TestConfig.InstanceSingle -Account $forceAccountName | Remove-DbaDbMailAccount
+        }
+
+        It "Creates no account for a mail server that does not exist" {
+            $splatForceAccount = @{
+                SqlInstance   = $TestConfig.InstanceSingle
+                Account       = $forceAccountName
+                EmailAddress  = $email_address
+                MailServer    = "dbatoolsci-missing.invalid"
+                Force         = $false
+                WarningAction = "SilentlyContinue"
+            }
+            $result = New-DbaDbMailAccount @splatForceAccount
+
+            $WarnVar | Should -BeLike "*The mail server 'dbatoolsci-missing.invalid' does not exist*"
+            $result | Should -BeNullOrEmpty
+            Get-DbaDbMailAccount -SqlInstance $TestConfig.InstanceSingle -Account $forceAccountName | Should -BeNullOrEmpty
+        }
+    }
 }
