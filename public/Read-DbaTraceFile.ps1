@@ -64,16 +64,19 @@ function Read-DbaTraceFile {
         Filters trace events by searching within the SQL statements or command text using pattern matching.
         Use this to find specific queries, stored procedure calls, or SQL commands that contain particular keywords.
         Supports partial text matching, making it ideal for finding all queries containing specific table names or SQL constructs.
+        With multiple values, events that match any of them are returned.
 
     .PARAMETER ApplicationName
         Filters trace events by the application name that initiated the database connection.
         Use this to isolate activities from specific applications like SQL Server Management Studio, custom applications, or services.
         Supports pattern matching to group similar application names or versions together.
+        With multiple values, events that match any of them are returned.
 
     .PARAMETER ObjectName
         Filters trace events by the name of the database object being accessed or modified.
         Use this to track all operations against specific tables, views, procedures, or other database objects.
         Supports pattern matching to find objects with similar naming conventions or prefixes.
+        With multiple values, events that match any of them are returned.
 
     .PARAMETER Where
         Specifies a custom SQL WHERE clause for complex filtering beyond the standard parameters.
@@ -288,7 +291,7 @@ function Read-DbaTraceFile {
     begin {
         if ($where) {
             $Where = "where $where"
-        } elseif ($Database -or $Login -or $Spid -or $ApplicationName -or $EventClass -or $ObjectName -or $ObjectType -or $EventSequence -or $ErrorId) {
+        } elseif ($Database -or $Login -or $Spid -or $ApplicationName -or $EventClass -or $ObjectName -or $ObjectType -or $EventSequence -or $ErrorId -or $TextData) {
 
             $tempwhere = @()
 
@@ -328,18 +331,18 @@ function Read-DbaTraceFile {
             }
 
             if ($TextData) {
-                $where = ($TextData -replace "'", "''") -join "%','%"
-                $tempwhere += "TextData like (N'%$where%')"
+                $where = ($TextData -replace "'", "''") -join "%' or TextData like N'%"
+                $tempwhere += "(TextData like N'%$where%')"
             }
 
             if ($ApplicationName) {
-                $where = ($ApplicationName -replace "'", "''") -join "%','%"
-                $tempwhere += "ApplicationName like (N'%$where%')"
+                $where = ($ApplicationName -replace "'", "''") -join "%' or ApplicationName like N'%"
+                $tempwhere += "(ApplicationName like N'%$where%')"
             }
 
             if ($ObjectName) {
-                $where = ($ObjectName -replace "'", "''") -join "%','%"
-                $tempwhere += "ObjectName like (N'%$where%')"
+                $where = ($ObjectName -replace "'", "''") -join "%' or ObjectName like N'%"
+                $tempwhere += "(ObjectName like N'%$where%')"
             }
 
             $tempwhere = $tempwhere -join " and "

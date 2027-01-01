@@ -76,7 +76,7 @@ function Get-DbaPermission {
         - Securable: The name or identifier of the securable being protected (e.g., database name, object name, schema name, server name, login name)
         - Grantee: The name of the principal (login, user, or role) that has the permission (server-level) or the user/role in the database (database-level)
         - GranteeType: The type of principal - 'LOGIN', 'USER', 'APPLICATION ROLE', 'ROLE', 'DATABASE OWNER (dbo user)', 'DATABASE OWNER (db_owner role)', 'SCHEMA OWNER', or fixed role type
-        - RevokeStatement: T-SQL REVOKE statement that can be used to revoke this permission; empty string for implicit permissions
+        - RevokeStatement: T-SQL REVOKE statement that can be used to revoke this permission (add CASCADE for a permission with grant option); empty string for implicit permissions
         - GrantStatement: T-SQL GRANT, GRANT WITH GRANT OPTION or DENY statement, depending on PermState, that can be used to set this permission; empty string for implicit permissions and fixed role permissions
 
         Output Conditions:
@@ -197,24 +197,57 @@ function Get-DbaPermission {
                     , [Securable] = CASE    WHEN class = 0 THEN DB_NAME()
                                             WHEN class = 1 THEN ISNULL(s.name + '.','')+OBJECT_NAME(major_id)
                                             WHEN class = 3 THEN SCHEMA_NAME(major_id)
-                                            WHEN class = 6 THEN SCHEMA_NAME(t.schema_id)+'.' + t.name
+                                            ELSE ISNULL(named.schemaName + '.','') + named.name
                                             END
                     , [Grantee] = USER_NAME(grantee_principal_id)
                     , [GranteeType] = pr.type_desc
-                    , [RevokeStatement] = CASE WHEN class = 3 THEN 'REVOKE ' + permission_name + ' ON Schema::' + QUOTENAME(ISNULL(SCHEMA_NAME(dp.major_id) COLLATE DATABASE_DEFAULT,'')) + ' FROM ' + QUOTENAME(USER_NAME(grantee_principal_id))
-                                            ELSE 'REVOKE ' + permission_name + ' ON ' + ISNULL(QUOTENAME(SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT) + '.','') + QUOTENAME(OBJECT_NAME(major_id)) + columnList.sqlText + ' FROM ' + QUOTENAME(USER_NAME(grantee_principal_id))
-                                            END
-                    , [GrantStatement] = CASE WHEN dp.state_desc = 'GRANT_WITH_GRANT_OPTION' THEN 'GRANT' ELSE dp.state_desc END + ' ' + CASE WHEN class = 3 THEN permission_name + ' ON Schema::' + QUOTENAME(ISNULL(SCHEMA_NAME(dp.major_id) COLLATE DATABASE_DEFAULT,'')) + ' TO ' + QUOTENAME(USER_NAME(grantee_principal_id))
-                                            ELSE permission_name + ' ON ' + ISNULL(QUOTENAME(SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT) + '.','') + QUOTENAME(OBJECT_NAME(major_id)) + columnList.sqlText + ' TO ' + QUOTENAME(USER_NAME(grantee_principal_id))
-                                            END
+                    , [RevokeStatement] = 'REVOKE ' + permission_name COLLATE DATABASE_DEFAULT + onClause.sqlText + ' FROM ' + QUOTENAME(USER_NAME(grantee_principal_id))
+                    , [GrantStatement] = CASE WHEN dp.state_desc = 'GRANT_WITH_GRANT_OPTION' THEN 'GRANT' ELSE dp.state_desc END + ' ' + permission_name COLLATE DATABASE_DEFAULT + onClause.sqlText + ' TO ' + QUOTENAME(USER_NAME(grantee_principal_id))
                         + CASE WHEN dp.state_desc = 'GRANT_WITH_GRANT_OPTION' THEN ' WITH GRANT OPTION' ELSE '' END
                     FROM sys.database_permissions dp
                     JOIN sys.database_principals pr ON pr.principal_id = dp.grantee_principal_id
-                    LEFT OUTER JOIN sys.all_objects o ON (o.object_id = dp.major_id AND dp.class NOT IN (0, 3))
+                    -- The meaning of major_id depends on the class, so the id of a user can also be the id of a system table
+                    LEFT OUTER JOIN sys.all_objects o ON (o.object_id = dp.major_id AND dp.class = 1)
                     LEFT OUTER JOIN sys.schemas s ON s.schema_id = o.schema_id
-                    LEFT OUTER JOIN sys.types t on t.user_type_id = dp.major_id
                     -- Without the column the statement of a column permission would be for the whole table
                     CROSS APPLY (SELECT CASE WHEN dp.class = 1 AND dp.minor_id > 0 THEN ' (' + QUOTENAME(COL_NAME(dp.major_id, dp.minor_id)) + ')' ELSE '' END AS sqlText) columnList
+                    -- The securables that are neither the database nor an object or a schema
+                    OUTER APPLY (
+                        SELECT CASE securable.type WHEN 'R' THEN 'ROLE' WHEN 'A' THEN 'APPLICATION ROLE' ELSE 'USER' END AS keyword, CAST(NULL AS sysname) COLLATE DATABASE_DEFAULT AS schemaName, securable.name COLLATE DATABASE_DEFAULT AS name FROM sys.database_principals securable WHERE dp.class = 4 AND securable.principal_id = dp.major_id
+                        UNION ALL
+                        SELECT 'ASSEMBLY', NULL, securable.name COLLATE DATABASE_DEFAULT FROM sys.assemblies securable WHERE dp.class = 5 AND securable.assembly_id = dp.major_id
+                        UNION ALL
+                        SELECT 'TYPE', SCHEMA_NAME(securable.schema_id) COLLATE DATABASE_DEFAULT, securable.name COLLATE DATABASE_DEFAULT FROM sys.types securable WHERE dp.class = 6 AND securable.user_type_id = dp.major_id
+                        UNION ALL
+                        SELECT 'XML SCHEMA COLLECTION', SCHEMA_NAME(securable.schema_id) COLLATE DATABASE_DEFAULT, securable.name COLLATE DATABASE_DEFAULT FROM sys.xml_schema_collections securable WHERE dp.class = 10 AND securable.xml_collection_id = dp.major_id
+                        UNION ALL
+                        SELECT 'MESSAGE TYPE', NULL, securable.name COLLATE DATABASE_DEFAULT FROM sys.service_message_types securable WHERE dp.class = 15 AND securable.message_type_id = dp.major_id
+                        UNION ALL
+                        SELECT 'CONTRACT', NULL, securable.name COLLATE DATABASE_DEFAULT FROM sys.service_contracts securable WHERE dp.class = 16 AND securable.service_contract_id = dp.major_id
+                        UNION ALL
+                        SELECT 'SERVICE', NULL, securable.name COLLATE DATABASE_DEFAULT FROM sys.services securable WHERE dp.class = 17 AND securable.service_id = dp.major_id
+                        UNION ALL
+                        SELECT 'REMOTE SERVICE BINDING', NULL, securable.name COLLATE DATABASE_DEFAULT FROM sys.remote_service_bindings securable WHERE dp.class = 18 AND securable.remote_service_binding_id = dp.major_id
+                        UNION ALL
+                        SELECT 'ROUTE', NULL, securable.name COLLATE DATABASE_DEFAULT FROM sys.routes securable WHERE dp.class = 19 AND securable.route_id = dp.major_id
+                        UNION ALL
+                        SELECT 'FULLTEXT CATALOG', NULL, securable.name COLLATE DATABASE_DEFAULT FROM sys.fulltext_catalogs securable WHERE dp.class = 23 AND securable.fulltext_catalog_id = dp.major_id
+                        UNION ALL
+                        SELECT 'SYMMETRIC KEY', NULL, securable.name COLLATE DATABASE_DEFAULT FROM sys.symmetric_keys securable WHERE dp.class = 24 AND securable.symmetric_key_id = dp.major_id
+                        UNION ALL
+                        SELECT 'CERTIFICATE', NULL, securable.name COLLATE DATABASE_DEFAULT FROM sys.certificates securable WHERE dp.class = 25 AND securable.certificate_id = dp.major_id
+                        UNION ALL
+                        SELECT 'ASYMMETRIC KEY', NULL, securable.name COLLATE DATABASE_DEFAULT FROM sys.asymmetric_keys securable WHERE dp.class = 26 AND securable.asymmetric_key_id = dp.major_id
+                        UNION ALL
+                        SELECT 'FULLTEXT STOPLIST', NULL, securable.name COLLATE DATABASE_DEFAULT FROM sys.fulltext_stoplists securable WHERE dp.class = 29 AND securable.stoplist_id = dp.major_id
+                    ) named
+                    -- A permission on the database itself needs no ON clause
+                    CROSS APPLY (SELECT CASE
+                        WHEN dp.class = 0 THEN ''
+                        WHEN dp.class = 1 THEN ' ON ' + ISNULL(QUOTENAME(SCHEMA_NAME(o.schema_id) COLLATE DATABASE_DEFAULT) + '.','') + QUOTENAME(OBJECT_NAME(dp.major_id)) + columnList.sqlText
+                        WHEN dp.class = 3 THEN ' ON Schema::' + QUOTENAME(ISNULL(SCHEMA_NAME(dp.major_id) COLLATE DATABASE_DEFAULT,''))
+                        ELSE ' ON ' + named.keyword + '::' + ISNULL(QUOTENAME(named.schemaName) + '.','') + QUOTENAME(named.name)
+                        END AS sqlText) onClause
 
                 $ExcludeSystemObjectssql
 

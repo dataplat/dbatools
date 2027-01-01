@@ -335,3 +335,110 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 }
+
+Describe $CommandName -Tag IntegrationTests {
+    Context "Statements for the database and for securables that are no objects" {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $classDbName = "dbatoolsci_permclass_$(Get-Random)"
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $classDbName
+
+            $splatClassQuery = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = $classDbName
+                EnableException = $true
+            }
+            $keyPassword = "$(New-Guid)aA1!"
+            $classSetupQueries = @(
+                "CREATE USER [odd's]]grantee] WITHOUT LOGIN",
+                "CREATE USER [odd's]]user] WITHOUT LOGIN",
+                "CREATE ROLE [odd's]]role]",
+                "CREATE APPLICATION ROLE [odd's]]approle] WITH PASSWORD = '$keyPassword'",
+                "CREATE TYPE dbo.[odd's]]type] FROM INT",
+                "CREATE XML SCHEMA COLLECTION dbo.[odd's]]xml] AS N'<xsd:schema xmlns:xsd=`"http://www.w3.org/2001/XMLSchema`"><xsd:element name=`"a`" type=`"xsd:string`"/></xsd:schema>'",
+                "CREATE MESSAGE TYPE [odd's]]message]",
+                "CREATE CONTRACT [odd's]]contract] ([odd's]]message] SENT BY ANY)",
+                "CREATE QUEUE dbo.testqueue",
+                "CREATE SERVICE [odd's]]service] ON QUEUE dbo.testqueue",
+                "CREATE REMOTE SERVICE BINDING [odd's]]binding] TO SERVICE 'remote' WITH USER = [odd's]]user]",
+                "CREATE ROUTE [odd's]]route] WITH ADDRESS = 'LOCAL'",
+                "CREATE CERTIFICATE [odd's]]cert] ENCRYPTION BY PASSWORD = '$keyPassword' WITH SUBJECT = 'dbatoolsci'",
+                "CREATE SYMMETRIC KEY [odd's]]symkey] WITH ALGORITHM = AES_256 ENCRYPTION BY PASSWORD = '$keyPassword'",
+                "CREATE ASYMMETRIC KEY [odd's]]asymkey] WITH ALGORITHM = RSA_2048 ENCRYPTION BY PASSWORD = '$keyPassword'",
+                "GRANT CREATE PROCEDURE TO [odd's]]grantee]",
+                "DENY CREATE TABLE TO [odd's]]grantee]",
+                "GRANT CREATE VIEW TO [odd's]]grantee] WITH GRANT OPTION",
+                "GRANT IMPERSONATE ON USER::[odd's]]user] TO [odd's]]grantee]",
+                "GRANT ALTER ON ROLE::[odd's]]role] TO [odd's]]grantee]",
+                "GRANT ALTER ON APPLICATION ROLE::[odd's]]approle] TO [odd's]]grantee]",
+                "DENY EXECUTE ON TYPE::dbo.[odd's]]type] TO [odd's]]grantee]",
+                "GRANT EXECUTE ON XML SCHEMA COLLECTION::dbo.[odd's]]xml] TO [odd's]]grantee]",
+                "GRANT CONTROL ON MESSAGE TYPE::[odd's]]message] TO [odd's]]grantee]",
+                "GRANT CONTROL ON CONTRACT::[odd's]]contract] TO [odd's]]grantee]",
+                "GRANT SEND ON SERVICE::[odd's]]service] TO [odd's]]grantee]",
+                "GRANT CONTROL ON REMOTE SERVICE BINDING::[odd's]]binding] TO [odd's]]grantee]",
+                "GRANT CONTROL ON ROUTE::[odd's]]route] TO [odd's]]grantee]",
+                "GRANT CONTROL ON CERTIFICATE::[odd's]]cert] TO [odd's]]grantee]",
+                "GRANT CONTROL ON SYMMETRIC KEY::[odd's]]symkey] TO [odd's]]grantee]",
+                "GRANT CONTROL ON ASYMMETRIC KEY::[odd's]]asymkey] TO [odd's]]grantee]",
+                "GRANT CONTROL ON ASSEMBLY::[Microsoft.SqlServer.Types] TO [odd's]]grantee]"
+            )
+            foreach ($classSetupQuery in $classSetupQueries) {
+                $null = Invoke-DbaQuery @splatClassQuery -Query $classSetupQuery
+            }
+
+            # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $classPermissions = Get-DbaPermission -SqlInstance $TestConfig.InstanceSingle -Database $classDbName | Where-Object Grantee -eq "odd's]grantee"
+            $classStateQuery = "SELECT CONCAT(class_desc, ' ', major_id, ' ', permission_name, ' ', state_desc) AS permission FROM sys.database_permissions WHERE USER_NAME(grantee_principal_id) = @grantee ORDER BY permission"
+            $classParameters = @{ grantee = "odd's]grantee" }
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $classDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "returns the securable and statements that can be run for <Name>" -ForEach @(
+            @{ Name = "a granted permission on the database"; Permission = "CREATE PROCEDURE"; Type = "DATABASE"; Securable = $null }
+            @{ Name = "a denied permission on the database"; Permission = "CREATE TABLE"; Type = "DATABASE"; Securable = $null }
+            @{ Name = "a permission with grant option on the database"; Permission = "CREATE VIEW"; Type = "DATABASE"; Securable = $null }
+            @{ Name = "a user"; Permission = "IMPERSONATE"; Type = "DATABASE_PRINCIPAL"; Securable = "odd's]user" }
+            @{ Name = "a role"; Permission = "ALTER"; Type = "DATABASE_PRINCIPAL"; Securable = "odd's]role" }
+            @{ Name = "an application role"; Permission = "ALTER"; Type = "DATABASE_PRINCIPAL"; Securable = "odd's]approle" }
+            @{ Name = "a type"; Permission = "EXECUTE"; Type = "TYPE"; Securable = "dbo.odd's]type" }
+            @{ Name = "an XML schema collection"; Permission = "EXECUTE"; Type = "XML_SCHEMA_COLLECTION"; Securable = "dbo.odd's]xml" }
+            @{ Name = "a message type"; Permission = "CONTROL"; Type = "MESSAGE_TYPE"; Securable = "odd's]message" }
+            @{ Name = "a contract"; Permission = "CONTROL"; Type = "SERVICE_CONTRACT"; Securable = "odd's]contract" }
+            @{ Name = "a service"; Permission = "SEND"; Type = "SERVICE"; Securable = "odd's]service" }
+            @{ Name = "a remote service binding"; Permission = "CONTROL"; Type = "REMOTE_SERVICE_BINDING"; Securable = "odd's]binding" }
+            @{ Name = "a route"; Permission = "CONTROL"; Type = "ROUTE"; Securable = "odd's]route" }
+            @{ Name = "a certificate"; Permission = "CONTROL"; Type = "CERTIFICATE"; Securable = "odd's]cert" }
+            @{ Name = "a symmetric key"; Permission = "CONTROL"; Type = "SYMMETRIC_KEYS"; Securable = "odd's]symkey" }
+            @{ Name = "an asymmetric key"; Permission = "CONTROL"; Type = "ASYMMETRIC_KEY"; Securable = "odd's]asymkey" }
+            @{ Name = "an assembly"; Permission = "CONTROL"; Type = "ASSEMBLY"; Securable = "Microsoft.SqlServer.Types" }
+        ) {
+            $expectedSecurable = if ($Securable) { $Securable } else { $classDbName }
+            $classRow = @($classPermissions | Where-Object { $PSItem.PermissionName -eq $Permission -and $PSItem.Securable -eq $expectedSecurable })
+            $classRow | Should -HaveCount 1
+            $classRow[0].SecurableType | Should -Be $Type
+
+            # SQL Server asks for CASCADE to revoke a permission with grant option
+            $cascade = if ($classRow[0].PermState -eq "GRANT_WITH_GRANT_OPTION") { " CASCADE" } else { "" }
+
+            # The statements are run, so the server decides whether they are right
+            $permissionsBefore = (Invoke-DbaQuery @splatClassQuery -Query $classStateQuery -SqlParameter $classParameters).permission
+            Invoke-DbaQuery @splatClassQuery -Query "$($classRow[0].RevokeStatement)$cascade"
+            (Invoke-DbaQuery @splatClassQuery -Query $classStateQuery -SqlParameter $classParameters).permission | Should -HaveCount ($permissionsBefore.Count - 1)
+            Invoke-DbaQuery @splatClassQuery -Query $classRow[0].GrantStatement
+            (Invoke-DbaQuery @splatClassQuery -Query $classStateQuery -SqlParameter $classParameters).permission | Should -Be $permissionsBefore
+        }
+    }
+}
