@@ -300,4 +300,54 @@ Describe $CommandName -Tag IntegrationTests {
             ($warningMessages | Out-String) | Should -Match "does not contain any data files"
         }
     }
+
+    Context "When the database name contains special characters and when more than one database is given" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $balanceRandom = Get-Random
+            $specialName = "dbatoolsci_it's]balance_$balanceRandom"
+            # The databases are processed in the order of their names, so the one that fails is the first one
+            $heapName = "dbatoolsci_heap_$balanceRandom"
+            $tableSql = @{
+                $specialName = "CREATE TABLE dbo.Balance (ID int IDENTITY PRIMARY KEY, Filler char(4000))"
+                $heapName    = "CREATE TABLE dbo.Balance (ID int IDENTITY, Filler char(4000))"
+            }
+            foreach ($newName in $specialName, $heapName) {
+                $newDb = New-DbaDatabase -SqlInstance $server -Name $newName
+                $null = $newDb.Query($tableSql[$newName])
+                $null = $newDb.Query("INSERT INTO dbo.Balance (Filler) SELECT TOP 1000 'x' FROM sys.all_columns")
+                $null = $newDb.Query("ALTER DATABASE [$($newName.Replace("]", "]]"))] ADD FILE (NAME = secondfile, FILENAME = '$defaultdata\$($newName.Replace("'", "''"))_2.ndf')")
+            }
+            $server.Databases.Refresh()
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $null = Remove-DbaDatabase -SqlInstance $server -Database $specialName, $heapName -EnableException
+        }
+
+        It "Checks the disk space and balances the database" {
+            $results = Invoke-DbaBalanceDataFiles -SqlInstance $server -Database $specialName -RebuildOffline
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Database | Should -Be $specialName
+            $results.Success | Should -BeTrue
+            $results.DataFilesEnd[1].UsedSpace.Kilobyte | Should -BeGreaterThan $results.DataFilesStart[1].UsedSpace.Kilobyte
+        }
+
+        It "Processes every database and reports the result of each" {
+            $results = Invoke-DbaBalanceDataFiles -SqlInstance $server -Database $specialName, $heapName -RebuildOffline -Force -WarningAction SilentlyContinue
+            $WarnVar | Should -BeLike "*does not contain any indexes*"
+            $results.Count | Should -Be 2
+            ($results | Where-Object Database -eq $heapName).Success | Should -BeFalse
+            ($results | Where-Object Database -eq $specialName).Success | Should -BeTrue
+        }
+
+        It "Warns when one of the databases does not exist" {
+            $results = Invoke-DbaBalanceDataFiles -SqlInstance $server -Database $specialName, "dbatoolsci_missing_$balanceRandom" -RebuildOffline -Force -WarningAction SilentlyContinue
+            $WarnVar | Should -BeLike "*databases cannot be found*"
+            $results | Should -BeNullOrEmpty
+        }
+    }
 }
