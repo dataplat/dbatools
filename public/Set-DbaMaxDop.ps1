@@ -32,7 +32,7 @@ function Set-DbaMaxDop {
         Common values are 1 (disable parallelism), 2-4 (typical OLTP), or higher values for data warehouse workloads.
 
     .PARAMETER AllDatabases
-        Applies database-scoped MaxDOP settings to all databases on the instance. Only works on SQL Server 2016 and higher.
+        Applies database-scoped MaxDOP settings to all user databases on the instance. The instance-level setting stays as it is. Only works on SQL Server 2016 and higher.
         Use this when you want consistent MaxDOP values across all databases rather than relying on instance-level settings.
         Cannot be combined with Database or ExcludeDatabase parameters.
 
@@ -108,7 +108,7 @@ function Set-DbaMaxDop {
     .EXAMPLE
         PS C:\> Set-DbaMaxDop -SqlInstance sql2016 -AllDatabases
 
-        Set recommended Max DOP for all databases on server sql2016.
+        Set recommended Max DOP for all user databases on server sql2016.
 
     #>
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium')]
@@ -132,7 +132,8 @@ function Set-DbaMaxDop {
     }
 
     process {
-        if (Test-Bound -Min 2 -ParameterName Database, AllDatabases, ExcludeDatabase) {
+        # -AllDatabases:$false is the same as leaving it out, so the value counts and not whether the switch is given
+        if ((Test-Bound -Min 2 -ParameterName Database, ExcludeDatabase) -or ($AllDatabases -and (Test-Bound -ParameterName Database, ExcludeDatabase))) {
             Stop-Function -Category InvalidArgument -Message "-Database, -AllDatabases and -ExcludeDatabase are mutually exclusive. Please choose only one."
             return
         }
@@ -159,7 +160,8 @@ function Set-DbaMaxDop {
         foreach ($instance in $instances) {
             # Reuse the connection that Test-DbaMaxDop already established, so that a server object passed
             # to SqlInstance (or piped in) keeps its credentials instead of being rebuilt from its name only.
-            $connectTarget = ($InputObject | Where-Object { $_.SqlInstance -eq $instance } | Select-Object -First 1).Server
+            $instanceRows = $InputObject | Where-Object { $_.SqlInstance -eq $instance }
+            $connectTarget = ($instanceRows | Select-Object -First 1).Server
             if ($null -eq $connectTarget) {
                 $connectTarget = $instance
             }
@@ -177,33 +179,29 @@ function Set-DbaMaxDop {
             if ($server.versionMajor -ge 13) {
                 Write-Message -Level Verbose -Message "Server '$instance' supports Max DOP configuration per database."
 
-                if ((Test-Bound -ParameterName Database, ExcludeDatabase -not)) {
+                if ((Test-Bound -ParameterName Database, ExcludeDatabase -not) -and -not $AllDatabases) {
                     #Set at instance level
-                    $InputObject = $InputObject | Where-Object { $_.DatabaseMaxDop -eq "N/A" }
+                    $instanceRows = $instanceRows | Where-Object { $_.DatabaseMaxDop -eq "N/A" }
                 } else {
                     $dbScopedConfiguration = $true
 
-                    if ((Test-Bound -Not -ParameterName AllDatabases) -and (Test-Bound -ParameterName Database)) {
-                        $InputObject = $InputObject | Where-Object { $_.Database -in $Database }
-                    } elseif ((Test-Bound -Not -ParameterName AllDatabases) -and (Test-Bound -ParameterName ExcludeDatabase)) {
-                        $InputObject = $InputObject | Where-Object { $_.Database -notin $ExcludeDatabase }
-                    } else {
-                        if (Test-Bound -ParameterName AllDatabases) {
-                            $InputObject = $InputObject | Where-Object { $_.DatabaseMaxDop -ne "N/A" }
-                        } else {
-                            $InputObject = $InputObject | Where-Object { $_.DatabaseMaxDop -eq "N/A" }
-                            $dbScopedConfiguration = $false
-                        }
+                    # The row of the instance is no database
+                    $instanceRows = $instanceRows | Where-Object { $_.DatabaseMaxDop -ne "N/A" }
+
+                    if (Test-Bound -ParameterName Database) {
+                        $instanceRows = $instanceRows | Where-Object { $_.Database -in $Database }
+                    } elseif (Test-Bound -ParameterName ExcludeDatabase) {
+                        $instanceRows = $instanceRows | Where-Object { $_.Database -notin $ExcludeDatabase }
                     }
                 }
             } else {
-                if ((Test-Bound -ParameterName database) -or (Test-Bound -ParameterName AllDatabases)) {
+                if ((Test-Bound -ParameterName Database, ExcludeDatabase) -or $AllDatabases) {
                     Write-Message -Level Warning -Message "Server '$instance' (v$($server.versionMajor)) does not support Max DOP configuration at the database level. Remember that this option is only available from SQL Server 2016 (v13). Run the command again without using database related parameters. Skipping."
                     Continue
                 }
             }
 
-            foreach ($row in $InputObject | Where-Object { $_.SqlInstance -eq $instance }) {
+            foreach ($row in $instanceRows) {
                 if ($UseRecommended -and ($row.RecommendedMaxDop -eq $row.CurrentInstanceMaxDop) -and !($dbScopedConfiguration)) {
                     Write-Message -Level Verbose -Message "$instance is configured properly. No change required."
                     Continue

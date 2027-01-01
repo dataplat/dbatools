@@ -32,6 +32,54 @@ Describe $CommandName -Tag UnitTests {
             Should -Invoke Stop-Function -Times 1 -Exactly -ModuleName dbatools
         }
     }
+
+    Context "Database parameters on an instance without database scoped configurations" {
+        BeforeDiscovery {
+            $databaseParameterCases = @(
+                @{
+                    ParameterName  = "Database"
+                    ParameterValue = "dbatoolsci_db"
+                },
+                @{
+                    ParameterName  = "ExcludeDatabase"
+                    ParameterValue = "dbatoolsci_db"
+                },
+                @{
+                    ParameterName  = "AllDatabases"
+                    ParameterValue = $true
+                }
+            )
+        }
+
+        BeforeAll {
+            # An instance before SQL Server 2016, which Test-DbaMaxDop returns as one row without databases
+            Mock Test-SqlSa { $true } -ModuleName dbatools
+            Mock Connect-DbaInstance { [PSCustomObject]@{ VersionMajor = 12 } } -ModuleName dbatools
+            Mock Test-DbaMaxDop {
+                [PSCustomObject]@{
+                    SqlInstance           = "sql2014"
+                    Database              = "N/A"
+                    DatabaseMaxDop        = "N/A"
+                    CurrentInstanceMaxDop = 0
+                    RecommendedMaxDop     = 4
+                    Server                = $null
+                }
+            } -ModuleName dbatools
+        }
+
+        It "warns and leaves the instance alone with -<ParameterName>" -ForEach $databaseParameterCases {
+            $splatOldVersion = @{
+                SqlInstance    = "sql2014"
+                MaxDop         = 3
+                WarningAction  = "SilentlyContinue"
+                $ParameterName = $ParameterValue
+            }
+            $oldVersionResults = Set-DbaMaxDop @splatOldVersion
+            $oldVersionResults | Should -BeNullOrEmpty
+            $WarnVar | Should -HaveCount 1
+            $WarnVar | Should -BeLike "*does not support Max DOP configuration at the database level*"
+        }
+    }
 }
 
 Describe $CommandName -Tag IntegrationTests {
@@ -120,6 +168,115 @@ Describe $CommandName -Tag IntegrationTests {
         It "Alters the passed connection instead of building a new one" {
             # If a second connection had been opened, the passed object would still hold the old cached value.
             $connectedServer.Configuration.MaxDegreeOfParallelism.ConfigValue | Should -Be $targetMaxDop
+        }
+    }
+
+    Context "Selects the databases and leaves the instance alone" {
+        BeforeAll {
+            $maxDopServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti2
+            $splatNewMaxDop = @{
+                SqlInstance = $TestConfig.InstanceMulti2
+                MaxDop      = 3
+            }
+            $splatStartDatabases = @{
+                SqlInstance = $TestConfig.InstanceMulti2
+                MaxDop      = 1
+                Database    = $dbs
+            }
+
+            function Get-StoredMaxDop {
+                # What the server holds: one entry per test database and one for the instance
+                $storedMaxDop = @{ }
+                $storedMaxDop["Instance"] = $maxDopServer.Query("SELECT CAST(value AS INT) AS MaxDop FROM sys.configurations WHERE name = 'max degree of parallelism'").MaxDop
+                foreach ($storedDb in $dbs) {
+                    $storedMaxDop[$storedDb] = $maxDopServer.Query("SELECT CAST(value AS INT) AS MaxDop FROM sys.database_scoped_configurations WHERE name = 'MAXDOP'", $storedDb).MaxDop
+                }
+                $storedMaxDop
+            }
+        }
+
+        BeforeEach {
+            $null = Set-DbaMaxDop -SqlInstance $TestConfig.InstanceMulti2 -MaxDop 2
+            $null = Set-DbaMaxDop @splatStartDatabases
+        }
+
+        It "Sets every database with -AllDatabases" {
+            $results = Set-DbaMaxDop @splatNewMaxDop -AllDatabases
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Database | Should -Not -Contain "N/A"
+            $stored = Get-StoredMaxDop
+            $stored["Instance"] | Should -Be 2
+            foreach ($db in $dbs) {
+                $results.Database | Should -Contain $db
+                $stored[$db] | Should -Be 3
+            }
+        }
+
+        It "Sets every database with -AllDatabases when Test-DbaMaxDop is piped in" {
+            $results = Test-DbaMaxDop -SqlInstance $TestConfig.InstanceMulti2 | Set-DbaMaxDop -MaxDop 3 -AllDatabases
+            $WarnVar | Should -BeNullOrEmpty
+            $stored = Get-StoredMaxDop
+            $stored["Instance"] | Should -Be 2
+            foreach ($db in $dbs) {
+                $results.Database | Should -Contain $db
+                $stored[$db] | Should -Be 3
+            }
+        }
+
+        It "Sets the databases of every instance with -AllDatabases" {
+            $splatTwoInstances = @{
+                SqlInstance  = $TestConfig.InstanceMulti1, $TestConfig.InstanceMulti2
+                MaxDop       = 3
+                AllDatabases = $true
+            }
+            $results = Set-DbaMaxDop @splatTwoInstances
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Database | Should -Not -Contain "N/A"
+            foreach ($db in $dbs) {
+                @($results | Where-Object Database -eq $db) | Should -HaveCount 2
+            }
+        }
+
+        It "Changes nothing with -AllDatabases and -WhatIf" {
+            $null = Set-DbaMaxDop @splatNewMaxDop -AllDatabases -WhatIf
+            $WarnVar | Should -BeNullOrEmpty
+            $stored = Get-StoredMaxDop
+            $stored["Instance"] | Should -Be 2
+            foreach ($db in $dbs) {
+                $stored[$db] | Should -Be 1
+            }
+        }
+
+        It "Sets the instance and no database with -AllDatabases:`$false" {
+            $null = Set-DbaMaxDop @splatNewMaxDop -AllDatabases:$false
+            $WarnVar | Should -BeNullOrEmpty
+            $stored = Get-StoredMaxDop
+            $stored["Instance"] | Should -Be 3
+            foreach ($db in $dbs) {
+                $stored[$db] | Should -Be 1
+            }
+        }
+
+        It "Takes -Database together with -AllDatabases:`$false" {
+            $results = Set-DbaMaxDop @splatNewMaxDop -Database $singledb -AllDatabases:$false
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Database | Should -Be $singledb
+            $stored = Get-StoredMaxDop
+            $stored["Instance"] | Should -Be 2
+            foreach ($db in $dbs) {
+                $stored[$db] | Should -Be $(if ($db -eq $singledb) { 3 } else { 1 })
+            }
+        }
+
+        It "Sets every other database with -ExcludeDatabase, without a warning" {
+            $results = Set-DbaMaxDop @splatNewMaxDop -ExcludeDatabase $singledb
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Database | Should -Not -Contain "N/A"
+            $stored = Get-StoredMaxDop
+            $stored["Instance"] | Should -Be 2
+            foreach ($db in $dbs) {
+                $stored[$db] | Should -Be $(if ($db -eq $singledb) { 1 } else { 3 })
+            }
         }
     }
 
