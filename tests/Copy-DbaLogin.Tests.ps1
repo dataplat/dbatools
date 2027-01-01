@@ -605,7 +605,7 @@ SELECT CONVERT(varchar(200), SUSER_SID('$forceLogin'), 1) AS LoginSid,
             # A login of its own that owns nothing. The SID it has on the source belongs to another login of the
             # destination, so the create fails.
             $null = New-DbaLogin -SqlInstance $forceSource -Login $forceCollisionLogin -SecurePassword $forcePassword
-            $collisionSid = $forceSource.ConnectionContext.ExecuteScalar("SELECT CONVERT(varchar(200), SUSER_SID('$forceCollisionLogin'), 1)")
+            $collisionSid = $forceSource.ConnectionContext.ExecuteScalar("SELECT SUSER_SID('$forceCollisionLogin')")
             $null = New-DbaLogin -SqlInstance $forceServer -Login $forceCollisionLogin -SecurePassword $forcePassword
             $null = New-DbaLogin -SqlInstance $forceServer -Login $forceOtherLogin -SecurePassword $forcePassword -Sid $collisionSid
             $WarnVar | Should -BeNullOrEmpty
