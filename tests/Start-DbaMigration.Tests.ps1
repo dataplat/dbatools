@@ -604,6 +604,67 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    # Before the next context, which leaves databases of the source offline
+    Context "When the owner of a TRUSTWORTHY database gets its login after the databases" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $trustDb = "dbatoolsci_migrationtrust$random"
+            $trustOwner = "dbatoolsci_migrationowner$random"
+            $splatTrustLogin = @{
+                SqlInstance    = $TestConfig.InstanceCopy1
+                Login          = $trustOwner
+                SecurePassword = ConvertTo-SecureString "P@ssw0rd$random!" -AsPlainText -Force
+            }
+            $null = New-DbaLogin @splatTrustLogin
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query "CREATE DATABASE $trustDb"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query "ALTER AUTHORIZATION ON DATABASE::$trustDb TO $trustOwner; ALTER DATABASE $trustDb SET TRUSTWORTHY ON"
+
+            # The migration copies every login of the source. Here only the owner of the database is copied.
+            $global:dbatoolsciTrustLogin = @{
+                Source      = $TestConfig.InstanceCopy1
+                Destination = $TestConfig.InstanceCopy2
+                Login       = $trustOwner
+            }
+            $realCopyLogin = Get-Command -Name Copy-DbaLogin -Module dbatools
+            $global:dbatoolsciCopyLogin = $realCopyLogin.ScriptBlock
+            Mock -CommandName Copy-DbaLogin -ModuleName dbatools -MockWith {
+                $splatOwnerOnly = $global:dbatoolsciTrustLogin
+                & $global:dbatoolsciCopyLogin @splatOwnerOnly
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatTrustMigration = @{
+                Force         = $true
+                Source        = $TestConfig.InstanceCopy1
+                Destination   = $TestConfig.InstanceCopy2
+                BackupRestore = $true
+                SharedPath    = $backupPath
+                Exclude       = "SpConfigure", "SysDbUserObjects", "AgentServer", "CentralManagementServer", "ExtendedEvents", "PolicyManagement", "ResourceGovernor", "Endpoints", "ServerAuditSpecifications", "Audits", "LinkedServers", "SystemTriggers", "DataCollector", "DatabaseMail", "BackupDevices", "Credentials", "StartupProcedures", "MasterCertificates", "CustomErrors", "ServerRoles", "ExtendedStoredProcedures", "SsisCatalog"
+                WarningAction = "SilentlyContinue"
+            }
+            $trustResults = Start-DbaMigration @splatTrustMigration
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Database $trustDb
+            $null = Get-DbaLogin -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Login $trustOwner | Remove-DbaLogin
+            Remove-Variable -Name dbatoolsciTrustLogin, dbatoolsciCopyLogin -Scope Global
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Ends with the owner and TRUSTWORTHY of the source" {
+            ($trustResults | Where-Object Name -eq $trustDb | Where-Object Type -like "Database*").Status | Should -Be "Successful"
+            $trustState = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query "SELECT SUSER_SNAME(owner_sid) AS OwnerName, is_trustworthy_on AS Trustworthy FROM sys.databases WHERE name = '$trustDb'"
+            $trustState.OwnerName | Should -Be $trustOwner
+            $trustState.Trustworthy | Should -BeTrue
+        }
+    }
+
     Context "When using SetSourceOffline parameter" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true

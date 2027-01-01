@@ -8,7 +8,7 @@ function Copy-DbaDatabase {
 
         Offers two migration methods: backup/restore (safer, supports cross-version migrations) and detach/attach (faster, requires same SQL Server version). The backup/restore method creates copy-only backups to avoid breaking your existing backup chain, while detach/attach physically moves database files via administrative shares.
 
-        Automatically handles file path mapping, preserves database properties like ownership chaining and trustworthy settings, and includes safety checks for Availability Groups, mirroring, and replication. By default, databases are placed in the destination server's default data and log directories, but you can preserve the original folder structure or, with backup/restore, name the data, log and FILESTREAM directories.
+        Automatically handles file path mapping, preserves database properties like ownership chaining and trustworthy settings (TRUSTWORTHY is not carried over when the owner has no login on the destination and has to be replaced), and includes safety checks for Availability Groups, mirroring, and replication. By default, databases are placed in the destination server's default data and log directories, but you can preserve the original folder structure or, with backup/restore, name the data, log and FILESTREAM directories.
 
         Works with named instances, clusters, SQL Server Express Edition, and Azure blob storage for cloud scenarios. Supports multiple destination servers, database renaming, and batch operations for migrating multiple databases efficiently.
 
@@ -636,7 +636,7 @@ function Copy-DbaDatabase {
 
             if ($null -eq $server.Logins.Item($dbOwner)) {
                 try {
-                    $dbOwner = ($destServer.logins | Where-Object {
+                    $dbOwner = ($server.logins | Where-Object {
                             $_.id -eq 1
                         }).Name
                 } catch {
@@ -1295,6 +1295,7 @@ function Copy-DbaDatabase {
                     if ($sourceServer.VersionMajor -ge 9) {
                         $sourceDbOwnerChaining = $sourceServer.Databases[$dbName].DatabaseOwnershipChaining
                         $sourceDbTrustworthy = $sourceServer.Databases[$dbName].Trustworthy
+                        $sourceDbOwnerInfo = Get-DatabaseOwnerInfo -Server $sourceServer -Database $dbName
                         $sourceDbBrokerEnabled = $sourceServer.Databases[$dbName].BrokerEnabled
                     }
 
@@ -1582,10 +1583,11 @@ function Copy-DbaDatabase {
                             $null = $sourceFileStructure.Add($file.Physical)
                         }
 
+                        # For the reattach, so this is a login of the source, whatever logins the destination has
                         $dbOwner = $sourceServer.Databases[$dbName].Owner
 
-                        if ($null -eq $dbOwner -or $destServer.Logins.Name -notcontains $dbOwner) {
-                            $dbOwner = Get-SaLoginName -SqlInstance $destServer
+                        if (-not $dbOwner -or $sourceServer.Logins.Name -notcontains $dbOwner) {
+                            $dbOwner = Get-SaLoginName -SqlInstance $sourceServer
                         }
 
                         if ($Pscmdlet.ShouldProcess($destinstance, "Detach $dbName from $source and attach, then update dbowner")) {
@@ -1600,7 +1602,11 @@ function Copy-DbaDatabase {
 
                                 if ($result -eq $true) {
                                     $sourceServer.Databases[$dbName].DatabaseOwnershipChaining = $sourceDbOwnerChaining
-                                    $sourceServer.Databases[$dbName].Trustworthy = $sourceDbTrustworthy
+                                    if (-not $sourceDbTrustworthy -or (Test-DatabaseOwnerKept -Server $sourceServer -Database $dbName -OwnerInfo $sourceDbOwnerInfo)) {
+                                        $sourceServer.Databases[$dbName].Trustworthy = $sourceDbTrustworthy
+                                    } else {
+                                        Write-Message -Level Warning -Message "TRUSTWORTHY is left off for $dbName on $source, because the database could not be reattached with its owner $($sourceDbOwnerInfo.Name)."
+                                    }
                                     $sourceServer.Databases[$dbName].BrokerEnabled = $sourceDbBrokerEnabled
                                     $sourceServer.Databases[$dbName].Alter()
 
@@ -1645,6 +1651,7 @@ function Copy-DbaDatabase {
                     $NewDatabase = Get-DbaDatabase -SqlInstance $destServer -database $destinationDbName
 
                     $propfailures = @()
+                    $trustworthyNote = $null
 
                     # restore potentially lost settings
                     if ($destServer.VersionMajor -ge 9 -and $NoRecovery -eq $false) {
@@ -1664,9 +1671,14 @@ function Copy-DbaDatabase {
                         if ($sourceDbTrustworthy -ne $NewDatabase.Trustworthy) {
                             if ($Pscmdlet.ShouldProcess($destinstance, "Updating Trustworthy on $destinationDbName")) {
                                 try {
-                                    $NewDatabase.Trustworthy = $sourceDbTrustworthy
-                                    $NewDatabase.Alter()
-                                    Write-Message -Level Verbose -Message "Successfully updated Trustworthy to $sourceDbTrustworthy for $destinationDbName on $destinstance"
+                                    if (-not $sourceDbTrustworthy -or (Test-DatabaseOwnerKept -Server $destServer -Database $destinationDbName -OwnerInfo $sourceDbOwnerInfo)) {
+                                        $NewDatabase.Trustworthy = $sourceDbTrustworthy
+                                        $NewDatabase.Alter()
+                                        Write-Message -Level Verbose -Message "Successfully updated Trustworthy to $sourceDbTrustworthy for $destinationDbName on $destinstance"
+                                    } else {
+                                        $trustworthyNote = "TRUSTWORTHY is not carried over, because the owner $($sourceDbOwnerInfo.Name) was replaced"
+                                        Write-Message -Level Warning -Message "${trustworthyNote}: $destinationDbName on $destinstance. Set the owner first and then TRUSTWORTHY, if the database needs it."
+                                    }
                                 } catch {
                                     Write-Message -Level Warning -Message "Failed to update Trustworthy to $sourceDbTrustworthy for $destinationDbName on $destinstance."
                                     $propfailures += "Trustworthy"
@@ -1716,6 +1728,9 @@ function Copy-DbaDatabase {
                         if ($propfailures.Count -gt 0) {
                             $propfailure = $propfailures -join ", "
                             $copyDatabaseStatus.Notes = "Failed to apply the following properties: $propfailure"
+                        }
+                        if ($trustworthyNote) {
+                            $copyDatabaseStatus.Notes = (@($copyDatabaseStatus.Notes, $trustworthyNote) | Where-Object { $PSItem }) -join ". "
                         }
 
                         $copyDatabaseStatus | Select-DefaultView -Property DateTime, SourceServer, DestinationServer, Name, Type, Status, Notes -TypeName MigrationObject
