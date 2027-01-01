@@ -547,13 +547,53 @@ Describe $CommandName -Tag IntegrationTests {
 
         It "Replaces the login when nothing fails" {
             $splatKept.DefaultDatabase = "tempdb"
+            $splatKept.Disabled = $true
+            $splatKept.DenyWindowsLogin = $true
+            $splatKept.PasswordMustChange = $true
             $result = New-DbaLogin @splatKept
             $WarnVar | Should -BeNullOrEmpty
             $keptServer.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT") | Should -Be 0
             $result.DefaultDatabase | Should -Be "tempdb"
+            $result.IsDisabled | Should -BeTrue
+            $result.DenyWindowsLogin | Should -BeTrue
+            $result.MustChangePassword | Should -BeTrue
             $newSid = & $getSid $keptName
             $newSid | Should -Not -BeNullOrEmpty
             $newSid | Should -Not -Be $keptSid
+        }
+    }
+
+    Context "When the credential does not exist" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $noCredentialSuffix = Get-Random
+            $noCredentialLogin = "dbatoolsci_nocred$noCredentialSuffix"
+            $noCredentialCertificate = "dbatoolsci_nocredcert$noCredentialSuffix"
+            $null = New-DbaDbCertificate -SqlInstance $server1 -Name $noCredentialCertificate
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            & $removeLogin $server1 $noCredentialLogin
+            $null = $server1.Query("DROP CERTIFICATE [$noCredentialCertificate]", "master")
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Does not leave a login without the credential with -EnableException" {
+            $splatNoCredential = @{
+                SqlInstance      = $server1
+                Login            = $noCredentialLogin
+                MapToCertificate = $noCredentialCertificate
+                MapToCredential  = "dbatoolsci_missing$noCredentialSuffix"
+                EnableException  = $true
+            }
+            { New-DbaLogin @splatNoCredential } | Should -Throw
+            & $getSid $noCredentialLogin | Should -BeNullOrEmpty
         }
     }
 
@@ -694,7 +734,7 @@ Describe $CommandName -Tag IntegrationTests {
                 $result = New-DbaLogin @splatWeak
 
                 $result | Should -BeNullOrEmpty
-                $WarnVar | Should -Not -BeNullOrEmpty
+                $WarnVar | Should -BeLike "*Failed to add $failedLogin*"
                 $failedSid | Should -Not -BeNullOrEmpty
                 $azureMaster.Query($sidQuery).sid | Should -Be $failedSid
             } finally {

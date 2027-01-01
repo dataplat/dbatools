@@ -537,6 +537,7 @@ function New-DbaLogin {
 
                         Write-Message -Level Verbose -Message "Adding as login type $loginType"
 
+                        $credentialFailed = $false
                         # Attempt to add login using SMO, then T-SQL
                         try {
                             if ($loginType -in ("WindowsUser", "WindowsGroup", "AsymmetricKey", "Certificate", "ExternalUser", "ExternalGroup")) {
@@ -552,12 +553,17 @@ function New-DbaLogin {
                                 try {
                                     $newLogin.AddCredential($currentCredential)
                                 } catch {
+                                    $credentialFailed = $true
                                     $newLogin.Drop()
                                     Stop-Function -Message "Failed to add $loginName to $instance." -Category InvalidOperation -ErrorRecord $_ -Target $instance -Continue
                                 }
                             }
                             Write-Message -Level Verbose -Message "Successfully added $loginName to $instance."
                         } catch {
+                            if ($credentialFailed) {
+                                # With EnableException the failure ends up here. The T-SQL below would create the login without the credential.
+                                throw
+                            }
                             Write-Message -Level Verbose -Message "Failed to create $loginName on $instance using SMO, trying T-SQL."
                             try {
                                 if ($loginType -eq 'AsymmetricKey') { $sql = "CREATE LOGIN $quotedLoginName FROM ASYMMETRIC KEY [" + "$currentAsymmetricKey".Replace("]", "]]") + "]" }
@@ -591,13 +597,6 @@ function New-DbaLogin {
                             } catch {
                                 Stop-Function -Message "Failed to configure $loginName on $instance after creation." -Category InvalidOperation -ErrorRecord $_ -Target $instance -Continue
                             }
-                        }
-
-                        if ($replaceOpen) {
-                            if ($ownsTransaction) {
-                                $server.ConnectionContext.CommitTransaction()
-                            }
-                            $replaceOpen = $false
                         }
 
                         #Process the Disabled property
@@ -647,6 +646,14 @@ function New-DbaLogin {
                             } catch {
                                 Write-Message -Level Verbose -Message "Failed to marked as must change password in $loginName on $instance using SMO."
                             }
+                        }
+
+                        # Only now, so a login that could not be disabled or denied does not take the place of the existing one.
+                        if ($replaceOpen) {
+                            if ($ownsTransaction) {
+                                $server.ConnectionContext.CommitTransaction()
+                            }
+                            $replaceOpen = $false
                         }
 
                         #Display results
