@@ -37,6 +37,15 @@ Describe $CommandName -Tag IntegrationTests {
         # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
         $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
+        # BeforeAll disables Hadr and only a forced restart brings it back. If just the test without the restart ran,
+        # the setting is changed but the running engine still has Hadr disabled, so the engine itself is asked.
+        $hadrServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceHadr -NonPooledConnection
+        $hadrIsRunning = $hadrServer.IsHadrEnabled
+        $null = $hadrServer | Disconnect-DbaInstance
+        if (-not $hadrIsRunning) {
+            $null = Enable-DbaAgHadr -SqlInstance $TestConfig.InstanceHadr -Force
+        }
+
         # The Agent test stops the Agent, so make sure it is running again whatever happened in between. Collected first,
         # because Start-DbaService with nothing piped in falls back to the local machine.
         $stoppedAgent = Get-DbaService -SqlInstance $TestConfig.InstanceHadr -Type Agent | Where-Object State -ne "Running"
@@ -72,7 +81,7 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         It "Does not restart the engine with -Force:`$false" {
-            # The tests above leave Hadr as this command sets it, so nothing waits for a restart afterwards.
+            # If this test runs alone, Hadr waits for a restart afterwards, which AfterAll does.
             $processIdBefore = (Get-DbaService -SqlInstance $TestConfig.InstanceHadr -Type Engine).ProcessId
             $results = Enable-DbaAgHadr -SqlInstance $TestConfig.InstanceHadr -Force:$false -WarningAction SilentlyContinue
             $WarnVar | Should -BeLike "*You must restart the SQL Server for it to take effect*"
