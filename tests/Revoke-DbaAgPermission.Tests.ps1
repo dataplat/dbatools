@@ -82,4 +82,54 @@ Describe $CommandName -Tag IntegrationTests {
             $capturedSql | Where-Object { $PSItem -match "ALTER AVAILABILITY GROUP \[$agname\] DENY CREATE ANY DATABASE" } | Should -Not -BeNullOrEmpty
         }
     }
+
+    Context "When a login does not exist" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A Windows group that every computer has, so a login could be created for it
+            $missingGroup = "BUILTIN\Guests"
+            if (Get-DbaLogin -SqlInstance $TestConfig.InstanceHadr -Login $missingGroup) {
+                throw "The instance already has a login for $missingGroup"
+            }
+            $endpointPermission = @"
+SELECT COUNT(*)
+FROM sys.server_permissions AS p
+JOIN sys.server_principals AS l ON l.principal_id = p.grantee_principal_id
+WHERE p.class_desc = 'ENDPOINT' AND p.type = 'CO' AND l.name = 'tester'
+"@
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        BeforeEach {
+            $null = Grant-DbaAgPermission -SqlInstance $TestConfig.InstanceHadr -Login tester -Type Endpoint -Permission Connect -EnableException
+        }
+
+        AfterEach {
+            Get-DbaLogin -SqlInstance $TestConfig.InstanceHadr -Login $missingGroup | Remove-DbaLogin -EnableException
+        }
+
+        It "Warns and does not create the login" {
+            $results = Revoke-DbaAgPermission -SqlInstance $TestConfig.InstanceHadr -Login $missingGroup -Type Endpoint -WarningAction SilentlyContinue
+            $WarnVar | Should -BeLike "*Login $missingGroup does not exist*"
+            $results | Should -BeNullOrEmpty
+            Get-DbaLogin -SqlInstance $TestConfig.InstanceHadr -Login $missingGroup | Should -BeNullOrEmpty
+        }
+
+        It "Still revokes the permission from the logins that exist" {
+            Invoke-DbaQuery -SqlInstance $TestConfig.InstanceHadr -Query $endpointPermission -As SingleValue | Should -Be 1
+            $results = Revoke-DbaAgPermission -SqlInstance $TestConfig.InstanceHadr -Login $missingGroup, tester -Type Endpoint -WarningAction SilentlyContinue
+            $WarnVar | Should -BeLike "*Login $missingGroup does not exist*"
+            $results.Name | Should -Be "tester"
+            $results.Status | Should -Be "Success"
+            Get-DbaLogin -SqlInstance $TestConfig.InstanceHadr -Login $missingGroup | Should -BeNullOrEmpty
+            Invoke-DbaQuery -SqlInstance $TestConfig.InstanceHadr -Query $endpointPermission -As SingleValue | Should -Be 0
+        }
+
+        It "Throws with -EnableException and does not create the login" {
+            { Revoke-DbaAgPermission -SqlInstance $TestConfig.InstanceHadr -Login $missingGroup -Type Endpoint -EnableException } | Should -Throw "*does not exist*"
+            Get-DbaLogin -SqlInstance $TestConfig.InstanceHadr -Login $missingGroup | Should -BeNullOrEmpty
+        }
+    }
 }

@@ -19,7 +19,7 @@ function Revoke-DbaAgPermission {
     .PARAMETER Login
         Specifies the SQL Server logins or Windows accounts to remove permissions from. Required when using the SqlInstance parameter.
         Use this when you need to revoke access from service accounts, developers, or other principals that no longer need endpoint or availability group permissions.
-        If the specified login doesn't exist, the function will attempt to create it first.
+        A login that does not exist on an instance is skipped with a warning.
 
     .PARAMETER AvailabilityGroup
         Specifies which availability groups to target for permission revocation. Required when using Type 'AvailabilityGroup'.
@@ -145,15 +145,17 @@ function Revoke-DbaAgPermission {
                 }
             }
             if ($Login) {
-                $InputObject += Get-DbaLogin -SqlInstance $server -SqlCredential $SqlCredential -Login $Login
+                # The names are compared as the server compares them, as in Get-DbaLogin.
+                try {
+                    $nameComparer = $server.GetStringComparer()
+                } catch {
+                    Stop-Function -Message "Could not get the string comparer of $instance to match the names of the logins" -ErrorRecord $_ -Target $instance -Continue
+                }
+                $instanceLogins = @(Get-DbaLogin -SqlInstance $server -SqlCredential $SqlCredential -Login $Login)
+                $InputObject += $instanceLogins
                 foreach ($account in $Login) {
-                    if ($account -notin $InputObject.Name) {
-                        try {
-                            $InputObject += New-DbaLogin -SqlInstance $server -Login $account -EnableException
-                        } catch {
-                            Stop-Function -Message "Failure" -ErrorRecord $_ -Target $instance
-                            return
-                        }
+                    if (-not ($instanceLogins | Where-Object { $nameComparer.Compare($PSItem.Name, $account) -eq 0 })) {
+                        Stop-Function -Message "Login $account does not exist on $instance, there is nothing to revoke" -Target $instance -Continue
                     }
                 }
             }
@@ -187,7 +189,7 @@ function Revoke-DbaAgPermission {
                                 Status       = "Success"
                             }
                         } catch {
-                            Stop-Function -Message "Failure" -ErrorRecord $_ -Target $ag -Continue
+                            Stop-Function -Message "Failure" -ErrorRecord $_ -Target $account -Continue
                         }
                     }
                 }
