@@ -189,6 +189,8 @@ function Invoke-DbaDiagnosticQuery {
     )
     begin {
         $ProgressId = Get-Random
+        $first = $true
+        $selectionCancelled = $false
 
         function Invoke-DiagnosticQuerySelectionHelper {
             [CmdletBinding()]
@@ -244,6 +246,8 @@ function Invoke-DbaDiagnosticQuery {
     }
     process {
         if (Test-FunctionInterrupt) { return }
+        # Every piped instance has a process block of its own, and a cancelled selection counts for all of them
+        if ($selectionCancelled) { return }
 
         try {
             foreach ($instance in $SqlInstance) {
@@ -294,44 +298,47 @@ function Invoke-DbaDiagnosticQuery {
 
                 $parsedscript = $scriptversions | Where-Object -Property Version -eq $version | Select-Object -ExpandProperty Script
 
-                if ($null -eq $first) { $first = $true }
                 if ($UseSelectionHelper -and $first) {
                     $QueryName = Invoke-DiagnosticQuerySelectionHelper $parsedscript
                     $first = $false
                     if ($QueryName.Count -eq 0) {
                         Write-Message -Level Output -Message "No query selected through SelectionHelper, halting script execution"
+                        $selectionCancelled = $true
                         return
                     }
                 }
 
+                # The queries differ between the versions of SQL Server, so every instance needs a list of its own
                 if ($QueryName.Count -eq 0) {
-                    $QueryName = $parsedscript | Select-Object -ExpandProperty QueryName
+                    $queriesToRun = @($parsedscript | Select-Object -ExpandProperty QueryName)
+                } else {
+                    $queriesToRun = $QueryName
                 }
 
                 if ($ExcludeQuery) {
-                    $QueryName = Compare-Object -ReferenceObject $QueryName -DifferenceObject $ExcludeQuery | Where-Object SideIndicator -eq "<=" | Select-Object -ExpandProperty InputObject
+                    $queriesToRun = @($queriesToRun | Where-Object { $PSItem -notin $ExcludeQuery })
                 }
 
                 #since some database level queries can take longer (such as fragmentation) calculate progress with database specific queries * count of databases to run against into context
                 $CountOfDatabases = ($databases).Count
 
-                if ($QueryName.Count -ne 0) {
+                if ($queriesToRun.Count -ne 0) {
                     #if running all queries, then calculate total to run by instance queries count + (db specific count * databases to run each against)
-                    $countDBSpecific = @($parsedscript | Where-Object { $_.QueryName -in $QueryName -and $_.DBSpecific -eq $true }).Count
-                    $countInstanceSpecific = @($parsedscript | Where-Object { $_.QueryName -in $QueryName -and $_.DBSpecific -eq $false }).Count
+                    $countDBSpecific = @($parsedscript | Where-Object { $_.QueryName -in $queriesToRun -and $_.DBSpecific -eq $true }).Count
+                    $countInstanceSpecific = @($parsedscript | Where-Object { $_.QueryName -in $queriesToRun -and $_.DBSpecific -eq $false }).Count
                 } else {
                     #if narrowing queries to database specific, calculate total to process based on instance queries count + (db specific count * databases to run each against)
                     $countDBSpecific = @($parsedscript | Where-Object DBSpecific).Count
                     $countInstanceSpecific = @($parsedscript | Where-Object DBSpecific -eq $false).Count
 
                 }
-                if (!$instanceonly -and !$DatabaseSpecific -and !$QueryName) {
+                if (!$instanceonly -and !$DatabaseSpecific -and !$queriesToRun) {
                     $scriptcount = $countInstanceSpecific + ($countDBSpecific * $CountOfDatabases )
                 } elseif ($instanceOnly) {
                     $scriptcount = $countInstanceSpecific
                 } elseif ($DatabaseSpecific) {
                     $scriptcount = $countDBSpecific * $CountOfDatabases
-                } elseif ($QueryName.Count -ne 0) {
+                } elseif ($queriesToRun.Count -ne 0) {
                     $scriptcount = $countInstanceSpecific + ($countDBSpecific * $CountOfDatabases )
 
 
@@ -340,7 +347,7 @@ function Invoke-DbaDiagnosticQuery {
                 foreach ($scriptpart in $parsedscript) {
                     # ensure results are null with each part, otherwise duplicated information may be returned
                     $result = $null
-                    if (($QueryName.Count -ne 0) -and ($QueryName -notcontains $scriptpart.QueryName)) { continue }
+                    if ($queriesToRun -notcontains $scriptpart.QueryName) { continue }
                     if (!$scriptpart.DBSpecific -and !$DatabaseSpecific) {
                         if ($ExportQueries) {
                             $null = New-Item -Path $OutputPath -ItemType Directory -Force
