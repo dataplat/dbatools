@@ -302,6 +302,35 @@ function Remove-DbaExample {
 
 **Invoke-DbaQuery.** It is the exception and has no -WhatIf. A command that changes something through Invoke-DbaQuery asks before the call.
 
+## What does -Force mean when replacing an object?
+
+**Rule.** When -Force replaces an existing object by dropping and recreating it, the user accepts that the original object may be lost if the creation fails. The help of -Force names the order of the operations, their destructive effects and what may stay changed after a failure.
+
+Do reasonable checks before the first destructive change. If the command already knows that the replacement cannot succeed, it leaves the existing object alone. -WhatIf changes nothing, and a failure is reported the way the command reports every other failure. When the command knows that the original object is already gone, the message says so.
+
+A replacement does not have to be atomic. Automatic rollback is part of the contract only when the command explicitly guarantees it.
+
+```powershell
+$splatLogin = @{
+    SqlInstance     = $server
+    Login           = "ApplicationLogin"
+    SecurePassword  = $securePassword
+    DefaultDatabase = "ApplicationDatabase"
+    Force           = $true
+}
+New-DbaLogin @splatLogin
+```
+
+If ApplicationLogin already exists, New-DbaLogin removes it before it creates the replacement. If SQL Server then rejects the new login, the original login may be lost.
+
+**Why.** Dropping and recreating an object has the same risks whether the user runs two commands or asks one command to do both steps. Some commands also change owners, end connections or modify other objects along the way, and these changes may survive a failure. Users need to know that before they run the command. Copy-DbaLogin -Force, for example, gave the databases and jobs of a login to sa before it found out that the login was still connected and could not be dropped ([#11032](https://github.com/dataplat/dbatools/pull/11032)).
+
+**Other uses of -Force.** Some commands use -Force only to suppress the confirmation, to end connections or to override a restriction. The help says what -Force does in this command. A command that does not replace an object needs no replacement behavior.
+
+**Existing guarantees.** Keep a rollback that is documented, and a transaction that serves another consistency requirement, such as the one around the in-place update of Copy-DbaLogin -UpdateExisting. This rule is no reason to remove them.
+
+**In a review.** Ask what -Force does, whether the help says so with its side effects, whether the command stops before the first destructive change when it already knows that it cannot succeed, whether -WhatIf changes nothing, and whether failures are reported truthfully. That a dropped object is not restored is no defect by itself. And no test requires that the original object is lost after a failure: the loss is an accepted risk, not a required outcome.
+
 ## How do I handle connections I open?
 
 **Rule.** A connection you open yourself is yours: a dedicated admin connection, a non-pooled connection, a copy, a SqlConnection object. Close it in a finally. A server object the caller passed in belongs to the caller: never close it, and never leave it in another database.
