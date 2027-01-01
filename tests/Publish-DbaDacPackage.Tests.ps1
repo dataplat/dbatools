@@ -244,6 +244,21 @@ Describe $CommandName -Tag IntegrationTests {
             Remove-Item $results.DatabaseScriptPath
         }
 
+        It "Deploys with -ScriptOnly:`$false" {
+            $splatPublish = @{
+                SqlInstance              = $TestConfig.InstanceCopy2
+                Database                 = $dbname
+                PublishXml               = $script:publishprofile.FileName
+                ScriptOnly               = $false
+                GenerateDeploymentReport = $false
+            }
+            $results = $script:dacpac | Publish-DbaDacPackage @splatPublish
+            $results.Result | Should -BeLike "*Update complete.*"
+            $results.DatabaseScriptPath | Should -BeNullOrEmpty
+            $results.PSStandardMembers.DefaultDisplayPropertySet.ReferencedPropertyNames | Should -Not -Contain "DatabaseScriptPath"
+            Get-DbaDatabase -SqlInstance $TestConfig.InstanceCopy2 -Database $dbname | Should -Not -BeNullOrEmpty
+        }
+
         It "Performs a script generation without deployment and using an input options object" {
             $opts = New-DbaDacOption -Action Publish
             $opts.GenerateDeploymentScript = $true
@@ -298,6 +313,19 @@ Describe $CommandName -Tag IntegrationTests {
             $results.Result | Should -BeLike "*Updating database (Complete)*"
             $ids = Invoke-DbaQuery -Database $dbname -SqlInstance $TestConfig.InstanceCopy2 -Query "SELECT id FROM dbo.example"
             $ids.id | Should -Not -BeNullOrEmpty
+        }
+
+        It "Imports with -ScriptOnly:`$false and -GenerateDeploymentReport:`$false" {
+            $splatImport = @{
+                SqlInstance              = $TestConfig.InstanceCopy2
+                Database                 = $dbname
+                Type                     = "Bacpac"
+                ScriptOnly               = $false
+                GenerateDeploymentReport = $false
+            }
+            $results = $script:bacpac | Publish-DbaDacPackage @splatImport
+            $results.Result | Should -BeLike "*Updating database (Complete)*"
+            Get-DbaDatabase -SqlInstance $TestConfig.InstanceCopy2 -Database $dbname | Should -Not -BeNullOrEmpty
         }
 
         It "Should throw when ScriptOnly is used" {

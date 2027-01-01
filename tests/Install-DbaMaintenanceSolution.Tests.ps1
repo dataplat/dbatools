@@ -193,6 +193,59 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "Does not take -ReplaceExisting:`$false for -ReplaceExisting" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $splatReplace = @{
+                SqlInstance     = $TestConfig.InstanceMulti1
+                Database        = "tempdb"
+                ReplaceExisting = $true
+            }
+            $null = Install-DbaMaintenanceSolution @splatReplace
+
+            # A changed procedure shows whether the command installed its own version over it.
+            $splatMarker = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Database    = "tempdb"
+                Query       = "ALTER PROCEDURE dbo.CommandExecute AS SELECT 'dbatoolsci_marker' AS marker"
+            }
+            $null = Invoke-DbaQuery @splatMarker
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatReplace.ReplaceExisting = $false
+            $replaceResult = Install-DbaMaintenanceSolution @splatReplace -WarningAction SilentlyContinue
+            $replaceWarning = $WarnVar
+
+            $splatMarker.Query = "SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.CommandExecute')) AS Definition"
+            $replaceDefinition = (Invoke-DbaQuery @splatMarker).Definition
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $splatDrop = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Database    = "tempdb"
+                Query       = "DROP PROCEDURE IF EXISTS dbo.CommandExecute, dbo.DatabaseBackup, dbo.DatabaseIntegrityCheck, dbo.IndexOptimize"
+            }
+            $null = Invoke-DbaQuery @splatDrop
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Warns that the solution already exists" {
+            $replaceWarning | Should -Match "already exists"
+            $replaceResult | Should -BeNullOrEmpty
+        }
+
+        It "Leaves the existing procedure as it is" {
+            # Not with -Match, which prints the whole procedure on a failure.
+            $replaceDefinition -like "*dbatoolsci_marker*" | Should -BeTrue
+        }
+    }
+
     Context "The connection of the caller is left alone (#10554)" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
@@ -217,6 +270,13 @@ Describe $CommandName -Tag IntegrationTests {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
             $null = $callerServer | Disconnect-DbaInstance
+
+            $splatDropCaller = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Database    = "tempdb"
+                Query       = "DROP PROCEDURE IF EXISTS dbo.CommandExecute, dbo.DatabaseBackup, dbo.DatabaseIntegrityCheck, dbo.IndexOptimize"
+            }
+            $null = Invoke-DbaQuery @splatDropCaller
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }

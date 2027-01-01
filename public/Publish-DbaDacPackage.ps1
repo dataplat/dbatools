@@ -198,7 +198,7 @@ function Publish-DbaDacPackage {
             $ConnectionString = $ConnectionString | Convert-ConnectionString
         }
         if ($Type -eq 'Dacpac') {
-            if ((Test-Bound -ParameterName ScriptOnly) -or (Test-Bound -ParameterName GenerateDeploymentReport)) {
+            if ($ScriptOnly -or $GenerateDeploymentReport) {
                 $defaultColumns = 'ComputerName', 'InstanceName', 'SqlInstance', 'Database', 'Dacpac', 'PublishXml', 'Result', 'DatabaseScriptPath', 'MasterDbScriptPath', 'DeploymentReport', 'DeployOptions', 'SqlCmdVariableValues'
             } else {
                 $defaultColumns = 'ComputerName', 'InstanceName', 'SqlInstance', 'Database', 'Dacpac', 'PublishXml', 'Result', 'DeployOptions', 'SqlCmdVariableValues'
@@ -344,10 +344,11 @@ function Publish-DbaDacPackage {
                 foreach ($dbName in $Database) {
                     $operationCompleted = $false
                     #Set deployment properties when specified
-                    if (Test-Bound -ParameterName ScriptOnly) {
+                    if ($ScriptOnly) {
                         $options.GenerateDeploymentScript = $true
                     }
-                    if (Test-Bound -ParameterName GenerateDeploymentReport) {
+                    # The import options of a bacpac do not have this property.
+                    if ((Test-Bound -ParameterName GenerateDeploymentReport) -and ($GenerateDeploymentReport -or $Type -eq "Dacpac")) {
                         $options.GenerateDeploymentReport = $GenerateDeploymentReport
                     }
                     #Set output file paths when needed
