@@ -134,6 +134,8 @@ Describe $CommandName -Tag UnitTests {
                     # The letters of ip in another word are no IP address
                     @{ ColumnName = "Zipcode"; DataTypeName = "varchar"; MaximumLength = 15; ExpectedType = "Address"; ExpectedSubType = "Zipcode" }
                     @{ ColumnName = "ShipAddress"; DataTypeName = "nvarchar"; MaximumLength = 60; ExpectedType = "Address"; ExpectedSubType = "StreetAddress" }
+                    @{ ColumnName = "HomeAddress"; DataTypeName = "nvarchar"; MaximumLength = 60; ExpectedType = "Address"; ExpectedSubType = "StreetAddress" }
+                    @{ ColumnName = "BillingAddressId"; DataTypeName = "int"; MaximumLength = 4; ExpectedType = "Random"; ExpectedSubType = "Number" }
                     @{ ColumnName = "Description"; DataTypeName = "nvarchar"; MaximumLength = 60; ExpectedType = "Random"; ExpectedSubType = "String2" }
                     @{ ColumnName = "IPAdresse"; DataTypeName = "varchar"; MaximumLength = 45; ExpectedType = "Internet"; ExpectedSubType = "Ip" }
                     # Names that match nothing, so the data type decides. Random/Date is no valid combination.

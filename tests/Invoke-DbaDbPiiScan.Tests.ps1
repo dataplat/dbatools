@@ -350,6 +350,21 @@ Describe $CommandName -Tag UnitTests {
                 @{ ColumnName = "RecipientPhone"; Expected = "Phone" }
             )
 
+            # An address of a person or a company has a word in front that tells whose or which address it is
+            $addressKnownNameCases = @(
+                "HomeAddress", "homeaddress", "HOME_ADDRESS", "HomeAddr", "HomeAddressLine1", "BillingAddress", "billing_address_2", "BillToAddress",
+                "BillAddr", "DeliveryAddress", "InvoiceAddress", "CustomerAddress", "customerhomeaddress", "CustAddr", "EmployeeAddress", "emp_address",
+                "WorkAddress", "OfficeAddress", "PostalAddress", "PrimaryAddress", "CurrentAddress", "PatientAddress", "ContactAddress",
+                "SupplierAddress", "VendorAddress", "HomeAddressValid", "Address", "AddressLine1"
+            )
+
+            # The address of a computer, of memory or of a mailbox, and the ID or the type of an address
+            $notAddressKnownNameCases = @(
+                "net_address", "client_net_address", "network_address", "NetworkAddress", "DomainAddress", "MacAddress", "host_address",
+                "memory_address", "worker_address", "parent_task_address", "lock_owner_address", "total_virtual_address_space_kb", "TempAddress", "restoreaddress",
+                "EmailAddress", "HomeEmailAddress", "WebAddress", "CustomerIPAddress", "HomeAddressId", "BillingAddressType", "customer_address_id"
+            )
+
             # The short forms start and end with a word: an underscore, a digit or a capital after a small letter. These
             # names have one inside of another word, or are the ID or the type of what the rule looks for.
             $notShortKnownNameCases = @(
@@ -543,6 +558,14 @@ Describe $CommandName -Tag UnitTests {
 
         It "finds the short form <ColumnName> as <Expected>" -ForEach $shortKnownNameCases {
             Get-KnownNameMatch -ColumnName $ColumnName | Should -Contain $Expected
+        }
+
+        It "finds the name <_> as a street address" -ForEach $addressKnownNameCases {
+            Get-KnownNameMatch -ColumnName $PSItem | Should -Contain "Address"
+        }
+
+        It "does not find the name <_> as a street address" -ForEach $notAddressKnownNameCases {
+            Get-KnownNameMatch -ColumnName $PSItem | Should -Not -Contain "Address"
         }
 
         It "finds the name <_> as an IP address and not as a street address" -ForEach $ipKnownNameCases {
@@ -960,8 +983,8 @@ INSERT dbo.NationalId (FrValid, FrUnknownMonth, FrInvalidMonth, FiValid, FiInval
 
             # Created here, after the scan at the top, which reads every table of the database
             $shippingSql = @"
-CREATE TABLE dbo.Shipping (Id INT IDENTITY(1,1) NOT NULL, ShipDate DATE NOT NULL, ShipVia INT NOT NULL, Description VARCHAR(30) NOT NULL, ShipAddress VARCHAR(60) NOT NULL, Zipcode VARCHAR(10) NOT NULL, ClientIP VARCHAR(45) NOT NULL);
-INSERT dbo.Shipping (ShipDate, ShipVia, Description, ShipAddress, Zipcode, ClientIP) VALUES ('20200101', 1, 'a', 'b', 'c', 'd');
+CREATE TABLE dbo.Shipping (Id INT IDENTITY(1,1) NOT NULL, ShipDate DATE NOT NULL, ShipVia INT NOT NULL, Description VARCHAR(30) NOT NULL, ShipAddress VARCHAR(60) NOT NULL, HomeAddress VARCHAR(60) NOT NULL, BillingAddress VARCHAR(60) NOT NULL, BillingAddressId INT NOT NULL, Zipcode VARCHAR(10) NOT NULL, ClientIP VARCHAR(45) NOT NULL);
+INSERT dbo.Shipping (ShipDate, ShipVia, Description, ShipAddress, HomeAddress, BillingAddress, BillingAddressId, Zipcode, ClientIP) VALUES ('20200101', 1, 'a', 'b', 'e', 'f', 2, 'c', 'd');
 "@
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $nationalIdDb -Query $shippingSql
 
@@ -971,10 +994,12 @@ INSERT dbo.Shipping (ShipDate, ShipVia, Description, ShipAddress, Zipcode, Clien
             $shippingWarnings = @($WarnVar)
         }
 
-        It "Finds the address, the zip code and the IP address and nothing else" {
+        It "Finds the addresses, the zip code and the IP address and nothing else" {
             $shippingWarnings | Should -BeNullOrEmpty
-            $shippingResults.Count | Should -Be 3
+            $shippingResults.Count | Should -Be 5
             ($shippingResults | Where-Object Column -eq "ShipAddress")."PII-Name" | Should -Be "Address"
+            ($shippingResults | Where-Object Column -eq "HomeAddress")."PII-Name" | Should -Be "Address"
+            ($shippingResults | Where-Object Column -eq "BillingAddress")."PII-Name" | Should -Be "Address"
             ($shippingResults | Where-Object Column -eq "Zipcode")."PII-Name" | Should -Be "Zipcode"
             ($shippingResults | Where-Object Column -eq "ClientIP")."PII-Name" | Should -Be "IPAddress"
         }
