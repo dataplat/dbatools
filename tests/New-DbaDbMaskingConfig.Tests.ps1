@@ -70,13 +70,34 @@ Describe $CommandName -Tag UnitTests {
                     @{ ColumnName = "Fodelsedatum"; DataTypeName = "char"; MaximumLength = 8; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
                     @{ ColumnName = "Telefon"; DataTypeName = "varchar"; MaximumLength = 15; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
                     @{ ColumnName = "Postnummer"; DataTypeName = "char"; MaximumLength = 6; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "Fornamn"; DataTypeName = "varchar"; MaximumLength = 10; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "MidName"; DataTypeName = "char"; MaximumLength = 1; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "StreetNo"; DataTypeName = "varchar"; MaximumLength = 5; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "Street"; DataTypeName = "nvarchar"; MaximumLength = 29; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "WebAddr"; DataTypeName = "varchar"; MaximumLength = 23; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
                     # One that is long enough keeps the recommendation, and so does a column of the maximum length
                     @{ ColumnName = "Gender"; DataTypeName = "varchar"; MaximumLength = 6; ExpectedType = "Person"; ExpectedSubType = "Gender" }
                     @{ ColumnName = "Telefon"; DataTypeName = "nvarchar"; MaximumLength = 21; ExpectedType = "Phone"; ExpectedSubType = "PhoneNumber" }
                     @{ ColumnName = "Postnummer"; DataTypeName = "varchar"; MaximumLength = 10; ExpectedType = "Address"; ExpectedSubType = "Zipcode" }
                     @{ ColumnName = "Fodelsedatum"; DataTypeName = "nvarchar"; MaximumLength = -1; ExpectedType = "Person"; ExpectedSubType = "DateOfBirth" }
+                    @{ ColumnName = "Fornamn"; DataTypeName = "varchar"; MaximumLength = 11; ExpectedType = "Name"; ExpectedSubType = "FirstName" }
+                    @{ ColumnName = "Street"; DataTypeName = "nvarchar"; MaximumLength = 30; ExpectedType = "Address"; ExpectedSubType = "StreetAddress" }
+                    @{ ColumnName = "WebAddr"; DataTypeName = "varchar"; MaximumLength = 24; ExpectedType = "Internet"; ExpectedSubType = "Url" }
+                    # None of the known names generates a GUID, so the data type decides
+                    @{ ColumnName = "AccountNumber"; DataTypeName = "uniqueidentifier"; MaximumLength = 16; ExpectedType = "Random"; ExpectedSubType = "Guid" }
+                    @{ ColumnName = "BirthDate"; DataTypeName = "uniqueidentifier"; MaximumLength = 16; ExpectedType = "Random"; ExpectedSubType = "Guid" }
+                    # A date column takes a date of birth, but no account number, phone number or address
+                    @{ ColumnName = "AccountNumberValidFrom"; DataTypeName = "date"; MaximumLength = 3; ExpectedType = "Date"; ExpectedSubType = "Past" }
+                    @{ ColumnName = "StreetChanged"; DataTypeName = "datetime"; MaximumLength = 8; ExpectedType = "Date"; ExpectedSubType = "Past" }
+                    @{ ColumnName = "TelNoSince"; DataTypeName = "datetime2"; MaximumLength = 8; ExpectedType = "Date"; ExpectedSubType = "Past" }
+                    @{ ColumnName = "BirthDate"; DataTypeName = "date"; MaximumLength = 3; ExpectedType = "Person"; ExpectedSubType = "DateOfBirth" }
+                    @{ ColumnName = "BirthDate"; DataTypeName = "smalldatetime"; MaximumLength = 4; ExpectedType = "Person"; ExpectedSubType = "DateOfBirth" }
+                    # An account number gets as many digits as the column takes, which are too many for a text column
+                    @{ ColumnName = "AccountNumber"; DataTypeName = "text"; MaximumLength = 16; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "AccountNumber"; DataTypeName = "varchar"; MaximumLength = 5; ExpectedType = "Finance"; ExpectedSubType = "Account" }
+                    @{ ColumnName = "StreetNo"; DataTypeName = "text"; MaximumLength = 16; ExpectedType = "Address"; ExpectedSubType = "StreetAddress" }
                     # No length is known for the values of the other generators, so their recommendation stays
-                    @{ ColumnName = "Fornamn"; DataTypeName = "varchar"; MaximumLength = 5; ExpectedType = "Name"; ExpectedSubType = "FirstName" }
+                    @{ ColumnName = "Efternamn"; DataTypeName = "varchar"; MaximumLength = 5; ExpectedType = "Name"; ExpectedSubType = "LastName" }
                 )
 
                 # A custom rule is used as configured, whatever the data type of the column. Only the recommendation of a
@@ -307,6 +328,25 @@ FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.a
 "@
         $null = $testDatabase.Query($memberSql)
 
+        # Columns that match a known name whose generator cannot write to them: too short for a street address, a first
+        # name or a URL, a GUID, a date, and a text column, for which an account number takes more memory than there is
+        $subscriberSql = @"
+CREATE TABLE dbo.Subscriber
+(
+    Id                     INT IDENTITY PRIMARY KEY,
+    StreetNo               VARCHAR(5) NOT NULL,
+    MidName                CHAR(1) NOT NULL,
+    WebAddr                VARCHAR(10) NOT NULL,
+    AccountNumber          UNIQUEIDENTIFIER NOT NULL,
+    AccountNumberValidFrom DATE NOT NULL,
+    Account_Number         TEXT NOT NULL
+);
+INSERT INTO dbo.Subscriber (StreetNo, MidName, WebAddr, AccountNumber, AccountNumberValidFrom, Account_Number)
+SELECT CAST(10 + n AS VARCHAR(2)) + 'A', CHAR(65 + n), 'a' + CAST(10 + n AS VARCHAR(2)) + '.test', NEWID(), DATEADD(DAY, n, '20000101'), 'DE-' + CAST(1000000 + n AS VARCHAR(7))
+FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_objects) AS numbers;
+"@
+        $null = $testDatabase.Query($subscriberSql)
+
         # A four digit code that a constraint keeps at four digits, with distinct digits so that every shuffle fits
         $testDatabase.Query("
                 CREATE TABLE dbo.Door
@@ -494,6 +534,55 @@ SELECT 1000 + 2 * n FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NU
             $changed.Count | Should -BeGreaterThan 0
         }
 
+        It "Generates a configuration that masks short forms of known names and leaves names that only look like one" {
+            # The first rule that finds a name decides about the masking, so a wrong match changes it
+            $splatContactTable = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = $maskingDbName
+                Query           = "CREATE TABLE dbo.Contact (Id INT IDENTITY PRIMARY KEY, BirthDate DATE NOT NULL, Contact_Number VARCHAR(30) NOT NULL, AccountNumber INT NOT NULL, Account_Number VARCHAR(20) NOT NULL, Item_Name VARCHAR(50) NOT NULL, Job_Date DATE NOT NULL, AcctNoPaidTo VARCHAR(32) NOT NULL, AcctNo_Individual VARCHAR(32) NOT NULL, AcctId VARCHAR(32) NOT NULL, AcctNo_Plaid VARCHAR(32) NOT NULL, AcctType VARCHAR(32) NOT NULL, AccountNumberId VARCHAR(32) NOT NULL); INSERT dbo.Contact VALUES ('19800101', 'a', 1, 'b', 'c', '20200101', 'g', 'h', 'i', 'm', 'n', 'o'), ('19810101', 'd', 2, 'e', 'f', '20210101', 'j', 'k', 'l', 'p', 'q', 'r');"
+                EnableException = $true
+            }
+            $null = Invoke-DbaQuery @splatContactTable
+
+            $splatMaskingConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                Table       = "Contact"
+                Path        = $backupPath
+            }
+            $configResults = New-DbaDbMaskingConfig @splatMaskingConfig
+            $contactColumns = (Get-Content $configResults.FullName | ConvertFrom-Json).Tables.Columns
+            $contactMasking = @{ }
+            foreach ($contactColumn in $contactColumns) {
+                $contactMasking[$contactColumn.Name] = "$($contactColumn.MaskingType)/$($contactColumn.SubType)"
+            }
+
+            $contactMasking["BirthDate"] | Should -Be "Person/DateOfBirth"
+            $contactMasking["Contact_Number"] | Should -Be "Phone/PhoneNumber"
+            $contactMasking["Account_Number"] | Should -Be "Finance/Account"
+            # A bank account does not fit into an int, so its masking follows the data type
+            $contactMasking["AccountNumber"] | Should -Be "Random/Number"
+            $contactMasking["Item_Name"] | Should -Be "Random/String2"
+            $contactMasking["Job_Date"] | Should -Be "Date/Past"
+            # The letters of ID in Paid and Individual are no ID
+            $contactMasking["AcctNoPaidTo"] | Should -Be "Finance/Account"
+            $contactMasking["AcctNo_Individual"] | Should -Be "Finance/Account"
+            $contactMasking["AcctNo_Plaid"] | Should -Be "Finance/Account"
+            $contactMasking["AcctId"] | Should -Be "Random/String2"
+            $contactMasking["AcctType"] | Should -Be "Random/String2"
+            $contactMasking["AccountNumberId"] | Should -Be "Random/String2"
+
+            $splatMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                FilePath    = $configResults.FullName
+            }
+            $maskingResults = @(Invoke-DbaDbDataMasking @splatMasking)
+            $WarnVar | Should -BeNullOrEmpty
+            $maskingResults.Count | Should -Be 1
+            $maskingResults[0].Status | Should -Be "Successful"
+        }
+
         It "Generates a configuration that masks bigint columns whether or not their known names generate a number" {
             $splatQuery = @{
                 SqlInstance = $TestConfig.InstanceSingle
@@ -619,6 +708,53 @@ SELECT 1000 + 2 * n FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NU
                 $after[$i].Telefon | Should -MatchExactly "^[0-9]{3}-[0-9]{3} [0-9]{2} [0-9]{2}$"
                 $after[$i].Postnummer | Should -Not -BeExactly $before[$i].Postnummer
                 $after[$i].Postnummer | Should -MatchExactly "^[0-9]{5}$"
+            }
+        }
+
+        It "Generates a configuration that masks columns that the generator of their known name cannot write to" {
+            $splatQuery = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                Query       = "SELECT Id, StreetNo, MidName, WebAddr, AccountNumber, AccountNumberValidFrom, Account_Number FROM dbo.Subscriber ORDER BY Id"
+            }
+            $before = @(Invoke-DbaQuery @splatQuery)
+
+            $splatMaskingConfig = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                Database              = $maskingDbName
+                Table                 = "Subscriber"
+                Path                  = $backupPath
+                ExcludeDefaultPattern = $true
+            }
+            $configResults = New-DbaDbMaskingConfig @splatMaskingConfig
+
+            # All columns of a row are written by one UPDATE, so one value that does not fit leaves the whole row unmasked
+            $splatMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                FilePath    = $configResults.FullName
+            }
+            $maskingResults = @(Invoke-DbaDbDataMasking @splatMasking)
+
+            $WarnVar | Should -BeNullOrEmpty
+            $maskingResults.Count | Should -Be 1
+            $maskingResults[0].Status | Should -Be "Successful"
+            $maskingResults[0].Rows | Should -Be 20
+
+            $after = @(Invoke-DbaQuery @splatQuery)
+            $after.Count | Should -Be 20
+            for ($i = 0; $i -lt $before.Count; $i++) {
+                $after[$i].Id | Should -Be $before[$i].Id
+                $after[$i].StreetNo | Should -Not -BeExactly $before[$i].StreetNo
+                $after[$i].StreetNo | Should -MatchExactly "^[0-9]{2}[A-Z]$"
+                $after[$i].MidName | Should -Not -BeExactly $before[$i].MidName
+                $after[$i].MidName | Should -MatchExactly "^[A-Z]$"
+                $after[$i].WebAddr | Should -Not -BeExactly $before[$i].WebAddr
+                $after[$i].WebAddr | Should -MatchExactly "^[a-z][0-9]{2}\.[a-z]{4}$"
+                $after[$i].AccountNumber | Should -Not -Be $before[$i].AccountNumber
+                $after[$i].AccountNumberValidFrom | Should -Not -Be $before[$i].AccountNumberValidFrom
+                $after[$i].Account_Number | Should -Not -BeExactly $before[$i].Account_Number
+                $after[$i].Account_Number | Should -MatchExactly "^[A-Z]{2}-[0-9]{7}$"
             }
         }
 
