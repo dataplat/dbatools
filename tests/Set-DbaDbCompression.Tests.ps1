@@ -272,4 +272,54 @@ Describe $CommandName -Tag IntegrationTests {
             }
         }
     }
+
+    Context "Index names with an apostrophe or a closing bracket" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddTable = "dbatoolsci_odd's]table"
+            $oddView = "dbatoolsci_odd's]view"
+            $oddTableIndex = "dbatoolsci_odd's]tableindex"
+            $oddViewIndex = "dbatoolsci_odd's]viewindex"
+            $quotedTable = "dbo.[$($oddTable.Replace("]", "]]"))]"
+            $quotedView = "dbo.[$($oddView.Replace("]", "]]"))]"
+            $null = $server.Query("CREATE TABLE $quotedTable (id INT NOT NULL);
+                                   CREATE INDEX [$($oddTableIndex.Replace("]", "]]"))] ON $quotedTable (id) WITH (DATA_COMPRESSION = PAGE)", $dbName)
+            $null = $server.Query("CREATE VIEW $quotedView WITH SCHEMABINDING AS SELECT id FROM $quotedTable", $dbName)
+            $null = $server.Query("SET ANSI_NULLS ON;
+                                   SET ANSI_PADDING ON;
+                                   SET ANSI_WARNINGS ON;
+                                   SET ARITHABORT ON;
+                                   SET CONCAT_NULL_YIELDS_NULL ON;
+                                   SET QUOTED_IDENTIFIER ON;
+                                   SET NUMERIC_ROUNDABORT OFF;
+                                   CREATE UNIQUE CLUSTERED INDEX [$($oddViewIndex.Replace("]", "]]"))] ON $quotedView (id) WITH (DATA_COMPRESSION = PAGE)", $dbName)
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = $server.Query("DROP VIEW $quotedView; DROP TABLE $quotedTable", $dbName)
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Should set the index of the table and of the view to no compression" {
+            $results = @(Set-DbaDbCompression -SqlInstance $TestConfig.InstanceSingle -Database $dbName -CompressionType None)
+            $WarnVar | Should -BeNullOrEmpty
+            $results.IndexName | Should -Contain $oddTableIndex
+            $results.IndexName | Should -Contain $oddViewIndex
+
+            $splatCompression = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $dbName
+                Query       = "SELECT i.name, p.data_compression_desc FROM sys.indexes i JOIN sys.partitions p ON p.object_id = i.object_id AND p.index_id = i.index_id WHERE i.name LIKE N'dbatoolsci[_]odd%'"
+            }
+            $indexes = @(Invoke-DbaQuery @splatCompression)
+            $indexes | Should -HaveCount 2
+            $indexes.data_compression_desc | Select-Object -Unique | Should -Be "NONE"
+        }
+    }
 }

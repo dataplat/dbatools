@@ -293,13 +293,13 @@ function Read-DbaTraceFile {
             $tempwhere = @()
 
             if ($Database) {
-                $where = $database -join "','"
-                $tempwhere += "databasename in ('$where')"
+                $where = ($Database -replace "'", "''") -join "', N'"
+                $tempwhere += "databasename in (N'$where')"
             }
 
             if ($Login) {
-                $where = $Login -join "','"
-                $tempwhere += "LoginName in ('$where')"
+                $where = ($Login -replace "'", "''") -join "', N'"
+                $tempwhere += "LoginName in (N'$where')"
             }
 
             if ($Spid) {
@@ -328,18 +328,18 @@ function Read-DbaTraceFile {
             }
 
             if ($TextData) {
-                $where = $TextData -join "%','%"
-                $tempwhere += "TextData like ('%$where%')"
+                $where = ($TextData -replace "'", "''") -join "%','%"
+                $tempwhere += "TextData like (N'%$where%')"
             }
 
             if ($ApplicationName) {
-                $where = $ApplicationName -join "%','%"
-                $tempwhere += "ApplicationName like ('%$where%')"
+                $where = ($ApplicationName -replace "'", "''") -join "%','%"
+                $tempwhere += "ApplicationName like (N'%$where%')"
             }
 
             if ($ObjectName) {
-                $where = $ObjectName -join "%','%"
-                $tempwhere += "ObjectName like ('%$where%')"
+                $where = ($ObjectName -replace "'", "''") -join "%','%"
+                $tempwhere += "ObjectName like (N'%$where%')"
             }
 
             $tempwhere = $tempwhere -join " and "
@@ -371,7 +371,7 @@ function Read-DbaTraceFile {
                 }
 
                 $sql = "SELECT SERVERPROPERTY('MachineName') AS ComputerName, ISNULL(SERVERPROPERTY('InstanceName'), 'MSSQLSERVER') AS InstanceName, SERVERPROPERTY('ServerName') AS SqlInstance, *
-                FROM fn_trace_gettable('$file', DEFAULT)
+                FROM fn_trace_gettable(N'$($file.Replace("'", "''"))', DEFAULT)
                 $Where"
 
                 Write-Message -Message "SQL: $sql" -Level Debug

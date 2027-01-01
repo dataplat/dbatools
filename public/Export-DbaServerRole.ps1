@@ -285,7 +285,7 @@ function Export-DbaServerRole {
                     if ($server.VersionMajor -ge 11) {
                         $outsql += $role.Script($ScriptingOptionsObject)
 
-                        $query = $roleSQL.Replace('/*RoleName*/', "$($role.Name)")
+                        $query = $roleSQL.Replace("/*RoleName*/", $role.Name.Replace("'", "''"))
                         $rolePermissions = $server.Query($query)
 
                         foreach ($rolePermission in $rolePermissions) {
@@ -307,7 +307,7 @@ function Export-DbaServerRole {
 
                     if ($IncludeRoleMember) {
                         foreach ($roleUser in $role.Login) {
-                            $script = 'ALTER SERVER ROLE [' + $role.Role + "] ADD MEMBER [" + $roleUser + "]" + $commandTerminator
+                            $script = "ALTER SERVER ROLE [" + $role.Role.Replace("]", "]]") + "] ADD MEMBER [" + $roleUser.Replace("]", "]]") + "]" + $commandTerminator
                             $outsql += "$script"
                         }
                     }

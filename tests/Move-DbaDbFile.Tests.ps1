@@ -292,4 +292,60 @@ Describe $CommandName -Tag IntegrationTests {
             (Get-DbaDbState -SqlInstance $TestConfig.InstanceSingle -Database "dbatoolsci_MoveDbFile").Status | Should -Be "ONLINE"
         }
     }
+
+    Context "Names with an apostrophe or a closing bracket" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddDbName = "dbatoolsci_MoveDbFile_odd's"
+            $oddDataName = "dbatoolsci_odd's]data$([char]0x2019)"
+            $oddLogName = "dbatoolsci_odd's]log"
+            $server = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            $createOddDatabase = @"
+CREATE DATABASE [$oddDbName]
+ON (NAME = [$($oddDataName.Replace("]", "]]"))], FILENAME = N'$physicalPathFolder\dbatoolsci_odd''s_data.mdf')
+LOG ON (NAME = [$($oddLogName.Replace("]", "]]"))], FILENAME = N'$physicalPathFolder\dbatoolsci_odd''s_log.ldf')
+"@
+            $null = $server.Query($createOddDatabase)
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # A failed move leaves the database offline, and dropping it then would leave its files behind
+            $null = $server.Query("ALTER DATABASE [$oddDbName] SET ONLINE")
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Should return a file structure that PowerShell can run" {
+            $structure = Move-DbaDbFile -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -FileStructureOnly
+            $WarnVar | Should -BeNullOrEmpty
+            # The structure is meant to be run as PowerShell, it creates the variable $fileToMove
+            . ([scriptblock]::Create($structure))
+            $fileToMove.Keys | Sort-Object | Should -Be (@($oddDataName, $oddLogName) | Sort-Object)
+            $fileToMove[$oddDataName] | Should -Be $physicalPathFolder
+        }
+
+        It "Should move the files" {
+            $splatMoveOdd = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = $oddDbName
+                FileType        = "Both"
+                FileDestination = $physicalPathNewFolder
+                DeleteAfterMove = $true
+            }
+            $oddResults = @(Move-DbaDbFile @splatMoveOdd)
+            $WarnVar | Should -BeNullOrEmpty
+            $oddResults | Should -HaveCount 2
+            $oddResults.Result | Select-Object -Unique | Should -Be "Success"
+
+            (Get-DbaDbState -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName).Status | Should -Be "ONLINE"
+            $newPaths = (Get-DbaDbFile -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName).PhysicalName | Sort-Object
+            $newPaths | Should -Be @("$physicalPathNewFolder\dbatoolsci_odd's_data.mdf", "$physicalPathNewFolder\dbatoolsci_odd's_log.ldf")
+        }
+    }
 }

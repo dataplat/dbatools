@@ -1,37 +1,54 @@
 function Test-Bound {
     <#
     .SYNOPSIS
-        Helper function that tests if a parameter was bound.
+        Tests which parameters PowerShell bound in the calling function.
 
     .DESCRIPTION
-        Helper function that tests if one or more parameters was bound.
+        Counts the requested names in the caller's $PSBoundParameters dictionary. A key counts even
+        when its value is $null, $false, 0, an empty string or an empty array.
+
+        A default in a parameter declaration does not bind the parameter. A default supplied through
+        $PSDefaultParameterValues does. Check pipeline parameters in process, after binding for each item.
+
+        Use Test-Bound to distinguish an omitted setting from an explicit value. Check the value itself
+        before allowing an action. For an optional filter, also check that it contains a usable name
+        before passing it to a command that treats an empty filter as a request for all objects.
 
     .PARAMETER ParameterName
-        The name(s) of the parameter that is tested for being bound.
-        By default, the check is true when AT LEAST one was bound.
+        Parameter names to check. Use the declared names even when the caller used aliases.
+        By default, returns true if at least one of the names was bound.
 
     .PARAMETER Not
-        Reverses the result. Returns true if NOT bound and false if bound.
+        Reverses the result of the count check. With the default limits, returns true if none were bound.
+        With And, returns true if at least one was not bound.
 
     .PARAMETER And
-        All specified parameters must be present, rather than at least one of them.
+        Requires all named parameters to be bound. Overrides Min.
 
     .PARAMETER Min
-        At least the specified number of parameters out of the specified parameters must be present. Default is 1.
+        Minimum number of named parameters that must be bound. Defaults to 1.
 
     .PARAMETER Max
-        A maximum of the specified number of parameters out of the specified parameters may be present. Default is the length of ParameterName.
+        Maximum number of named parameters that may be bound. Defaults to the number of names supplied.
 
     .PARAMETER BoundParameters
-        The hashtable of bound parameters. Is automatically inherited from the calling function via default value. Needs not be bound explicitly.
+        Dictionary to check. Defaults to the calling function's $PSBoundParameters.
 
     .EXAMPLE
-        if (Test-Bound "Day")
-        {
-
+        if (Test-Bound ReadOnly) {
+            $fgToModify.ReadOnly = $ReadOnly
         }
 
-        Snippet as part of a function. Will check whether the parameter "Day" was bound. If yes, whatever logic is in the conditional will be executed.
+        Leaves the setting alone when ReadOnly is omitted. Passing -ReadOnly:$false makes the filegroup writable.
+
+    .EXAMPLE
+        if ((Test-Bound Database) -and -not ($Database | Where-Object { $PSItem })) {
+            Stop-Function -Message "The Database filter contains no names."
+            return
+        }
+
+        Stops when an optional string array was bound but contains no nonempty names.
+        Test-Bound Database alone returns true even for -Database $null.
 
     .EXAMPLE
         Test-Bound -Not 'Login', 'Spid', 'ExcludeSpid', 'Host', 'Program', 'Database'
@@ -41,7 +58,7 @@ function Test-Bound {
     .EXAMPLE
         Test-Bound -And 'Login', 'Spid', 'ExcludeSpid', 'Host', 'Program', 'Database'
 
-        Returns whether any of the specified parameters was not bound.
+        Returns true only if all six parameters were bound.
 
     .EXAMPLE
         Test-Bound -ParameterName 'MinimumBuild', 'MaxBehind', 'Latest' -Max 1

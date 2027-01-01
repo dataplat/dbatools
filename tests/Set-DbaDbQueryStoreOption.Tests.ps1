@@ -48,6 +48,8 @@ Describe $CommandName -Tag IntegrationTests {
     BeforeAll {
         Get-DbaDatabase -SqlInstance $TestConfig.InstanceMulti1, $TestConfig.InstanceMulti2 | Where-Object Name -Match "dbatoolsci" | Remove-DbaDatabase
         New-DbaDatabase -SqlInstance $TestConfig.InstanceMulti1, $TestConfig.InstanceMulti2 -Name dbatoolsciqs
+        $oddDbName = "dbatoolsci_odd's]querystore_$(Get-Random)"
+        $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceMulti1 -Name $oddDbName
     }
     AfterAll {
         Get-DbaDatabase -SqlInstance $TestConfig.InstanceMulti1, $TestConfig.InstanceMulti2 | Where-Object Name -Match "dbatoolsci" | Remove-DbaDatabase
@@ -207,6 +209,48 @@ Describe $CommandName -Tag IntegrationTests {
         It "Really changed them on the instance" {
             $verifyQuery = "SELECT max_plans_per_query AS MaxPlansPerQuery FROM sys.database_query_store_options"
             (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceMulti1 -Database $refreshDbName -Query $verifyQuery).MaxPlansPerQuery | Should -Be 555
+        }
+    }
+
+    Context "Database name with an apostrophe and a closing bracket" {
+        # The options that are changed with T-SQL. The capture policy exists from SQL Server 2019 on.
+        It "changes MaxPlansPerQuery and WaitStatsCaptureMode" -Skip:($multi1VersionMajor -lt 14) {
+            $splatOddOptions = @{
+                SqlInstance          = $TestConfig.InstanceMulti1
+                Database             = $oddDbName
+                State                = "ReadWrite"
+                MaxPlansPerQuery     = 555
+                WaitStatsCaptureMode = "Off"
+            }
+            $resultsOdd = @(Set-DbaDbQueryStoreOption @splatOddOptions)
+            $WarnVar | Should -BeNullOrEmpty
+            $resultsOdd | Should -HaveCount 1
+            $resultsOdd[0].Database | Should -BeExactly $oddDbName
+            $optionQuery = "SELECT max_plans_per_query AS plans, wait_stats_capture_mode_desc AS waits FROM sys.database_query_store_options"
+            $optionRow = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceMulti1 -Database $oddDbName -Query $optionQuery
+            $optionRow.plans | Should -Be 555
+            $optionRow.waits | Should -Be "OFF"
+        }
+
+        It "changes the custom capture policy" -Skip:($multi1VersionMajor -lt 15) {
+            $splatOddPolicy = @{
+                SqlInstance                                = $TestConfig.InstanceMulti1
+                Database                                   = $oddDbName
+                State                                      = "ReadWrite"
+                CaptureMode                                = "Custom"
+                CustomCapturePolicyExecutionCount          = 31
+                CustomCapturePolicyTotalCompileCPUTimeMS   = 1001
+                CustomCapturePolicyTotalExecutionCPUTimeMS = 101
+                CustomCapturePolicyStaleThresholdHours     = 25
+            }
+            $null = Set-DbaDbQueryStoreOption @splatOddPolicy
+            $WarnVar | Should -BeNullOrEmpty
+            $policyQuery = "SELECT capture_policy_execution_count AS executions, capture_policy_total_compile_cpu_time_ms AS compile, capture_policy_total_execution_cpu_time_ms AS cpu, capture_policy_stale_threshold_hours AS stale FROM sys.database_query_store_options"
+            $policyRow = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceMulti1 -Database $oddDbName -Query $policyQuery
+            $policyRow.executions | Should -Be 31
+            $policyRow.compile | Should -Be 1001
+            $policyRow.cpu | Should -Be 101
+            $policyRow.stale | Should -Be 25
         }
     }
 }

@@ -149,10 +149,12 @@ function Invoke-DbaDbDbccCleanTable {
                     try {
                         $query = $StringBuilder.ToString()
                         $options = New-Object System.Text.StringBuilder
-                        if ($obj -match '^\d+$') {
-                            $null = $options.Append("'$($db.Name)', $($obj)")
+                        $dbNameLiteral = $db.Name -replace "'", "''"
+                        if ($obj -match "^\d+$") {
+                            $null = $options.Append("N'$dbNameLiteral', $($obj)")
                         } else {
-                            $null = $options.Append("'$($db.Name)', '$($obj)'")
+                            $objectLiteral = $obj -replace "'", "''"
+                            $null = $options.Append("N'$dbNameLiteral', N'$objectLiteral'")
                         }
                         if (Test-Bound -ParameterName BatchSize) {
                             $null = $options.Append(", $($BatchSize)")

@@ -251,14 +251,21 @@ function Get-DbaUserPermission {
             Write-Message -Level Verbose -Message "Reading stig.sql"
             $sqlFile = Join-DbaPath -Path $script:PSModuleRoot -ChildPath "bin", "stig.sql"
             $sql = [System.IO.File]::ReadAllText("$sqlFile")
+            # The batches are separated before the database name is filled in and then sent as parameters,
+            # because a name can contain a line break and must not have an influence on where a batch ends.
+            $stigBatches = @([regex]::Split($sql, "(?mi)^\s*GO\s*$") | Where-Object { $PSItem.Trim() })
+            $createStigSQL = @(0..($stigBatches.Count - 1) | ForEach-Object { "EXEC sys.sp_executesql @batch$PSItem;" }) -join "`n"
 
             try {
                 Write-Message -Level Verbose -Message "Removing STIG schema if it still exists from previous run"
                 # We use Invoke-DbaQuery (here and later in the code) because using ExecuteNonQuery with long batches causes problems on AppVeyor.
                 $null = Invoke-DbaQuery -SqlInstance $server -Database tempdb -Query $removeStigSQL -EnableException
                 Write-Message -Level Verbose -Message "Creating STIG schema customized for master database"
-                $createStigSQL = $sql.Replace("<TARGETDB>", 'master')
-                $null = Invoke-DbaQuery -SqlInstance $server -Database tempdb -Query $createStigSQL -EnableException
+                $stigParameters = @{ }
+                for ($i = 0; $i -lt $stigBatches.Count; $i++) {
+                    $stigParameters["batch$i"] = $stigBatches[$i].Replace("<TARGETDB>", "master")
+                }
+                $null = Invoke-DbaQuery -SqlInstance $server -Database tempdb -Query $createStigSQL -SqlParameter $stigParameters -EnableException
                 Write-Message -Level Verbose -Message "Building data table for server objects"
                 $serverDT = Invoke-DbaQuery -SqlInstance $server -Database tempdb -Query $serverSQL -EnableException
                 foreach ($row in $serverDT) {
@@ -297,9 +304,11 @@ function Get-DbaUserPermission {
                     Write-Message -Level Verbose -Message "Removing STIG schema if it still exists from previous run"
                     $null = Invoke-DbaQuery -SqlInstance $server -Database tempdb -Query $removeStigSQL -EnableException
                     Write-Message -Level Verbose -Message "Creating STIG schema customized for current database"
-                    $createStigSQL = $sql.Replace("<TARGETDB>", $db.Name)
-                    Write-Message -Level Verbose -Message "Length of createStigSQL: $($createStigSQL.Length)"
-                    $null = Invoke-DbaQuery -SqlInstance $server -Database tempdb -Query $createStigSQL -EnableException
+                    $stigParameters = @{ }
+                    for ($i = 0; $i -lt $stigBatches.Count; $i++) {
+                        $stigParameters["batch$i"] = $stigBatches[$i].Replace("<TARGETDB>", $db.Name.Replace("]", "]]"))
+                    }
+                    $null = Invoke-DbaQuery -SqlInstance $server -Database tempdb -Query $createStigSQL -SqlParameter $stigParameters -EnableException
                     Write-Message -Level Verbose -Message "Building data table for database objects"
                     $dbDT = Invoke-DbaQuery -SqlInstance $server -Database $db.Name -Query $dbSQL -EnableException
                     foreach ($row in $dbDT) {

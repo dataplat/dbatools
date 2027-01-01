@@ -318,6 +318,43 @@ END
         $replayFilesLeft.Name | Should -BeNullOrEmpty
     }
 
+    # The gallery job imports the released dbatools, which leaves its replay file behind here until the fix of #10926 ships.
+    It -Skip:([bool]$env:DBATOOLS_GALLERY_TEST) "leaves no captured statements on Linux when the source of the Extended Events fails" {
+        # PowerShell does not run the end block of a command when the command before it fails, and .NET runs no finalizers
+        # when the process ends. So the source fails in a process of its own that ends right after it. Before it fails, it
+        # counts the files that Invoke-DbaXEReplay has in the temp folder while the events arrive. The process gets a temp
+        # folder of its own, so that no other replay can be counted.
+        $replayTemp = (New-Item -Path (Join-Path -Path $TestDrive -ChildPath "replay") -ItemType Directory).FullName
+        $manifestPath = Join-Path -Path (Get-Module -Name dbatools | Where-Object ModuleType -eq "Script").ModuleBase -ChildPath "dbatools.psd1"
+        $tempBefore = $env:TMPDIR
+        try {
+            $env:TMPDIR = $replayTemp
+            $failedReplay = pwsh -NoProfile -Command {
+                param ($ManifestPath)
+                Import-Module -Name $ManifestPath
+                $replayState = @{ FilesDuring = $null; Message = $null }
+                $failingSource = {
+                    [PSCustomObject]@{
+                        Name       = "sql_batch_completed"
+                        batch_text = "SELECT 1 /* $("x" * 200000) */"
+                    }
+                    $replayState.FilesDuring = @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Filter "*dbatools-replay-*").Count
+                    throw "dbatoolsci_source_failed"
+                }
+                try {
+                    $null = & $failingSource | Invoke-DbaXEReplay -SqlInstance localhost -EnableException
+                } catch {
+                    $replayState.Message = "$PSItem"
+                }
+                "$([System.IO.Path]::GetTempPath().TrimEnd("/\")) $($replayState.FilesDuring) $($replayState.Message)"
+            } -args $manifestPath
+        } finally {
+            $env:TMPDIR = $tempBefore
+        }
+
+        $failedReplay | Should -Be "$replayTemp 0 dbatoolsci_source_failed"
+        (Get-ChildItem -LiteralPath $replayTemp -Filter "*dbatools-replay-*").Name | Should -BeNullOrEmpty
+    }
     It "copies a certificate" {
         $passwd = ConvertTo-SecureString "dbatools.IOXYZ" -AsPlainText -Force
         $null = New-DbaDbMasterKey -Database tempdb -SecurePassword $passwd -Confirm:$false

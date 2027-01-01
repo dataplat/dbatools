@@ -392,4 +392,109 @@ Describe $CommandName -Tag IntegrationTests {
             $warning | Should -Match "Login tester already exists"
         }
     }
+
+    Context "On Azure SQL Database" {
+        BeforeDiscovery {
+            # Azure SQL Database takes no hashed password, so the command sends the password itself there. No CI
+            # environment has one; a lab configuration supplies it through AzureSqlDbServer and everywhere else
+            # the tests skip.
+            $hasAzureSqlDb = -not [string]::IsNullOrWhiteSpace($TestConfig.AzureSqlDbServer)
+        }
+
+        BeforeAll {
+            if ($TestConfig.AzureSqlDbServer) {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                # Logins are created in master, which is never paused.
+                $splatAzureMaster = @{
+                    SqlInstance    = $TestConfig.AzureSqlDbServer
+                    Database       = "master"
+                    SqlCredential  = $TestConfig.AzureSqlDbCred
+                    ConnectTimeout = 120
+                }
+                $azureMaster = Connect-DbaInstance @splatAzureMaster
+
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+                $azureLogin = "dbatoolsci_o'login$(Get-Random)"
+                $splatAzureLogin = @{
+                    SqlInstance    = $azureMaster
+                    Login          = $azureLogin
+                    SecurePassword = ConvertTo-SecureString -String "Str0ng'Passw0rd" -AsPlainText -Force
+                }
+                $azureResult = New-DbaLogin @splatAzureLogin
+                $azureWarning = $WarnVar
+            }
+        }
+
+        AfterAll {
+            if ($azureMaster) {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+                $azureMaster.Logins.Refresh()
+                if ($azureMaster.Logins[$azureLogin]) {
+                    $azureMaster.Logins[$azureLogin].Drop()
+                }
+                $null = $azureMaster | Disconnect-DbaInstance
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+        }
+
+        It "runs against Azure SQL Database" -Skip:(-not $hasAzureSqlDb) {
+            $azureMaster.DatabaseEngineEdition | Should -Be "SqlDatabase"
+        }
+
+        It "creates and returns a login with an apostrophe in the name and the password" -Skip:(-not $hasAzureSqlDb) {
+            $azureWarning | Should -BeNullOrEmpty
+            @($azureResult).Count | Should -Be 1
+            $azureResult.Name | Should -Be $azureLogin
+            $azureResult.LoginType | Should -Be "SqlLogin"
+            $azureResult.SqlInstance | Should -Be $azureMaster.DomainInstanceName
+        }
+
+        It "keeps an existing login when -Force comes with a hashed password only" -Skip:(-not $hasAzureSqlDb) {
+            $keptLogin = "dbatoolsci_kept$(Get-Random)"
+            $null = $azureMaster.Query("CREATE LOGIN [$keptLogin] WITH PASSWORD = 'Str0ng!Passw0rd'")
+            $azureMaster.Logins.Refresh()
+            try {
+                $splatHashed = @{
+                    SqlInstance    = $azureMaster
+                    Login          = $keptLogin
+                    HashedPassword = Get-PasswordHash $securePassword 16
+                    Force          = $true
+                    WarningAction  = "SilentlyContinue"
+                }
+                $result = New-DbaLogin @splatHashed
+
+                $azureMaster.Query("SELECT name FROM sys.sql_logins WHERE name = '$keptLogin'").name | Should -Be $keptLogin
+                $result | Should -BeNullOrEmpty
+                $WarnVar | Should -BeLike "*does not accept a hashed password*"
+            } finally {
+                $null = $azureMaster.Query("IF EXISTS (SELECT 1 FROM sys.sql_logins WHERE name = '$keptLogin') DROP LOGIN [$keptLogin]")
+            }
+        }
+
+        It "sets the password as given" -Skip:(-not $hasAzureSqlDb) {
+            # The login has no user in master. With the right password the server knows the login and refuses the
+            # database (916), with a wrong one it refuses the login (18456).
+            $connectErrors = foreach ($candidate in "Str0ng'Passw0rd", "Str0ng''Passw0rd") {
+                $csb = New-Object Microsoft.Data.SqlClient.SqlConnectionStringBuilder
+                $csb["Data Source"] = $TestConfig.AzureSqlDbServer
+                $csb["Initial Catalog"] = "master"
+                $csb["User ID"] = $azureLogin
+                $csb["Password"] = $candidate
+                $csb["Pooling"] = $false
+                $csb["ConnectRetryCount"] = 0
+                $connection = New-Object Microsoft.Data.SqlClient.SqlConnection $csb.ConnectionString
+                try {
+                    $connection.Open()
+                    0
+                } catch {
+                    $PSItem.Exception.InnerException.Number
+                } finally {
+                    $connection.Dispose()
+                }
+            }
+            $connectErrors | Should -Be 916, 18456
+        }
+    }
 }

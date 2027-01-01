@@ -30,6 +30,10 @@ Describe $CommandName -Tag IntegrationTests -Skip:($PSVersionTable.PSVersion.Maj
         # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
         $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
+        # The name and the password have to be quoted in the T-SQL of the command.
+        $resetLogin = "dbatoolsci_reset'ad]min"
+        $resetPassword = ConvertTo-SecureString -Force -AsPlainText "reset'admin1"
+
         # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
         $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
     }
@@ -38,8 +42,8 @@ Describe $CommandName -Tag IntegrationTests -Skip:($PSVersionTable.PSVersion.Maj
         # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
         $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
-        Get-DbaProcess -SqlInstance $TestConfig.InstanceRestart -Login dbatoolsci_resetadmin | Stop-DbaProcess -WarningAction SilentlyContinue
-        Get-DbaLogin -SqlInstance $TestConfig.InstanceRestart -Login dbatoolsci_resetadmin | Remove-DbaLogin
+        Get-DbaProcess -SqlInstance $TestConfig.InstanceRestart -Login $resetLogin | Stop-DbaProcess -WarningAction SilentlyContinue
+        Get-DbaLogin -SqlInstance $TestConfig.InstanceRestart -Login $resetLogin | Remove-DbaLogin
 
         $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
     }
@@ -52,11 +56,10 @@ Describe $CommandName -Tag IntegrationTests -Skip:($PSVersionTable.PSVersion.Maj
             # its only output, the login, so the same restart also shows whether the bar survives a pipeline
             # that ends early. The runspace imports the manifest: an import of the psm1 without a command
             # line skips the type data.
-            $password = ConvertTo-SecureString -Force -AsPlainText resetadmin1
             $splatReset = @{
                 SqlInstance    = $TestConfig.InstanceRestart
-                Login          = "dbatoolsci_resetadmin"
-                SecurePassword = $password
+                Login          = $resetLogin
+                SecurePassword = $resetPassword
                 Confirm        = $false
             }
             if ($TestConfig.SqlCred) {
@@ -74,12 +77,14 @@ Describe $CommandName -Tag IntegrationTests -Skip:($PSVersionTable.PSVersion.Maj
             $resetShell.Runspace = $resetRunspace
             $results = $resetShell.AddCommand("Reset-DbaAdmin").AddParameters($splatReset).AddCommand("Select-Object").AddParameter("First", 1).Invoke()
             $resetRecords = @($resetShell.Streams.Progress)
+            $resetWarnings = @($resetShell.Streams.Warning)
             $resetShell.Dispose()
             $resetRunspace.Dispose()
         }
 
         It "Should add the login as sysadmin" {
-            $results.Name | Should -Be dbatoolsci_resetadmin
+            $resetWarnings | Should -BeNullOrEmpty
+            $results.Name | Should -Be $resetLogin
             $results.IsMember("sysadmin") | Should -Be $true
         }
 

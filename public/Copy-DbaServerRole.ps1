@@ -200,7 +200,9 @@ function Copy-DbaServerRole {
                             SqlInstance        = $sourceServer
                             IncludeServerLevel = $true
                         }
-                        $sourcePermissions = Get-DbaPermission @splatPermissions | Where-Object Grantee -eq $roleName
+                        # The output contains the permissions in the databases as well, and a database role can have the name of the server role.
+                        # Only the rows of the server level have no database.
+                        $sourcePermissions = Get-DbaPermission @splatPermissions | Where-Object { $PSItem.Grantee -eq $roleName -and -not $PSItem.Database }
                         foreach ($perm in $sourcePermissions) {
                             try {
                                 $permSql = $perm.GrantStatement

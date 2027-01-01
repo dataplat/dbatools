@@ -120,9 +120,33 @@ function Convert-SIDToUserName ([string] `$SID ) {
                     . ([ScriptBlock]::Create($ResolveSIDToAccountName))
 
                     $temp = ([System.IO.Path]::GetTempPath()).TrimEnd("")
-                    secedit /export /cfg $temp\secpolByDbatools.cfg > $null
-                    $CFG = Get-Content $temp\secpolByDbatools.cfg -Force
-                    Remove-Item $temp\secpolByDbatools.cfg -Force
+                    # A random token keeps the file apart from the one of another run against the same computer.
+                    $cfgFile = "$temp\secpolByDbatools-$(Get-Random).cfg"
+                    $cleanupError = $null
+                    try {
+                        secedit /export /cfg $cfgFile > $null
+                        if ($LASTEXITCODE -ne 0) {
+                            throw "secedit /export failed with exit code $LASTEXITCODE"
+                        }
+                        $CFG = Get-Content -LiteralPath $cfgFile -Force -ErrorAction Stop
+                    } finally {
+                        # A failed export can leave no file, so only a file that exists is removed. A failure to remove it is
+                        # kept here and reported below, after a successful export, so that it cannot replace an error of the
+                        # export or of the read.
+                        if (Test-Path -LiteralPath $cfgFile) {
+                            $splatRemoveCfgFile = @{
+                                LiteralPath   = $cfgFile
+                                Force         = $true
+                                ErrorAction   = "SilentlyContinue"
+                                ErrorVariable = "cleanupError"
+                            }
+                            Remove-Item @splatRemoveCfgFile
+                        }
+                    }
+                    if ($cleanupError) {
+                        # The caller sees the error of Remove-Item, as for any other error of this script block.
+                        Write-Error -ErrorRecord $cleanupError[0]
+                    }
 
                     $blEntries = $CFG | Where-Object { $_ -like "SeBatchLogonRight*" }
                     $bl = if ($null -ne $blEntries) {

@@ -161,4 +161,27 @@ Describe $CommandName -Tag IntegrationTests {
             $results[0].CompressionTypeRecommendation | Should -Be '?'
         }
     }
+    Context "Names with an apostrophe or a closing bracket" {
+        BeforeAll {
+            $oddSchema = "dbatoolsci_odd's]schema"
+            $oddTable = "dbatoolsci_odd's]table"
+            $quotedSchema = "[$($oddSchema.Replace("]", "]]"))]"
+            $quotedTable = "$quotedSchema.[$($oddTable.Replace("]", "]]"))]"
+            $null = $server.Query("CREATE SCHEMA $quotedSchema", $dbname)
+            $null = $server.Query("SELECT * INTO $quotedTable FROM sys.all_columns", $dbname)
+        }
+        AfterAll {
+            $null = $server.Query("DROP TABLE $quotedTable; DROP SCHEMA $quotedSchema", $dbname)
+        }
+        It "Should return an estimate for the table and for the other tables" {
+            $results = @(Test-DbaDbCompression -SqlInstance $TestConfig.InstanceSingle -Database $dbname)
+            $WarnVar | Should -BeNullOrEmpty
+            $results.TableName | Should -Contain "syscols"
+            $oddResult = @($results | Where-Object TableName -eq $oddTable)
+            $oddResult | Should -HaveCount 1
+            $oddResult[0].Schema | Should -Be $oddSchema
+            $oddResult[0].RowEstimatePercentOriginal | Should -BeGreaterThan 0
+            $oddResult[0].PageEstimatePercentOriginal | Should -BeGreaterThan 0
+        }
+    }
 }

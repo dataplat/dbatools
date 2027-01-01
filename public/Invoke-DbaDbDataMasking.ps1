@@ -141,7 +141,7 @@ function Invoke-DbaDbDataMasking {
         - Columns: Array of column names that were masked
         - Rows: Integer count of rows that were masked in the table
         - Elapsed: TimeSpan object showing how long the masking operation took for this table
-        - Status: String indicating if masking was "Successful" or "Failed" for this table
+        - Status: String indicating if masking was "Successful" or "Failed" for this table. The data of a failed table can be partially masked
 
     .EXAMPLE
         Invoke-DbaDbDataMasking -SqlInstance SQLDB2 -Database DB1 -FilePath C:\Temp\sqldb1.db1.tables.json
@@ -841,6 +841,7 @@ SELECT ROWCOUNT_BIG() AS ImportedCount;
                             }
 
                             [bool]$maskingErrorFlag = $false
+                            [bool]$separateUpdateFailed = $false
                             #region unique indexes
                             # Check if the table contains unique indexes
                             if ($WhatIfPreference -and $tableobject.HasUniqueIndex) {
@@ -1547,12 +1548,17 @@ VALUES ($uniqueLookupKey, $insertValue, $nextMappingId, $i);
                                         }
                                     }
 
-                                    try {
-                                        if ($stringBuilder.Length -ge 1) {
-                                            Invoke-DbaQuery -SqlInstance $instance -SqlCredential $SqlCredential -Database $db.Name -Query $stringBuilder.ToString() -EnableException
+                                    # The loop is the target of the -Continue: the table still returns its result, as Failed
+                                    foreach ($actionQuery in $stringBuilder.ToString()) {
+                                        try {
+                                            if ($stringBuilder.Length -ge 1) {
+                                                Invoke-DbaQuery -SqlInstance $instance -SqlCredential $SqlCredential -Database $db.Name -Query $actionQuery -EnableException
+                                            }
+                                        } catch {
+                                            $maskingErrorFlag = $true
+                                            $separateUpdateFailed = $true
+                                            Stop-Function -Message "Error updating $($tableobject.Schema).$($tableobject.Name): $_" -Target $stringBuilder -Continue -ErrorRecord $_
                                         }
-                                    } catch {
-                                        Stop-Function -Message "Error updating $($tableobject.Schema).$($tableobject.Name): $_" -Target $stringBuilder -Continue -ErrorRecord $_
                                     }
 
                                     $null = $stringBuilder.Clear()
@@ -1600,17 +1606,26 @@ VALUES ($uniqueLookupKey, $insertValue, $nextMappingId, $i);
                                         $null = $stringBuilder.AppendLine("UPDATE [$($tableobject.Schema)].[$($tableobject.Name)] SET [$($columnObject.Name)] = $($compositeItemsUpdated -join ' + ')")
                                     }
 
-                                    try {
-                                        Invoke-DbaQuery -SqlInstance $instance -SqlCredential $SqlCredential -Database $db.Name -Query $stringBuilder.ToString() -EnableException
-                                    } catch {
-                                        Stop-Function -Message "Error updating $($tableobject.Schema).$($tableobject.Name): $_" -Target $stringBuilder -Continue -ErrorRecord $_
+                                    # The loop is the target of the -Continue: the table still returns its result, as Failed
+                                    foreach ($compositeQuery in $stringBuilder.ToString()) {
+                                        try {
+                                            Invoke-DbaQuery -SqlInstance $instance -SqlCredential $SqlCredential -Database $db.Name -Query $compositeQuery -EnableException
+                                        } catch {
+                                            $maskingErrorFlag = $true
+                                            $separateUpdateFailed = $true
+                                            Stop-Function -Message "Error updating $($tableobject.Schema).$($tableobject.Name): $_" -Target $stringBuilder -Continue -ErrorRecord $_
+                                        }
                                     }
 
                                     $null = $stringBuilder.Clear()
                                 }
 
                                 # Return the masking results
-                                $maskedTable = $true
+                                # Not after a failed action or composite: SQL Server can have rejected the updates before it as well,
+                                # so the export of the dictionary has to check first if a mapping was applied
+                                if (-not $separateUpdateFailed) {
+                                    $maskedTable = $true
+                                }
                                 if ($maskingErrorFlag) {
                                     $maskingStatus = "Failed"
                                 } else {

@@ -143,7 +143,7 @@ function Set-DbaDbFileGrowth {
                 if ($PSCmdlet.ShouldProcess($db.Parent.Name, "Setting filegrowth for $($file.Name) in $($db.name) to $($Growth)$($GrowthType)")) {
                     # SMO gave me some weird errors so I'm just gonna go with T-SQL
                     try {
-                        $sql = "ALTER DATABASE $db MODIFY FILE ( NAME = N'$($file.Name)', FILEGROWTH = $($Growth)$($GrowthType) )"
+                        $sql = "ALTER DATABASE $db MODIFY FILE ( NAME = N'$($file.Name.Replace("'", "''"))', FILEGROWTH = $($Growth)$($GrowthType) )"
                         Write-Message -Level Verbose -Message $sql
                         $null = $db.Query($sql)
                         $db.Refresh()

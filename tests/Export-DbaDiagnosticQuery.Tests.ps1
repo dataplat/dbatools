@@ -58,4 +58,31 @@ Describe $CommandName -Tag IntegrationTests {
             (Get-ChildItem $backupPath).Count | Should -BeExactly 1
         }
     }
+
+    Context "Writing a CSV file" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $diagnosticResult = Invoke-DbaDiagnosticQuery -SqlInstance $TestConfig.InstanceSingle -QueryName "Memory Clerk Usage"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "writes the CSV without a type line and without a warning" {
+            # Windows PowerShell writes a type line into the CSV unless -NoTypeInformation is given, and PowerShell 7.7
+            # warns about that obsolete switch for every exported query.
+            $csvPath = "$backupPath\csv-$(Get-Random)"
+            $splatExport = @{
+                InputObject     = $diagnosticResult
+                Path            = $csvPath
+                WarningVariable = "exportWarnings"
+            }
+            $null = Export-DbaDiagnosticQuery @splatExport
+
+            $exportWarnings | Should -BeNullOrEmpty
+            $csvFile = @(Get-ChildItem -Path $csvPath -Filter "*.csv")
+            $csvFile.Count | Should -Be 1
+            Get-Content -Path $csvFile[0].FullName -TotalCount 1 | Should -Not -BeLike "#TYPE*"
+        }
+    }
 }

@@ -51,6 +51,7 @@ $object = [System.Collections.Hashtable]::new()
 
 - **1-2 parameters**: Use direct parameter syntax
 - **3+ parameters**: Use splatted hashtables with `$splat<Purpose>` naming
+- **Exceptions**: `Stop-Function`, `Write-Message`, `Write-ProgressHelper` and `Add-Member` stay on one line, whatever the number of parameters. A splat is there to help readability, and these calls read best as one line.
 
 ```powershell
 # CORRECT - 2 parameters, direct syntax

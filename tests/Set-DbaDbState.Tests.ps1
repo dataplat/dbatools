@@ -241,4 +241,49 @@ Describe $CommandName -Tag IntegrationTests {
             ($result.PSStandardMembers.DefaultDisplayPropertySet.ReferencedPropertyNames | Sort-Object) | Should -Be ($ExpectedPropsDefault | Sort-Object)
         }
     }
+
+    Context "Database name with an apostrophe and a closing bracket" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddDbName = "dbatoolsci_odd's]state"
+            $quotedDbName = "[$($oddDbName.Replace("]", "]]"))]"
+            $server = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            $null = $server.Query("CREATE DATABASE $quotedDbName")
+            $oddDataFile = $server.Query("SELECT physical_name FROM sys.master_files WHERE database_id = DB_ID(N'$($oddDbName.Replace("'", "''"))') AND type = 0").physical_name
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The last test detaches the database, so it is attached again to have its files removed with it
+            $server.Databases.Refresh()
+            if ($oddDbName -notin $server.Databases.Name) {
+                $null = $server.Query("CREATE DATABASE $quotedDbName ON (FILENAME = N'$($oddDataFile.Replace("'", "''"))') FOR ATTACH")
+            }
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Sets the database to read only and back" {
+            $result = Set-DbaDbState -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -ReadOnly -Force
+            $WarnVar | Should -BeNullOrEmpty
+            $result.RW | Should -Be "READ_ONLY"
+            (Get-DbaDbState -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName).RW | Should -Be "READ_ONLY"
+
+            $result = Set-DbaDbState -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -ReadWrite -Force
+            $WarnVar | Should -BeNullOrEmpty
+            (Get-DbaDbState -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName).RW | Should -Be "READ_WRITE"
+        }
+
+        It "Detaches the database" {
+            $result = Set-DbaDbState -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName -Detached -Force
+            $WarnVar | Should -BeNullOrEmpty
+            $result.Status | Should -Be "DETACHED"
+            Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName | Should -BeNullOrEmpty
+        }
+    }
 }

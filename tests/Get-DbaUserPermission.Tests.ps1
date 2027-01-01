@@ -104,4 +104,35 @@ exec sp_addrolemember 'userrole','bob';
             $results.Status.Count -gt 0 | Should -Be $true
         }
     }
+
+    Context "Database name with an apostrophe and a closing bracket" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $oddDbName = "dbatoolsci_odd's]permission"
+            $server = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+            $null = $server.Query("CREATE DATABASE [$($oddDbName.Replace("]", "]]"))]")
+            $null = $server.Query("CREATE USER alice WITHOUT LOGIN; CREATE ROLE userrole; ALTER ROLE userrole ADD MEMBER alice; GRANT VIEW DEFINITION TO alice", $oddDbName)
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "returns the role member and the permission of the database" {
+            $results = @(Get-DbaUserPermission -SqlInstance $TestConfig.InstanceSingle -Database $oddDbName)
+            $WarnVar | Should -BeNullOrEmpty
+            $dbResults = @($results | Where-Object Object -eq $oddDbName)
+            @($dbResults | Where-Object { $PSItem.Type -eq "DB ROLE MEMBERS" -and $PSItem.Member -eq "alice" -and $PSItem.RoleSecurableClass -eq "userrole" }) | Should -HaveCount 1
+            $permission = @($dbResults | Where-Object { $PSItem.Grantee -eq "alice" -and $PSItem.Permission -eq "VIEW DEFINITION" })
+            $permission | Should -HaveCount 1
+            $permission[0].Securable | Should -Be $oddDbName
+        }
+    }
 }

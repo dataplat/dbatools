@@ -207,14 +207,17 @@ function New-DbaLinkedServer {
                     $newLinkedServer.Create()
 
                     if (Test-Bound SecurityContext) {
-                        if ($SecurityContext -eq 'NoConnection') {
-                            $null = $server.Query("EXEC master.dbo.sp_droplinkedsrvlogin @rmtsrvname = N'$LinkedServer', @locallogin = NULL")
-                        } elseif ($SecurityContext -eq 'WithoutSecurityContext') {
-                            $null = $server.Query("EXEC master.dbo.sp_addlinkedsrvlogin @rmtsrvname = N'$LinkedServer', @locallogin = NULL, @useself = N'False', @rmtuser = N''")
-                        } elseif ($SecurityContext -eq 'CurrentSecurityContext') {
-                            $null = $server.Query("EXEC master.dbo.sp_addlinkedsrvlogin @rmtsrvname = N'$LinkedServer', @locallogin = NULL, @useself = N'True', @rmtuser = N''")
-                        } elseif ($SecurityContext -eq 'SpecifiedSecurityContext') {
-                            $null = $server.Query("EXEC master.dbo.sp_addlinkedsrvlogin @rmtsrvname = N'$LinkedServer', @locallogin = NULL, @useself = N'False', @rmtuser = N'$SecurityContextRemoteUser', @rmtpassword = N'$($SecurityContextRemoteUserPassword | ConvertFrom-SecurePass)'")
+                        $escapedLinkedServer = $LinkedServer.Replace("'", "''")
+                        if ($SecurityContext -eq "NoConnection") {
+                            $null = $server.Query("EXEC master.dbo.sp_droplinkedsrvlogin @rmtsrvname = N'$escapedLinkedServer', @locallogin = NULL")
+                        } elseif ($SecurityContext -eq "WithoutSecurityContext") {
+                            $null = $server.Query("EXEC master.dbo.sp_addlinkedsrvlogin @rmtsrvname = N'$escapedLinkedServer', @locallogin = NULL, @useself = N'False', @rmtuser = N''")
+                        } elseif ($SecurityContext -eq "CurrentSecurityContext") {
+                            $null = $server.Query("EXEC master.dbo.sp_addlinkedsrvlogin @rmtsrvname = N'$escapedLinkedServer', @locallogin = NULL, @useself = N'True', @rmtuser = N''")
+                        } elseif ($SecurityContext -eq "SpecifiedSecurityContext") {
+                            $escapedRemoteUser = $SecurityContextRemoteUser.Replace("'", "''")
+                            $escapedRemotePassword = ($SecurityContextRemoteUserPassword | ConvertFrom-SecurePass) -replace "'", "''"
+                            $null = $server.Query("EXEC master.dbo.sp_addlinkedsrvlogin @rmtsrvname = N'$escapedLinkedServer', @locallogin = NULL, @useself = N'False', @rmtuser = N'$escapedRemoteUser', @rmtpassword = N'$escapedRemotePassword'")
                         }
                     }
 

@@ -614,4 +614,107 @@ Describe $CommandName -Tag IntegrationTests {
             $openIds | Should -BeNullOrEmpty
         }
     }
+
+    Context "Names with an apostrophe, a closing bracket or a dollar sign" {
+        BeforeDiscovery {
+            # The command orders the rows by one of these, in this order
+            $orderCases = @(
+                @{ Kind = "a clustered index"; Suffix = "clustered"; Definition = "INT NOT NULL PRIMARY KEY CLUSTERED"; KeepIdentity = $false }
+                @{ Kind = "a primary key without a clustered index"; Suffix = "nonclustered"; Definition = "INT NOT NULL PRIMARY KEY NONCLUSTERED"; KeepIdentity = $false }
+                @{ Kind = "an identity column"; Suffix = "identity"; Definition = "INT NOT NULL IDENTITY"; KeepIdentity = $true }
+            )
+        }
+
+        BeforeAll {
+            $quotedColumn = "[odd's]]id]"
+            $oddTable = "dbatoolsci_odd's]`$1table"
+            $oddView = "dbatoolsci_odd's]`$1view"
+            $quotedTable = "[dbo].[$($oddTable.Replace("]", "]]"))]"
+            $quotedView = "[dbo].[$($oddView.Replace("]", "]]"))]"
+            $null = $sourceDb.Query("CREATE TABLE $quotedTable (id INT); INSERT INTO $quotedTable VALUES (1), (2)")
+            $null = $sourceDb.Query("CREATE VIEW $quotedView AS SELECT 1 AS id UNION ALL SELECT 2")
+
+            # A table that gets another schema and another name on the destination
+            $quotedSourceSchema = "[dbatoolsci_odd's]]`$1source]"
+            $quotedDestSchema = "[dbatoolsci_odd's]]`$1dest]"
+            $quotedSourceTable = "$quotedSourceSchema.[odd's]]`$1from]"
+            $quotedDestTable = "$quotedDestSchema.[odd's]]`$1to]"
+            $null = $sourceDb.Query("CREATE SCHEMA $quotedSourceSchema")
+            $null = $sourceDb.Query("CREATE TABLE $quotedSourceTable (id INT); INSERT INTO $quotedSourceTable VALUES (1), (2)")
+            $null = $destinationDb.Query("CREATE SCHEMA $quotedDestSchema")
+        }
+
+        AfterAll {
+            $orderTables = "dbo.dbatoolsci_odd_clustered, dbo.dbatoolsci_odd_nonclustered, dbo.dbatoolsci_odd_identity"
+            $null = $sourceDb.Query("DROP VIEW $quotedView; DROP TABLE IF EXISTS $quotedTable, $orderTables")
+            $null = $destinationDb.Query("DROP TABLE IF EXISTS $quotedTable, $quotedView, $orderTables")
+            $null = $sourceDb.Query("DROP TABLE IF EXISTS $quotedSourceTable; DROP SCHEMA IF EXISTS $quotedSourceSchema")
+            $null = $destinationDb.Query("DROP TABLE IF EXISTS $quotedDestTable; DROP SCHEMA IF EXISTS $quotedDestSchema")
+        }
+
+        It "Copies a table that is ordered by <Kind>" -ForEach $orderCases {
+            $orderTable = "dbo.dbatoolsci_odd_$Suffix"
+            $null = $sourceDb.Query("CREATE TABLE $orderTable ($quotedColumn $Definition, value INT)")
+            if ($KeepIdentity) {
+                $null = $sourceDb.Query("INSERT INTO $orderTable (value) VALUES (1), (2)")
+            } else {
+                $null = $sourceDb.Query("INSERT INTO $orderTable VALUES (1, 1), (2, 2)")
+            }
+            $splatOrderCopy = @{
+                SqlInstance     = $TestConfig.InstanceCopy1
+                Destination     = $TestConfig.InstanceCopy2
+                Database        = "tempdb"
+                Table           = $orderTable
+                AutoCreateTable = $true
+                KeepIdentity    = $KeepIdentity
+            }
+            $result = Copy-DbaDbTableData @splatOrderCopy
+            $WarnVar | Should -BeNullOrEmpty
+            $result.RowsCopied | Should -Be 2
+            $destinationDb.Query("SELECT COUNT(*) AS rows FROM $orderTable WHERE $quotedColumn = value").rows | Should -Be 2
+        }
+
+        It "Creates the table on the destination and copies the rows" {
+            $splatTableCopy = @{
+                SqlInstance     = $TestConfig.InstanceCopy1
+                Destination     = $TestConfig.InstanceCopy2
+                Database        = "tempdb"
+                Table           = $quotedTable
+                AutoCreateTable = $true
+            }
+            $result = Copy-DbaDbTableData @splatTableCopy
+            $WarnVar | Should -BeNullOrEmpty
+            $result.DestinationTable | Should -Be $oddTable
+            $destinationDb.Query("SELECT COUNT(*) AS rows FROM $quotedTable").rows | Should -Be 2
+        }
+
+        It "Creates the table with another schema and another name on the destination and copies the rows" {
+            $splatRenameCopy = @{
+                SqlInstance      = $TestConfig.InstanceCopy1
+                Destination      = $TestConfig.InstanceCopy2
+                Database         = "tempdb"
+                Table            = $quotedSourceTable
+                DestinationTable = $quotedDestTable
+                AutoCreateTable  = $true
+            }
+            $result = Copy-DbaDbTableData @splatRenameCopy
+            $WarnVar | Should -BeNullOrEmpty
+            $result.RowsCopied | Should -Be 2
+            $destinationDb.Query("SELECT COUNT(*) AS rows FROM $quotedDestTable").rows | Should -Be 2
+        }
+
+        It "Creates a table for a view on the destination and copies the rows" {
+            $splatViewCopy = @{
+                SqlInstance     = $TestConfig.InstanceCopy1
+                Destination     = $TestConfig.InstanceCopy2
+                Database        = "tempdb"
+                View            = $quotedView
+                AutoCreateTable = $true
+            }
+            $result = Copy-DbaDbTableData @splatViewCopy
+            $WarnVar | Should -BeNullOrEmpty
+            $result.DestinationTable | Should -Be $oddView
+            $destinationDb.Query("SELECT COUNT(*) AS rows FROM $quotedView").rows | Should -Be 2
+        }
+    }
 }

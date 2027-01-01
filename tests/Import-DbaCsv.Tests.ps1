@@ -106,6 +106,10 @@ Describe $CommandName -Tag IntegrationTests {
         $pathMismatchedFields = "$($TestConfig.appveyorlabrepo)\csv\mismatched-fields.csv"
         $pathMalformedQuotes = "$($TestConfig.appveyorlabrepo)\csv\malformed-quotes.csv"
 
+        # The column map test imports into these two tables in tempdb of InstanceMulti1, the AfterAll drops them.
+        $colsTableName = "dbatoolsci_cols_$(Get-Random)"
+        $cols2TableName = "dbatoolsci_cols2_$(Get-Random)"
+
         # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
         $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
     }
@@ -116,6 +120,13 @@ Describe $CommandName -Tag IntegrationTests {
 
         # Cleanup test tables
         Get-DbaDbTable -SqlInstance $TestConfig.InstanceMulti1, $TestConfig.InstanceMulti2 -Database tempdb -Table SuperSmall, CommaSeparatedWithHeader -ErrorAction SilentlyContinue | Remove-DbaDbTable -ErrorAction SilentlyContinue
+        $splatColsTables = @{
+            SqlInstance = $TestConfig.InstanceMulti1
+            Database    = "tempdb"
+            Table       = "dbo.$colsTableName", "dbo.$cols2TableName"
+            ErrorAction = "SilentlyContinue"
+        }
+        Get-DbaDbTable @splatColsTables | Remove-DbaDbTable -ErrorAction SilentlyContinue
 
         $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
     }
@@ -129,16 +140,16 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         It "creates the right columnmap (#7630), handles pipe delimiters (#7806)" {
-            $null = Import-DbaCsv -SqlInstance $TestConfig.InstanceMulti1 -Path $pathCols -Database tempdb -AutoCreateTable -Table cols
-            $null = Import-DbaCsv -SqlInstance $TestConfig.InstanceMulti1 -Path $pathCol2 -Database tempdb -Table cols
-            $null = Import-DbaCsv -SqlInstance $TestConfig.InstanceMulti1 -Path $pathPipe3 -Database tempdb -Table cols2 -Delimiter "|" -AutoCreateTable
+            $null = Import-DbaCsv -SqlInstance $TestConfig.InstanceMulti1 -Path $pathCols -Database tempdb -AutoCreateTable -Table $colsTableName
+            $null = Import-DbaCsv -SqlInstance $TestConfig.InstanceMulti1 -Path $pathCol2 -Database tempdb -Table $colsTableName
+            $null = Import-DbaCsv -SqlInstance $TestConfig.InstanceMulti1 -Path $pathPipe3 -Database tempdb -Table $cols2TableName -Delimiter "|" -AutoCreateTable
 
-            $results = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceMulti1 -Database tempdb -Query "select * from cols"
+            $results = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceMulti1 -Database tempdb -Query "select * from $colsTableName"
 
             $results | Where-Object third -notmatch "three" | Should -BeNullOrEmpty
             $results | Where-Object firstcol -notmatch "one" | Should -BeNullOrEmpty
 
-            $results = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceMulti1 -Database tempdb -Query "select * from cols2"
+            $results = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceMulti1 -Database tempdb -Query "select * from $cols2TableName"
 
             $results | Where-Object third -notmatch "three" | Should -BeNullOrEmpty
             $results | Where-Object firstcol -notmatch "one" | Should -BeNullOrEmpty
@@ -232,7 +243,14 @@ Describe $CommandName -Tag IntegrationTests {
                 one_guid = (New-Guid).Guid
                 one_bit  = 1
             }
-            $row | Export-Csv -Path $filePath -NoTypeInformation
+            # Windows PowerShell needs -NoTypeInformation, PowerShell 7.7 warns about it because it is the default since 6.
+            $splatExportRow = @{
+                Path = $filePath
+            }
+            if ($PSVersionTable.PSVersion.Major -lt 6) {
+                $splatExportRow.NoTypeInformation = $true
+            }
+            $row | Export-Csv @splatExportRow
 
             $result = Import-DbaCsv -Path $filePath -SqlInstance $server -Database tempdb -Table "WithGuidsAndBits"
 
@@ -515,8 +533,8 @@ Describe $CommandName -Tag IntegrationTests {
 
             $data = Invoke-DbaQuery -SqlInstance $server -Query "SELECT * FROM $tableName ORDER BY id" -As PSObject
             $data[0].id | Should -Be 1
-            $data[0].amount | Should -Be 100.50
-            $data[1].amount | Should -Be 200.75
+            $data[0].amount | Should -Be 100.50d
+            $data[1].amount | Should -Be 200.75d
             $data[2].quantity | Should -Be 30
 
             Invoke-DbaQuery -SqlInstance $server -Query "DROP TABLE $tableName" -ErrorAction SilentlyContinue
@@ -624,9 +642,9 @@ Describe $CommandName -Tag IntegrationTests {
 
             $data = Invoke-DbaQuery -SqlInstance $server -Query "SELECT * FROM $tableName ORDER BY product" -As PSObject
             $data[0].product | Should -Be "Gadget"
-            $data[0].price | Should -Be 789.12
+            $data[0].price | Should -Be 789.12d
             $data[1].product | Should -Be "Widget"
-            $data[1].price | Should -Be 1234.56
+            $data[1].price | Should -Be 1234.56d
 
             Invoke-DbaQuery -SqlInstance $server -Query "DROP TABLE $tableName" -ErrorAction SilentlyContinue
             Remove-Item $filePath -ErrorAction SilentlyContinue
@@ -927,13 +945,13 @@ id,name,value,date
             # Verify each row's values exactly
             $data[0].id | Should -Be 1
             $data[0].name | Should -Be "Alice"
-            $data[0].value | Should -Be 100.50
+            $data[0].value | Should -Be 100.50d
             $data[1].id | Should -Be 2
             $data[1].name | Should -Be "Bob"
-            $data[1].value | Should -Be 200.75
+            $data[1].value | Should -Be 200.75d
             $data[2].id | Should -Be 3
             $data[2].name | Should -Be "Charlie"
-            $data[2].value | Should -Be 300.25
+            $data[2].value | Should -Be 300.25d
 
             Invoke-DbaQuery -SqlInstance $server -Query "DROP TABLE $tableName" -ErrorAction SilentlyContinue
             Remove-Item $filePath -ErrorAction SilentlyContinue
@@ -1054,13 +1072,13 @@ int_col,decimal_col,bit_col,datetime_col,bigint_col,smallint_col
 
             # Verify type conversions
             $data[0].int_col | Should -Be 42
-            $data[0].decimal_col | Should -Be 123.45
+            $data[0].decimal_col | Should -Be 123.45d
             $data[0].bit_col | Should -Be $true
             $data[0].bigint_col | Should -Be 9223372036854775807
             $data[0].smallint_col | Should -Be 32767
 
             $data[1].int_col | Should -Be -100
-            $data[1].decimal_col | Should -Be 0.01
+            $data[1].decimal_col | Should -Be 0.01d
             $data[1].bit_col | Should -Be $false
 
             Invoke-DbaQuery -SqlInstance $server -Query "DROP TABLE $tableName" -ErrorAction SilentlyContinue

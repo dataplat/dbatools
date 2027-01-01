@@ -88,6 +88,8 @@ Start out reviewing the [list of functions and documentation](https://docs.dbato
 
 Our project follows most of the same [standards the PowerShell Team promotes](https://learn.microsoft.com/en-us/powershell/scripting/developer/cmdlet/strongly-encouraged-development-guidelines). A few of the primary things we require as standards are listed below as well.
 
+How a command connects, selects databases, compares names, fails and reports is described in [DESIGN-RULES.md](DESIGN-RULES.md), with the reason for every rule.
+
 ### Parameter Standards
 
 1. PascalCasing (e.g. `$SqlInstance`, `$ExcludeLogin`)

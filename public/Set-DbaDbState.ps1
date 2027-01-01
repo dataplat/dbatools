@@ -192,7 +192,7 @@ function Set-DbaDbState {
 
         function Edit-DatabaseState($SqlInstance, $dbName, $opt, $immediate = $false) {
             $warn = $null
-            $sql = "ALTER DATABASE [$dbName] SET $opt"
+            $sql = "ALTER DATABASE [$($dbName.Replace("]", "]]"))] SET $opt"
             if ($immediate) {
                 $sql += " WITH ROLLBACK IMMEDIATE"
             } else {
@@ -481,7 +481,7 @@ function Set-DbaDbState {
                         $null = Edit-DatabaseState -sqlinstance $server -dbname $db.Name -opt "OFFLINE" -immediate $true
                     }
                     try {
-                        $sql = "EXEC master.dbo.sp_detach_db N'$($db.Name)'"
+                        $sql = "EXEC master.dbo.sp_detach_db N'$($db.Name.Replace("'", "''"))'"
                         Write-Message -Level System -Message $sql
                         $null = $server.Query($sql)
                         $db_status.Status = 'DETACHED'
