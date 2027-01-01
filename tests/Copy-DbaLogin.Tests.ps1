@@ -447,49 +447,51 @@ Describe $CommandName -Tag IntegrationTests {
 }
 
 Describe $CommandName -Tag IntegrationTests {
-    Context "An existing login is kept when -Force cannot create it again" {
+    Context "An existing login is replaced with -Force" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
-            $failSuffix = Get-Random
-            $failLogin = "dbatoolsci_faillogin$failSuffix"
-            $failOtherLogin = "dbatoolsci_failother$failSuffix"
-            $failCallerLogin = "dbatoolsci_failcaller$failSuffix"
-            $failDb = "dbatoolsci_faildb$failSuffix"
-            $failJob = "dbatoolsci_failjob$failSuffix"
-            $failPassword = ConvertTo-SecureString -String "Str0ng!Passw0rd" -AsPlainText -Force
+            $forceSuffix = Get-Random
+            $forceLogin = "dbatoolsci_forcelogin$forceSuffix"
+            $forceOtherLogin = "dbatoolsci_forceother$forceSuffix"
+            $forceRole = "dbatoolsci_forcerole$forceSuffix"
+            $forceDb = "dbatoolsci_forcedb$forceSuffix"
+            $forceJob = "dbatoolsci_forcejob$forceSuffix"
+            $forcePassword = ConvertTo-SecureString -String "Str0ng!Passw0rd" -AsPlainText -Force
+            $forceCredential = New-Object System.Management.Automation.PSCredential -ArgumentList $forceLogin, $forcePassword
 
-            $failSource = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy1
-            $failServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy2 -NonPooledConnection
-            # Reads what the command left from another connection, so it sees only what was committed.
-            $failReader = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy2 -NonPooledConnection
+            $forceSource = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy1
+            $forceServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy2 -NonPooledConnection
 
-            $null = New-DbaLogin -SqlInstance $failSource -Login $failLogin -SecurePassword $failPassword
-            $failSourceSid = $failSource.ConnectionContext.ExecuteScalar("SELECT CONVERT(varchar(200), SUSER_SID('$failLogin'), 1)")
-            $null = New-DbaLogin -SqlInstance $failServer -Login $failLogin -SecurePassword $failPassword
-            # The SID of the source login belongs to another login of the destination, so the create fails.
-            $null = $failServer.ConnectionContext.ExecuteNonQuery("CREATE LOGIN [$failOtherLogin] WITH PASSWORD = 'Str0ng!Passw0rd', SID = $failSourceSid, CHECK_POLICY = OFF")
-            $null = New-DbaDatabase -SqlInstance $failServer -Name $failDb -Owner $failLogin
-            $null = New-DbaAgentJob -SqlInstance $failServer -Job $failJob -OwnerLogin $failLogin
+            $null = New-DbaLogin -SqlInstance $forceSource -Login $forceLogin -SecurePassword $forcePassword
+            $forceSourceSid = $forceSource.ConnectionContext.ExecuteScalar("SELECT CONVERT(varchar(200), SUSER_SID('$forceLogin'), 1)")
+            $null = New-DbaLogin -SqlInstance $forceServer -Login $forceLogin -SecurePassword $forcePassword
+            $null = New-DbaDatabase -SqlInstance $forceServer -Name $forceDb -Owner $forceLogin
+            $null = New-DbaAgentJob -SqlInstance $forceServer -Job $forceJob -OwnerLogin $forceLogin
+            $forceSaName = $forceServer.ConnectionContext.ExecuteScalar("SELECT name FROM sys.server_principals WHERE principal_id = 1")
 
-            $getFailState = {
-                $failQuery = @"
-SELECT CONVERT(varchar(200), sp.sid, 1) AS LoginSid,
-       sp.is_disabled AS IsDisabled,
-       (SELECT SUSER_SNAME(owner_sid) FROM sys.databases WHERE name = '$failDb') AS DatabaseOwner,
-       (SELECT SUSER_SNAME(owner_sid) FROM msdb.dbo.sysjobs WHERE name = '$failJob') AS JobOwner
-FROM (SELECT 1 AS one) AS base
-LEFT JOIN sys.server_principals AS sp ON sp.name = '$failLogin'
+            $getForceState = {
+                $forceQuery = @"
+SELECT CONVERT(varchar(200), SUSER_SID('$forceLogin'), 1) AS LoginSid,
+       (SELECT is_disabled FROM sys.server_principals WHERE name = '$forceLogin') AS IsDisabled,
+       (SELECT SUSER_SNAME(owner_sid) FROM sys.databases WHERE name = '$forceDb') AS DatabaseOwner,
+       (SELECT SUSER_SNAME(owner_sid) FROM msdb.dbo.sysjobs WHERE name = '$forceJob') AS JobOwner,
+       (SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE login_name = '$forceLogin') AS SessionCount
 "@
-                $failReader.ConnectionContext.ExecuteWithResults($failQuery).Tables[0].Rows[0]
+                $forceServer.ConnectionContext.ExecuteWithResults($forceQuery).Tables[0].Rows[0]
             }
-            $failBefore = & $getFailState
+            $forceBefore = & $getForceState
 
-            $splatFailCopy = @{
-                Source      = $failSource
-                Destination = $failServer
-                Login       = $failLogin
+            $splatForceCopy = @{
+                Source      = $forceSource
+                Destination = $forceServer
+                Login       = $forceLogin
                 Force       = $true
+            }
+            $splatForceSession = @{
+                SqlInstance         = $TestConfig.InstanceCopy2
+                SqlCredential       = $forceCredential
+                NonPooledConnection = $true
             }
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
@@ -498,114 +500,124 @@ LEFT JOIN sys.server_principals AS sp ON sp.name = '$failLogin'
         AfterAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
-            $null = $failServer | Disconnect-DbaInstance
-            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceCopy2 -Database $failDb
-            $null = Remove-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $failJob
-            foreach ($name in $failLogin, $failOtherLogin, $failCallerLogin) {
-                $null = $failReader.ConnectionContext.ExecuteNonQuery("IF SUSER_ID('$name') IS NOT NULL DROP LOGIN [$name]")
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceCopy2 -Database $forceDb
+            $null = Remove-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $forceJob
+            $null = $forceServer.ConnectionContext.ExecuteNonQuery("IF SUSER_ID('$forceRole') IS NOT NULL DROP SERVER ROLE [$forceRole]")
+            foreach ($name in $forceLogin, $forceOtherLogin) {
+                $null = $forceServer.ConnectionContext.ExecuteNonQuery("IF SUSER_ID('$name') IS NOT NULL DROP LOGIN [$name]")
             }
-            $null = $failSource.ConnectionContext.ExecuteNonQuery("IF SUSER_ID('$failLogin') IS NOT NULL DROP LOGIN [$failLogin]")
-            $null = $failReader | Disconnect-DbaInstance
+            $null = $forceSource.ConnectionContext.ExecuteNonQuery("IF SUSER_ID('$forceLogin') IS NOT NULL DROP LOGIN [$forceLogin]")
+            $null = $forceServer | Disconnect-DbaInstance
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
 
         It "Has a login that owns a database and a job" {
-            $failBefore.LoginSid | Should -Not -BeNullOrEmpty
-            $failBefore.LoginSid | Should -Not -Be $failSourceSid
-            $failBefore.DatabaseOwner | Should -Be $failLogin
-            $failBefore.JobOwner | Should -Be $failLogin
+            $forceBefore.LoginSid | Should -Not -BeNullOrEmpty
+            $forceBefore.LoginSid | Should -Not -Be $forceSourceSid
+            $forceBefore.DatabaseOwner | Should -Be $forceLogin
+            $forceBefore.JobOwner | Should -Be $forceLogin
+            $forceBefore.SessionCount | Should -Be 0
         }
 
-        It "Keeps the login and what it owns" {
-            $result = Copy-DbaLogin @splatFailCopy
-            $result.Status | Should -Be "Failed"
-            $result.Notes | Should -BeLike "*sid is in use*"
-            $failServer.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT") | Should -Be 0
-
-            $state = & $getFailState
-            $state.LoginSid | Should -Be $failBefore.LoginSid
-            $state.DatabaseOwner | Should -Be $failLogin
-            $state.JobOwner | Should -Be $failLogin
-            # The server object of the caller says the same.
-            $failServer.Logins[$failLogin].Name | Should -Be $failLogin
-            $failServer.Databases[$failDb].Owner | Should -Be $failLogin
-            $failServer.JobServer.Jobs[$failJob].OwnerLoginName | Should -Be $failLogin
-        }
-
-        It "Keeps the login enabled with -KillActiveConnection" {
-            $failCredential = New-Object System.Management.Automation.PSCredential -ArgumentList $failLogin, $failPassword
-            $failSession = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy2 -SqlCredential $failCredential -NonPooledConnection
-            $failSpid = $failSession.ConnectionContext.ExecuteScalar("SELECT @@SPID")
+        It "Changes nothing with -WhatIf, also with a session of the login and -KillActiveConnection" {
+            $forceSession = Connect-DbaInstance @splatForceSession
             try {
-                $result = Copy-DbaLogin @splatFailCopy -KillActiveConnection
-                $result.Status | Should -Be "Failed"
-                $result.Notes | Should -BeLike "*sid is in use*"
-                $failReader.ConnectionContext.ExecuteScalar("SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE session_id = $failSpid AND login_name = '$failLogin'") | Should -Be 0
+                $forceSession.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()") | Should -Be $forceLogin
+                $result = Copy-DbaLogin @splatForceCopy -KillActiveConnection -WhatIf
+                $result | Should -BeNullOrEmpty
 
-                $state = & $getFailState
-                $state.LoginSid | Should -Be $failBefore.LoginSid
-                $state.IsDisabled | Should -Be $false
-                $state.DatabaseOwner | Should -Be $failLogin
+                $state = & $getForceState
+                $state.LoginSid | Should -Be $forceBefore.LoginSid
+                $state.IsDisabled | Should -BeFalse
+                $state.DatabaseOwner | Should -Be $forceLogin
+                $state.JobOwner | Should -Be $forceLogin
+                $state.SessionCount | Should -Be 1
             } finally {
-                $failSession.ConnectionContext.SqlConnectionObject.Dispose()
+                $forceSession.ConnectionContext.SqlConnectionObject.Dispose()
             }
         }
 
-        It "Keeps what the login owns when a session of the login prevents the drop" {
-            $failCredential = New-Object System.Management.Automation.PSCredential -ArgumentList $failLogin, $failPassword
-            $failSession = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy2 -SqlCredential $failCredential -NonPooledConnection
+        It "Leaves the login and what it owns alone when a session of the login is connected" {
+            $forceSession = Connect-DbaInstance @splatForceSession
             try {
-                $failSession.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()") | Should -Be $failLogin
-                $tranCountAtResult = $null
-                $result = Copy-DbaLogin @splatFailCopy | ForEach-Object {
-                    $tranCountAtResult = $failServer.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT")
-                    $PSItem
-                }
+                $forceSession.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()") | Should -Be $forceLogin
+                $result = Copy-DbaLogin @splatForceCopy
+                @($result).Count | Should -Be 1
                 $result.Status | Should -Be "Failed"
-                $result.Notes | Should -BeLike "*currently logged in*"
-                # The result comes after the rollback.
-                $tranCountAtResult | Should -Be 0
 
-                $state = & $getFailState
-                $state.LoginSid | Should -Be $failBefore.LoginSid
-                $state.IsDisabled | Should -Be $false
-                $state.DatabaseOwner | Should -Be $failLogin
-                $state.JobOwner | Should -Be $failLogin
+                $state = & $getForceState
+                $state.LoginSid | Should -Be $forceBefore.LoginSid
+                $state.IsDisabled | Should -BeFalse
+                $state.DatabaseOwner | Should -Be $forceLogin
+                $state.JobOwner | Should -Be $forceLogin
+                $state.SessionCount | Should -Be 1
+                $result.Notes | Should -BeLike "*1 active connections*$forceLogin*-KillActiveConnection*"
             } finally {
-                $failSession.ConnectionContext.Disconnect()
+                $forceSession.ConnectionContext.SqlConnectionObject.Dispose()
             }
         }
 
-        It "Keeps the transaction of the caller and the work in it" {
-            $failServer.ConnectionContext.BeginTransaction()
-            $null = $failServer.ConnectionContext.ExecuteNonQuery("CREATE LOGIN [$failCallerLogin] WITH PASSWORD = 'Str0ng!Passw0rd', CHECK_POLICY = OFF")
-            $result = Copy-DbaLogin @splatFailCopy
-            $tranCount = $failServer.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT")
-            $failServer.ConnectionContext.CommitTransaction()
+        It "Replaces the connected login with -KillActiveConnection and gives what it owns to sa" {
+            $forceSession = Connect-DbaInstance @splatForceSession
+            try {
+                $forceSession.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()") | Should -Be $forceLogin
+                $result = Copy-DbaLogin @splatForceCopy -KillActiveConnection
+                $WarnVar | Should -BeNullOrEmpty
+                $result.Status | Should -Be "Successful"
 
-            $result.Status | Should -Be "Failed"
-            $tranCount | Should -Be 1
-            $result.Notes | Should -BeLike "*sid is in use*"
-            (& $getFailState).DatabaseOwner | Should -Be $failLogin
-            (& $getFailState).LoginSid | Should -Be $failBefore.LoginSid
-            $failReader.ConnectionContext.ExecuteScalar("SELECT COUNT(*) FROM sys.server_principals WHERE name = '$failCallerLogin'") | Should -Be 1
+                $state = & $getForceState
+                $state.LoginSid | Should -Be $forceSourceSid
+                $state.IsDisabled | Should -BeFalse
+                $state.DatabaseOwner | Should -Be $forceSaName
+                $state.JobOwner | Should -Be $forceSaName
+                $state.SessionCount | Should -Be 0
+            } finally {
+                $forceSession.ConnectionContext.SqlConnectionObject.Dispose()
+            }
         }
 
-        It "Replaces the login and gives what it owns to sa when the create works" {
-            $null = $failReader.ConnectionContext.ExecuteNonQuery("DROP LOGIN [$failOtherLogin]")
-            $failSaName = $failReader.ConnectionContext.ExecuteScalar("SELECT name FROM sys.server_principals WHERE principal_id = 1")
-            $result = Copy-DbaLogin @splatFailCopy -ExcludePermissionSync
-            $result.Status | Should -Be "Successful"
-            $failServer.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT") | Should -Be 0
+        It "Does not leave the login disabled when it cannot be dropped after its sessions were killed" {
+            # A login that owns a server role cannot be dropped.
+            $null = $forceServer.ConnectionContext.ExecuteNonQuery("CREATE SERVER ROLE [$forceRole] AUTHORIZATION [$forceLogin]")
+            $forceSession = Connect-DbaInstance @splatForceSession
+            try {
+                $forceSession.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()") | Should -Be $forceLogin
+                $result = Copy-DbaLogin @splatForceCopy -KillActiveConnection
+                $WarnVar | Should -BeNullOrEmpty
+                $result.Status | Should -Be "Failed"
+                $result.Notes | Should -BeLike "*server role*"
+                $result.Notes | Should -Not -BeLike "*was removed*"
 
-            $state = & $getFailState
-            $state.LoginSid | Should -Be $failSourceSid
-            $state.DatabaseOwner | Should -Be $failSaName
-            $state.JobOwner | Should -Be $failSaName
+                $state = & $getForceState
+                $state.LoginSid | Should -Be $forceSourceSid
+                $state.IsDisabled | Should -BeFalse
+                $state.SessionCount | Should -Be 0
+            } finally {
+                $forceSession.ConnectionContext.SqlConnectionObject.Dispose()
+                $null = $forceServer.ConnectionContext.ExecuteNonQuery("DROP SERVER ROLE [$forceRole]")
+            }
+        }
+
+        It "Gives the reason when the login cannot be created, and says whether the existing one was removed" {
+            # The SID of the source login belongs to another login of the destination, so the create fails.
+            $forceSetup = @"
+DROP LOGIN [$forceLogin];
+CREATE LOGIN [$forceOtherLogin] WITH PASSWORD = 'Str0ng!Passw0rd', SID = $forceSourceSid, CHECK_POLICY = OFF;
+CREATE LOGIN [$forceLogin] WITH PASSWORD = 'Str0ng!Passw0rd', CHECK_POLICY = OFF;
+"@
+            $null = $forceServer.ConnectionContext.ExecuteNonQuery($forceSetup)
+            $forceServer.Logins.Refresh()
+
+            $result = Copy-DbaLogin @splatForceCopy
+            @($result).Count | Should -Be 1
+            $result.Status | Should -Be "Failed"
+            $result.Notes | Should -BeLike "*sid is in use*"
+            # The command does not promise that the existing login is lost, only that the notes are true.
+            $isRemoved = [string]::IsNullOrEmpty([string](& $getForceState).LoginSid)
+            $result.Notes -like "The existing login $forceLogin was removed, but creating the replacement failed*" | Should -Be $isRemoved
         }
     }
-
     Context "Existing logins are updated in place with -UpdateExisting (#10772)" {
         BeforeAll {
             # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
