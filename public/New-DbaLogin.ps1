@@ -89,8 +89,10 @@ function New-DbaLogin {
         Use with Microsoft Entra user principal names or service principal names supported by the target platform.
 
     .PARAMETER Force
-        Removes any existing login with the same name before creating the new one.
-        Allows overwriting existing logins without manual cleanup; use carefully to avoid unintended access loss.
+        Removes an existing login with the same name before creating the new login. Without this parameter, an existing login is left alone and a warning is written.
+        If creation fails after the existing login has been removed, the original login is lost. The command does not automatically restore it.
+        Dropping a login also removes its server-level permissions and server role memberships. Database users may become orphaned if the replacement login has a different SID.
+        Use this parameter only when you accept these consequences.
 
     .PARAMETER WhatIf
         Shows what would happen if the command were to run. No actions are actually performed
@@ -246,7 +248,7 @@ function New-DbaLogin {
 
         if ($Sid) {
             if ($Sid.GetType().Name -ne 'Byte[]') {
-                foreach ($symbol in $Sid.TrimStart("0x").ToCharArray()) {
+                foreach ($symbol in ("$Sid" -replace "^0x", "").ToCharArray()) {
                     if ($symbol -notin "0123456789ABCDEF".ToCharArray()) {
                         Stop-Function -Message "Sid has invalid character '$symbol', cannot proceed." -Category InvalidArgument -EnableException $EnableException
                         return
@@ -346,6 +348,7 @@ function New-DbaLogin {
                     if ($loginType -eq 'Certificate') {
                         $currentCertificate = $loginItem.Certificate
                     }
+                    $currentCredential = $null
                     #This method or property is accessible only while working with SQL Server 2008 or later.
                     if ($sourceServer.versionMajor -gt 9) {
                         if ($loginItem.EnumCredentials()) {
@@ -420,14 +423,16 @@ function New-DbaLogin {
                     Stop-Function -Message "Azure SQL Database does not accept a hashed password. Use -SecurePassword to create login $loginName on $instance." -Target $loginName -Continue
                 }
 
+                $existingLoginDropped = $false
                 #verify if login exists on the server
                 if (($existingLogin = $server.Logins[$loginName])) {
                     if ($force) {
                         if ($Pscmdlet.ShouldProcess($existingLogin, "Dropping existing login $loginName on $instance because -Force was used")) {
                             try {
                                 $existingLogin.Drop()
+                                $existingLoginDropped = $true
                             } catch {
-                                Stop-Function -Message "Could not remove existing login $loginName on $instance, skipping." -Target $loginName -Continue
+                                Stop-Function -Message "Could not remove existing login $loginName on $instance, skipping." -Target $loginName -ErrorRecord $_ -Continue
                             }
                         }
                     } else {
@@ -438,7 +443,9 @@ function New-DbaLogin {
 
                 if ($Pscmdlet.ShouldProcess($SqlInstance, "Creating login $loginName on $instance")) {
                     try {
-                        $loginName = $loginName.Replace('[', '').Replace(']', '')
+                        $quotedLoginName = "[" + $loginName.Replace("]", "]]") + "]"
+                        $quotedDefaultDatabase = "[" + "$currentDefaultDatabase".Replace("]", "]]") + "]"
+                        $quotedLanguage = "[" + "$currentLanguage".Replace("]", "]]") + "]"
                         $newLogin = New-Object Microsoft.SqlServer.Management.Smo.Login($server, $loginName)
                         $newLogin.LoginType = $loginType
 
@@ -455,9 +462,9 @@ function New-DbaLogin {
                             if ($currentDefaultDatabase) {
                                 Write-Message -Level Verbose -Message "Setting $loginName default database to $currentDefaultDatabase"
                                 if ($loginType -in ("ExternalUser", "ExternalGroup")) {
-                                    $externalProviderAlterParams += ", DEFAULT_DATABASE = [$currentDefaultDatabase]"
+                                    $externalProviderAlterParams += ", DEFAULT_DATABASE = $quotedDefaultDatabase"
                                 } else {
-                                    $withParams += ", DEFAULT_DATABASE = [$currentDefaultDatabase]"
+                                    $withParams += ", DEFAULT_DATABASE = $quotedDefaultDatabase"
                                 }
                                 $newLogin.DefaultDatabase = $currentDefaultDatabase
                             }
@@ -465,9 +472,9 @@ function New-DbaLogin {
                             if ($currentLanguage) {
                                 Write-Message -Level Verbose -Message "Setting $loginName language to $currentLanguage"
                                 if ($loginType -in ("ExternalUser", "ExternalGroup")) {
-                                    $externalProviderAlterParams += ", DEFAULT_LANGUAGE = [$currentLanguage]"
+                                    $externalProviderAlterParams += ", DEFAULT_LANGUAGE = $quotedLanguage"
                                 } else {
-                                    $withParams += ", DEFAULT_LANGUAGE = [$currentLanguage]"
+                                    $withParams += ", DEFAULT_LANGUAGE = $quotedLanguage"
                                 }
                                 $newLogin.Language = $currentLanguage
                             }
@@ -510,11 +517,16 @@ function New-DbaLogin {
 
                         #Add credential
                         if ($currentCredential) {
-                            $withParams += ", CREDENTIAL = [$currentCredential]"
+                            $withParams += ", CREDENTIAL = [" + "$currentCredential".Replace("]", "]]") + "]"
                         }
 
                         Write-Message -Level Verbose -Message "Adding as login type $loginType"
 
+                        $failedMessage = "Failed to add $loginName to $instance."
+                        if ($existingLoginDropped) {
+                            $failedMessage = "The existing login $loginName on $instance was removed, but the replacement could not be created."
+                        }
+                        $credentialFailed = $false
                         # Attempt to add login using SMO, then T-SQL
                         try {
                             if ($loginType -in ("WindowsUser", "WindowsGroup", "AsymmetricKey", "Certificate", "ExternalUser", "ExternalGroup")) {
@@ -530,40 +542,45 @@ function New-DbaLogin {
                                 try {
                                     $newLogin.AddCredential($currentCredential)
                                 } catch {
+                                    $credentialFailed = $true
                                     $newLogin.Drop()
-                                    Stop-Function -Message "Failed to add $loginName to $instance." -Category InvalidOperation -ErrorRecord $_ -Target $instance -Continue
+                                    Stop-Function -Message $failedMessage -Category InvalidOperation -ErrorRecord $_ -Target $instance -Continue
                                 }
                             }
                             Write-Message -Level Verbose -Message "Successfully added $loginName to $instance."
                         } catch {
+                            if ($credentialFailed) {
+                                # With EnableException the failure ends up here. The T-SQL below would create the login without the credential.
+                                throw
+                            }
                             Write-Message -Level Verbose -Message "Failed to create $loginName on $instance using SMO, trying T-SQL."
                             try {
-                                if ($loginType -eq 'AsymmetricKey') { $sql = "CREATE LOGIN [$loginName] FROM ASYMMETRIC KEY [$currentAsymmetricKey]" }
-                                elseif ($loginType -eq 'Certificate') { $sql = "CREATE LOGIN [$loginName] FROM CERTIFICATE [$currentCertificate]" }
+                                if ($loginType -eq 'AsymmetricKey') { $sql = "CREATE LOGIN $quotedLoginName FROM ASYMMETRIC KEY [" + "$currentAsymmetricKey".Replace("]", "]]") + "]" }
+                                elseif ($loginType -eq 'Certificate') { $sql = "CREATE LOGIN $quotedLoginName FROM CERTIFICATE [" + "$currentCertificate".Replace("]", "]]") + "]" }
                                 elseif ($loginType -eq 'SqlLogin' -and $server.DatabaseEngineType -eq 'SqlAzureDatabase') {
                                     # Azure SQL doesn't support HASHED so we have to dump out the plain text password :(
                                     $escapedPassword = ($SecurePassword | ConvertFrom-SecurePass) -replace "'", "''"
-                                    $sql = "CREATE LOGIN [$loginName] WITH PASSWORD = N'$escapedPassword'"
+                                    $sql = "CREATE LOGIN $quotedLoginName WITH PASSWORD = N'$escapedPassword'"
                                 } elseif ($loginType -in ('ExternalUser', 'ExternalGroup') -and ($server.DatabaseEngineType -eq 'SqlAzureDatabase' -or $server.DatabaseEngineEdition -eq 'SqlManagedInstance' -or $server.VersionMajor -ge 16)) {
                                     # Azure SQL DB, Azure SQL Managed Instance, and SQL Server 2022+ support FROM EXTERNAL PROVIDER syntax
-                                    $sql = "CREATE LOGIN [$loginName] FROM EXTERNAL PROVIDER"
+                                    $sql = "CREATE LOGIN $quotedLoginName FROM EXTERNAL PROVIDER"
                                 } elseif ($loginType -eq 'SqlLogin' ) {
-                                    $sql = "CREATE LOGIN [$loginName] WITH PASSWORD = $currentHashedPassword HASHED" + $withParams
+                                    $sql = "CREATE LOGIN $quotedLoginName WITH PASSWORD = $currentHashedPassword HASHED" + $withParams
                                 } else {
-                                    $sql = "CREATE LOGIN [$loginName] FROM WINDOWS" + $withParams
+                                    $sql = "CREATE LOGIN $quotedLoginName FROM WINDOWS" + $withParams
                                 }
                                 $null = $server.Query($sql)
                                 $newLogin = $server.logins[$loginName]
                                 Write-Message -Level Verbose -Message "Successfully added $loginName to $instance."
                                 $usedTsql = $true
                             } catch {
-                                Stop-Function -Message "Failed to add $loginName to $instance." -Category InvalidOperation -ErrorRecord $_ -Target $instance -Continue
+                                Stop-Function -Message $failedMessage -Category InvalidOperation -ErrorRecord $_ -Target $instance -Continue
                             }
                         }
 
                         if ($usedTsql -and $loginType -in ("ExternalUser", "ExternalGroup") -and $externalProviderAlterParams) {
                             try {
-                                $sql = "ALTER LOGIN [$loginName] WITH " + $externalProviderAlterParams.TrimStart(',').Trim()
+                                $sql = "ALTER LOGIN $quotedLoginName WITH " + $externalProviderAlterParams.TrimStart(',').Trim()
                                 $null = $server.Query($sql)
                                 $newLogin = $server.Logins[$loginName]
                             } catch {
@@ -579,7 +596,7 @@ function New-DbaLogin {
                             } catch {
                                 Write-Message -Level Verbose -Message "Failed to disable $loginName on $instance using SMO, trying T-SQL."
                                 try {
-                                    $sql = "ALTER LOGIN [$loginName] DISABLE"
+                                    $sql = "ALTER LOGIN $quotedLoginName DISABLE"
                                     $null = $server.Query($sql)
                                     Write-Message -Level Verbose -Message "Login $loginName has been disabled on $instance."
                                     $usedTsql = $true
@@ -597,7 +614,7 @@ function New-DbaLogin {
                             } catch {
                                 Write-Message -Level Verbose -Message "Failed to deny from logging in $loginName on $instance using SMO, trying T-SQL."
                                 try {
-                                    $sql = "DENY CONNECT SQL TO [{0}]" -f $newLogin.Name
+                                    $sql = "DENY CONNECT SQL TO $quotedLoginName"
                                     $null = $server.Query($sql)
                                     Write-Message -Level Verbose -Message "Login $loginName has been denied from logging in on $instance."
                                     $usedTsql = $true
