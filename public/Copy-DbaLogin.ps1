@@ -81,6 +81,7 @@ function Copy-DbaLogin {
 
     .PARAMETER KillActiveConnection
         Terminates active sessions for logins being replaced when using -Force, allowing the drop and recreate operation to proceed.
+        The login is disabled before its sessions are terminated, so that it cannot connect again, and enabled again if it cannot be dropped. Without this parameter, a login that has active sessions is not replaced and gets a Failed result.
         Use this during maintenance windows when you need to force login replacement despite active connections, but ensure users are notified of potential disruption.
 
     .PARAMETER WhatIf
@@ -90,9 +91,11 @@ function Copy-DbaLogin {
         If this switch is enabled, you will be prompted for confirmation before executing any operations that change state.
 
     .PARAMETER Force
-        Drops and recreates existing logins on the destination server, transferring ownership of databases and SQL Agent jobs to sa (principal 1, under its current name) first.
-        Use this when you need to update login passwords or properties that can't be modified in place, but ensure job ownership changes are acceptable.
-        When -UpdateExisting is also specified, it takes precedence: only logins with a different SID on the destination are dropped and recreated.
+        Drops and recreates existing logins on the destination server. Before dropping a login, the command transfers ownership of its databases and SQL Agent jobs to sa (principal 1, under its current name).
+        A login that has active connections is not dropped and keeps what it owns, unless -KillActiveConnection is used. Connections terminated with -KillActiveConnection cannot be restored.
+        If an operation fails after the ownership has been transferred, the ownership changes may remain in effect. If creation fails after the existing login has been dropped, the original login is lost. The command does not automatically restore the login or its previous ownership.
+        Permissions are synchronized after the login has been created, unless -ExcludePermissionSync is used. A failure during permission synchronization may leave the new login with incomplete permissions.
+        Consider -UpdateExisting when an existing login can be updated in place. When -UpdateExisting is also specified, it takes precedence: only logins with a different SID on the destination are dropped and recreated.
         A SQL login whose password hash cannot be read on the source, which requires CONTROL SERVER there, is not dropped but gets a Failed result, because it could not be created again.
 
     .PARAMETER UpdateExisting
@@ -155,14 +158,14 @@ function Copy-DbaLogin {
 
         Copies all logins from Source Destination. If a SQL Login on Source exists on the Destination, the Login on Destination will be dropped and recreated.
 
-        If active connections are found for a login, the copy of that Login will fail as it cannot be dropped.
+        If active connections are found for a login, the copy of that Login will fail as it cannot be dropped. The login and what it owns are then left as they are.
 
     .EXAMPLE
         PS C:\> Copy-DbaLogin -Source sqlserver2014a -Destination sqlcluster -Force -KillActiveConnection
 
         Copies all logins from Source Destination. If a SQL Login on Source exists on the Destination, the Login on Destination will be dropped and recreated.
 
-        If any active connections are found they will be killed.
+        If any active connections are found they will be killed. They cannot be restored, also when the login cannot be replaced afterwards.
 
     .EXAMPLE
         PS C:\> Copy-DbaLogin -Source sqlserver2014a -Destination sqlcluster -ExcludeLogin realcajun -SourceSqlCredential $scred -DestinationSqlCredential $dcred
@@ -458,6 +461,7 @@ function Copy-DbaLogin {
                 }
             }
 
+            $existingLoginDropped = $false
             if ($null -ne $destServer.Logins.Item($newUserName) -and ($force -or $UpdateExisting)) {
                 if ($newUserName -eq $destServer.ServiceAccount) {
                     if ($Pscmdlet.ShouldProcess($destinstance, "$newUserName is the destination service account, skipping")) {
@@ -771,7 +775,24 @@ function Copy-DbaLogin {
                     Write-Message -Level Verbose -Message "Attempting to migrate $newUserName"
                     Write-Message -Level Verbose -Message "Force was specified. Attempting to drop $newUserName on $destinstance."
 
+                    $disabled = $false
                     try {
+                        # Before the owners are changed, because SQL Server does not drop a login that is connected. A login
+                        # that connects after this check still makes the drop fail.
+                        $activeConnections = @($destServer.EnumProcesses() | Where-Object { $DestComparer.Compare([string]$PSItem.Login, $newUserName) -eq 0 })
+
+                        if ($activeConnections -and $KillActiveConnection) {
+                            if (!$destServer.Logins.Item($newUserName).IsDisabled) {
+                                $disabled = $true
+                                $destServer.Logins.Item($newUserName).Disable()
+                            }
+
+                            $activeConnections | ForEach-Object { $destServer.KillProcess($_.Spid) }
+                            Write-Message -Level Verbose -Message "-KillActiveConnection was provided. There are $($activeConnections.Count) active connections killed."
+                        } elseif ($activeConnections) {
+                            throw "There are $($activeConnections.Count) active connections found for the login $newUserName. Utilize -KillActiveConnection to kill the connections."
+                        }
+
                         # The databases and jobs of the login go to sa, principal 1, under the name it has now. It can have
                         # another name than sa, from the start or because -SyncSaName renamed it before the logins of this
                         # destination were copied, and an owner of a name that no login has made the copy fail.
@@ -794,32 +815,22 @@ function Copy-DbaLogin {
                             $ownedJob.Alter()
                         }
 
-                        $activeConnections = $destServer.EnumProcesses() | Where-Object { $DestComparer.Compare([string]$PSItem.Login, $newUserName) -eq 0 }
-
-                        if ($activeConnections -and $KillActiveConnection) {
-                            if (!$destServer.Logins.Item($newUserName).IsDisabled) {
-                                $disabled = $true
-                                $destServer.Logins.Item($newUserName).Disable()
-                            }
-
-                            $activeConnections | ForEach-Object { $destServer.KillProcess($_.Spid) }
-                            Write-Message -Level Verbose -Message "-KillActiveConnection was provided. There are $($activeConnections.Count) active connections killed."
-                        } elseif ($activeConnections) {
-                            Write-Message -Level Verbose -Message "There are $($activeConnections.Count) active connections found for the login $newUserName. Utilize -KillActiveConnection to kill the connections."
-                        }
-                        try {
-                            $destServer.Logins.Item($newUserName).Drop()
-                        } catch {
-                            # just in case the kill didn't work, it'll leave behind a disabled account
-                            if ($disabled) { $destServer.Logins.Item($newUserName).Enable() }
-                            throw $_
-                        }
+                        $destServer.Logins.Item($newUserName).Drop()
+                        $existingLoginDropped = $true
                         Write-Message -Level Verbose -Message "Successfully dropped $newUserName on $destinstance."
                     } catch {
                         $copyLoginStatus.Status = "Failed"
                         $copyLoginStatus.Notes = (Get-ErrorMessage -Record $_)
-                        $copyLoginStatus | Select-DefaultView -Property DateTime, SourceServer, DestinationServer, Name, Type, Status, Notes -TypeName MigrationObject
                         Write-Message -Level Verbose -Message "Could not drop $newuserName on $destinstance | $PSItem"
+                        if ($disabled) {
+                            # just in case the kill didn't work, it'll leave behind a disabled account
+                            try {
+                                $destServer.Logins.Item($newUserName).Enable()
+                            } catch {
+                                Write-Message -Level Warning -Message "Could not enable login $newUserName on $destinstance again | $PSItem"
+                            }
+                        }
+                        $copyLoginStatus | Select-DefaultView -Property DateTime, SourceServer, DestinationServer, Name, Type, Status, Notes -TypeName MigrationObject
                         return
                     }
                 }
@@ -846,6 +857,9 @@ function Copy-DbaLogin {
                 } catch {
                     $copyLoginStatus.Status = "Failed"
                     $copyLoginStatus.Notes = (Get-ErrorMessage -Record $_)
+                    if ($existingLoginDropped) {
+                        $copyLoginStatus.Notes = "The existing login $newUserName was removed, but creating the replacement failed: $($copyLoginStatus.Notes)"
+                    }
                     $copyLoginStatus | Select-DefaultView -Property DateTime, SourceServer, DestinationServer, Name, Type, Status, Notes -TypeName MigrationObject
                     Write-Message -Level Verbose -Message "Could not create $newuserName on $destinstance | $PSItem"
                     return

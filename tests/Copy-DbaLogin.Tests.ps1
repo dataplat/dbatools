@@ -447,6 +447,184 @@ Describe $CommandName -Tag IntegrationTests {
 }
 
 Describe $CommandName -Tag IntegrationTests {
+    Context "An existing login is replaced with -Force" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $forceSuffix = Get-Random
+            $forceLogin = "dbatoolsci_forcelogin$forceSuffix"
+            $forceOtherLogin = "dbatoolsci_forceother$forceSuffix"
+            $forceCollisionLogin = "dbatoolsci_forcecollision$forceSuffix"
+            $forceRole = "dbatoolsci_forcerole$forceSuffix"
+            $forceDb = "dbatoolsci_forcedb$forceSuffix"
+            $forceJob = "dbatoolsci_forcejob$forceSuffix"
+            $forcePassword = ConvertTo-SecureString -String "Str0ng!Passw0rd" -AsPlainText -Force
+            $forceCredential = New-Object System.Management.Automation.PSCredential -ArgumentList $forceLogin, $forcePassword
+
+            $forceSource = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy1
+            $forceServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy2 -NonPooledConnection
+
+            $null = New-DbaLogin -SqlInstance $forceSource -Login $forceLogin -SecurePassword $forcePassword
+            $forceSourceSid = $forceSource.ConnectionContext.ExecuteScalar("SELECT CONVERT(varchar(200), SUSER_SID('$forceLogin'), 1)")
+            $null = New-DbaLogin -SqlInstance $forceServer -Login $forceLogin -SecurePassword $forcePassword
+            $null = New-DbaDatabase -SqlInstance $forceServer -Name $forceDb -Owner $forceLogin
+            $null = New-DbaAgentJob -SqlInstance $forceServer -Job $forceJob -OwnerLogin $forceLogin
+            $forceSaName = $forceServer.ConnectionContext.ExecuteScalar("SELECT name FROM sys.server_principals WHERE principal_id = 1")
+
+            $getForceState = {
+                $forceQuery = @"
+SELECT CONVERT(varchar(200), SUSER_SID('$forceLogin'), 1) AS LoginSid,
+       (SELECT is_disabled FROM sys.server_principals WHERE name = '$forceLogin') AS IsDisabled,
+       (SELECT SUSER_SNAME(owner_sid) FROM sys.databases WHERE name = '$forceDb') AS DatabaseOwner,
+       (SELECT SUSER_SNAME(owner_sid) FROM msdb.dbo.sysjobs WHERE name = '$forceJob') AS JobOwner,
+       (SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE login_name = '$forceLogin') AS SessionCount
+"@
+                $forceServer.ConnectionContext.ExecuteWithResults($forceQuery).Tables[0].Rows[0]
+            }
+            $forceBefore = & $getForceState
+
+            $splatForceCopy = @{
+                Source      = $forceSource
+                Destination = $forceServer
+                Login       = $forceLogin
+                Force       = $true
+            }
+            $splatForceSession = @{
+                SqlInstance         = $TestConfig.InstanceCopy2
+                SqlCredential       = $forceCredential
+                NonPooledConnection = $true
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceCopy2 -Database $forceDb
+            $null = Remove-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $forceJob
+            $null = $forceServer.ConnectionContext.ExecuteNonQuery("IF SUSER_ID('$forceRole') IS NOT NULL DROP SERVER ROLE [$forceRole]")
+            foreach ($name in $forceLogin, $forceOtherLogin, $forceCollisionLogin) {
+                $null = $forceServer.ConnectionContext.ExecuteNonQuery("IF SUSER_ID('$name') IS NOT NULL DROP LOGIN [$name]")
+                $null = $forceSource.ConnectionContext.ExecuteNonQuery("IF SUSER_ID('$name') IS NOT NULL DROP LOGIN [$name]")
+            }
+            $null = $forceServer | Disconnect-DbaInstance
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Has a login that owns a database and a job" {
+            $forceBefore.LoginSid | Should -Not -BeNullOrEmpty
+            $forceBefore.LoginSid | Should -Not -Be $forceSourceSid
+            $forceBefore.DatabaseOwner | Should -Be $forceLogin
+            $forceBefore.JobOwner | Should -Be $forceLogin
+            $forceBefore.SessionCount | Should -Be 0
+        }
+
+        It "Changes nothing with -WhatIf, also with a session of the login and -KillActiveConnection" {
+            $forceSession = Connect-DbaInstance @splatForceSession
+            try {
+                $forceSession.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()") | Should -Be $forceLogin
+                $result = Copy-DbaLogin @splatForceCopy -KillActiveConnection -WhatIf
+                $result | Should -BeNullOrEmpty
+
+                $state = & $getForceState
+                $state.LoginSid | Should -Be $forceBefore.LoginSid
+                $state.IsDisabled | Should -BeFalse
+                $state.DatabaseOwner | Should -Be $forceLogin
+                $state.JobOwner | Should -Be $forceLogin
+                $state.SessionCount | Should -Be 1
+            } finally {
+                $forceSession.ConnectionContext.SqlConnectionObject.Dispose()
+            }
+        }
+
+        It "Leaves the login and what it owns alone when a session of the login is connected" {
+            $forceSession = Connect-DbaInstance @splatForceSession
+            try {
+                $forceSession.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()") | Should -Be $forceLogin
+                $result = Copy-DbaLogin @splatForceCopy
+                @($result).Count | Should -Be 1
+                $result.Status | Should -Be "Failed"
+
+                $state = & $getForceState
+                $state.LoginSid | Should -Be $forceBefore.LoginSid
+                $state.IsDisabled | Should -BeFalse
+                $state.DatabaseOwner | Should -Be $forceLogin
+                $state.JobOwner | Should -Be $forceLogin
+                $state.SessionCount | Should -Be 1
+                $result.Notes | Should -BeLike "*1 active connections*$forceLogin*-KillActiveConnection*"
+            } finally {
+                $forceSession.ConnectionContext.SqlConnectionObject.Dispose()
+            }
+        }
+
+        It "Replaces the connected login with -KillActiveConnection and gives what it owns to sa" {
+            $forceSession = Connect-DbaInstance @splatForceSession
+            try {
+                $forceSession.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()") | Should -Be $forceLogin
+                $result = Copy-DbaLogin @splatForceCopy -KillActiveConnection
+                $WarnVar | Should -BeNullOrEmpty
+                $result.Status | Should -Be "Successful"
+
+                $state = & $getForceState
+                $state.LoginSid | Should -Be $forceSourceSid
+                $state.IsDisabled | Should -BeFalse
+                $state.DatabaseOwner | Should -Be $forceSaName
+                $state.JobOwner | Should -Be $forceSaName
+                $state.SessionCount | Should -Be 0
+            } finally {
+                $forceSession.ConnectionContext.SqlConnectionObject.Dispose()
+            }
+        }
+
+        It "Does not leave the login disabled when it cannot be dropped after its sessions were killed" {
+            # A login that owns a server role cannot be dropped.
+            $null = $forceServer.ConnectionContext.ExecuteNonQuery("CREATE SERVER ROLE [$forceRole] AUTHORIZATION [$forceLogin]")
+            $sidBefore = (& $getForceState).LoginSid
+            $forceSession = Connect-DbaInstance @splatForceSession
+            try {
+                $forceSession.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()") | Should -Be $forceLogin
+                $result = Copy-DbaLogin @splatForceCopy -KillActiveConnection
+                $WarnVar | Should -BeNullOrEmpty
+                $result.Status | Should -Be "Failed"
+                $result.Notes | Should -BeLike "*server role*"
+                $result.Notes | Should -Not -BeLike "*was removed*"
+
+                $state = & $getForceState
+                $state.LoginSid | Should -Be $sidBefore
+                $state.IsDisabled | Should -BeFalse
+                $state.SessionCount | Should -Be 0
+            } finally {
+                $forceSession.ConnectionContext.SqlConnectionObject.Dispose()
+                $null = $forceServer.ConnectionContext.ExecuteNonQuery("DROP SERVER ROLE [$forceRole]")
+            }
+        }
+
+        It "Gives the reason when the login cannot be created, and says whether the existing one was removed" {
+            # A login of its own that owns nothing. The SID it has on the source belongs to another login of the
+            # destination, so the create fails.
+            $null = New-DbaLogin -SqlInstance $forceSource -Login $forceCollisionLogin -SecurePassword $forcePassword
+            $collisionSid = $forceSource.ConnectionContext.ExecuteScalar("SELECT SUSER_SID('$forceCollisionLogin')")
+            $null = New-DbaLogin -SqlInstance $forceServer -Login $forceCollisionLogin -SecurePassword $forcePassword
+            $null = New-DbaLogin -SqlInstance $forceServer -Login $forceOtherLogin -SecurePassword $forcePassword -Sid $collisionSid
+            $WarnVar | Should -BeNullOrEmpty
+
+            $splatCollisionCopy = @{
+                Source      = $forceSource
+                Destination = $forceServer
+                Login       = $forceCollisionLogin
+                Force       = $true
+            }
+            $result = Copy-DbaLogin @splatCollisionCopy
+            @($result).Count | Should -Be 1
+            $result.Status | Should -Be "Failed"
+            $result.Notes | Should -BeLike "*sid is in use*"
+            # The command does not promise that the existing login is lost, only that the notes are true.
+            $isRemoved = $forceServer.ConnectionContext.ExecuteScalar("SELECT COUNT(*) FROM sys.server_principals WHERE name = '$forceCollisionLogin'") -eq 0
+            $result.Notes -like "The existing login $forceCollisionLogin was removed, but creating the replacement failed*" | Should -Be $isRemoved
+        }
+    }
     Context "Existing logins are updated in place with -UpdateExisting (#10772)" {
         BeforeAll {
             # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
