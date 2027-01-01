@@ -468,13 +468,7 @@ Describe $CommandName -Tag IntegrationTests {
             $failSourceSid = $failSource.ConnectionContext.ExecuteScalar("SELECT CONVERT(varchar(200), SUSER_SID('$failLogin'), 1)")
             $null = New-DbaLogin -SqlInstance $failServer -Login $failLogin -SecurePassword $failPassword
             # The SID of the source login belongs to another login of the destination, so the create fails.
-            $splatOtherLogin = @{
-                SqlInstance    = $failServer
-                Login          = $failOtherLogin
-                SecurePassword = $failPassword
-                Sid            = $failSourceSid
-            }
-            $null = New-DbaLogin @splatOtherLogin
+            $null = $failServer.ConnectionContext.ExecuteNonQuery("CREATE LOGIN [$failOtherLogin] WITH PASSWORD = 'Str0ng!Passw0rd', SID = $failSourceSid, CHECK_POLICY = OFF")
             $null = New-DbaDatabase -SqlInstance $failServer -Name $failDb -Owner $failLogin
             $null = New-DbaAgentJob -SqlInstance $failServer -Job $failJob -OwnerLogin $failLogin
 
@@ -558,6 +552,31 @@ LEFT JOIN sys.server_principals AS sp ON sp.name = '$failLogin'
             }
         }
 
+        It "Keeps what the login owns when a session of the login prevents the drop" {
+            $failCredential = New-Object System.Management.Automation.PSCredential -ArgumentList $failLogin, $failPassword
+            $failSession = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy2 -SqlCredential $failCredential -NonPooledConnection
+            try {
+                $failSession.ConnectionContext.ExecuteScalar("SELECT SUSER_SNAME()") | Should -Be $failLogin
+                $tranCountAtResult = $null
+                $result = Copy-DbaLogin @splatFailCopy | ForEach-Object {
+                    $tranCountAtResult = $failServer.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT")
+                    $PSItem
+                }
+                $result.Status | Should -Be "Failed"
+                $result.Notes | Should -BeLike "*currently logged in*"
+                # The result comes after the rollback.
+                $tranCountAtResult | Should -Be 0
+
+                $state = & $getFailState
+                $state.LoginSid | Should -Be $failBefore.LoginSid
+                $state.IsDisabled | Should -Be $false
+                $state.DatabaseOwner | Should -Be $failLogin
+                $state.JobOwner | Should -Be $failLogin
+            } finally {
+                $failSession.ConnectionContext.Disconnect()
+            }
+        }
+
         It "Keeps the transaction of the caller and the work in it" {
             $failServer.ConnectionContext.BeginTransaction()
             $null = $failServer.ConnectionContext.ExecuteNonQuery("CREATE LOGIN [$failCallerLogin] WITH PASSWORD = 'Str0ng!Passw0rd', CHECK_POLICY = OFF")
@@ -567,6 +586,8 @@ LEFT JOIN sys.server_principals AS sp ON sp.name = '$failLogin'
 
             $result.Status | Should -Be "Failed"
             $tranCount | Should -Be 1
+            $result.Notes | Should -BeLike "*sid is in use*"
+            (& $getFailState).DatabaseOwner | Should -Be $failLogin
             (& $getFailState).LoginSid | Should -Be $failBefore.LoginSid
             $failReader.ConnectionContext.ExecuteScalar("SELECT COUNT(*) FROM sys.server_principals WHERE name = '$failCallerLogin'") | Should -Be 1
         }

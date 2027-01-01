@@ -838,7 +838,6 @@ function Copy-DbaLogin {
                         } catch {
                             $copyLoginStatus.Status = "Failed"
                             $copyLoginStatus.Notes = (Get-ErrorMessage -Record $_)
-                            $copyLoginStatus | Select-DefaultView -Property DateTime, SourceServer, DestinationServer, Name, Type, Status, Notes -TypeName MigrationObject
                             Write-Message -Level Verbose -Message "Could not drop $newuserName on $destinstance | $PSItem"
                             return
                         }
@@ -870,7 +869,6 @@ function Copy-DbaLogin {
                     } catch {
                         $copyLoginStatus.Status = "Failed"
                         $copyLoginStatus.Notes = (Get-ErrorMessage -Record $_)
-                        $copyLoginStatus | Select-DefaultView -Property DateTime, SourceServer, DestinationServer, Name, Type, Status, Notes -TypeName MigrationObject
                         Write-Message -Level Verbose -Message "Could not create $newuserName on $destinstance | $PSItem"
                         return
                     }
@@ -901,6 +899,10 @@ function Copy-DbaLogin {
                         } catch {
                             Write-Message -Level Warning -Message "Could not enable login $newUserName on $destinstance again | $PSItem"
                         }
+                    }
+                    # Only now, so that nothing that reads the result finds the transaction still open.
+                    if ($copyLoginStatus.Status -eq "Failed") {
+                        $copyLoginStatus | Select-DefaultView -Property DateTime, SourceServer, DestinationServer, Name, Type, Status, Notes -TypeName MigrationObject
                     }
                 }
 
