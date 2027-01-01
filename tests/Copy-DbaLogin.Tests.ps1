@@ -447,6 +447,144 @@ Describe $CommandName -Tag IntegrationTests {
 }
 
 Describe $CommandName -Tag IntegrationTests {
+    Context "An existing login is kept when -Force cannot create it again" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $failSuffix = Get-Random
+            $failLogin = "dbatoolsci_faillogin$failSuffix"
+            $failOtherLogin = "dbatoolsci_failother$failSuffix"
+            $failCallerLogin = "dbatoolsci_failcaller$failSuffix"
+            $failDb = "dbatoolsci_faildb$failSuffix"
+            $failJob = "dbatoolsci_failjob$failSuffix"
+            $failPassword = ConvertTo-SecureString -String "Str0ng!Passw0rd" -AsPlainText -Force
+
+            $failSource = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy1
+            $failServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy2 -NonPooledConnection
+            # Reads what the command left from another connection, so it sees only what was committed.
+            $failReader = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy2 -NonPooledConnection
+
+            $null = New-DbaLogin -SqlInstance $failSource -Login $failLogin -SecurePassword $failPassword
+            $failSourceSid = $failSource.ConnectionContext.ExecuteScalar("SELECT CONVERT(varchar(200), SUSER_SID('$failLogin'), 1)")
+            $null = New-DbaLogin -SqlInstance $failServer -Login $failLogin -SecurePassword $failPassword
+            # The SID of the source login belongs to another login of the destination, so the create fails.
+            $splatOtherLogin = @{
+                SqlInstance    = $failServer
+                Login          = $failOtherLogin
+                SecurePassword = $failPassword
+                Sid            = $failSourceSid
+            }
+            $null = New-DbaLogin @splatOtherLogin
+            $null = New-DbaDatabase -SqlInstance $failServer -Name $failDb -Owner $failLogin
+            $null = New-DbaAgentJob -SqlInstance $failServer -Job $failJob -OwnerLogin $failLogin
+
+            $getFailState = {
+                $failQuery = @"
+SELECT CONVERT(varchar(200), sp.sid, 1) AS LoginSid,
+       sp.is_disabled AS IsDisabled,
+       (SELECT SUSER_SNAME(owner_sid) FROM sys.databases WHERE name = '$failDb') AS DatabaseOwner,
+       (SELECT SUSER_SNAME(owner_sid) FROM msdb.dbo.sysjobs WHERE name = '$failJob') AS JobOwner
+FROM (SELECT 1 AS one) AS base
+LEFT JOIN sys.server_principals AS sp ON sp.name = '$failLogin'
+"@
+                $failReader.ConnectionContext.ExecuteWithResults($failQuery).Tables[0].Rows[0]
+            }
+            $failBefore = & $getFailState
+
+            $splatFailCopy = @{
+                Source      = $failSource
+                Destination = $failServer
+                Login       = $failLogin
+                Force       = $true
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = $failServer | Disconnect-DbaInstance
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceCopy2 -Database $failDb
+            $null = Remove-DbaAgentJob -SqlInstance $TestConfig.InstanceCopy2 -Job $failJob
+            foreach ($name in $failLogin, $failOtherLogin, $failCallerLogin) {
+                $null = $failReader.ConnectionContext.ExecuteNonQuery("IF SUSER_ID('$name') IS NOT NULL DROP LOGIN [$name]")
+            }
+            $null = $failSource.ConnectionContext.ExecuteNonQuery("IF SUSER_ID('$failLogin') IS NOT NULL DROP LOGIN [$failLogin]")
+            $null = $failReader | Disconnect-DbaInstance
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Has a login that owns a database and a job" {
+            $failBefore.LoginSid | Should -Not -BeNullOrEmpty
+            $failBefore.LoginSid | Should -Not -Be $failSourceSid
+            $failBefore.DatabaseOwner | Should -Be $failLogin
+            $failBefore.JobOwner | Should -Be $failLogin
+        }
+
+        It "Keeps the login and what it owns" {
+            $result = Copy-DbaLogin @splatFailCopy
+            $result.Status | Should -Be "Failed"
+            $result.Notes | Should -BeLike "*sid is in use*"
+            $failServer.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT") | Should -Be 0
+
+            $state = & $getFailState
+            $state.LoginSid | Should -Be $failBefore.LoginSid
+            $state.DatabaseOwner | Should -Be $failLogin
+            $state.JobOwner | Should -Be $failLogin
+            # The server object of the caller says the same.
+            $failServer.Logins[$failLogin].Name | Should -Be $failLogin
+            $failServer.Databases[$failDb].Owner | Should -Be $failLogin
+            $failServer.JobServer.Jobs[$failJob].OwnerLoginName | Should -Be $failLogin
+        }
+
+        It "Keeps the login enabled with -KillActiveConnection" {
+            $failCredential = New-Object System.Management.Automation.PSCredential -ArgumentList $failLogin, $failPassword
+            $failSession = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCopy2 -SqlCredential $failCredential -NonPooledConnection
+            $failSpid = $failSession.ConnectionContext.ExecuteScalar("SELECT @@SPID")
+            try {
+                $result = Copy-DbaLogin @splatFailCopy -KillActiveConnection
+                $result.Status | Should -Be "Failed"
+                $result.Notes | Should -BeLike "*sid is in use*"
+                $failReader.ConnectionContext.ExecuteScalar("SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE session_id = $failSpid AND login_name = '$failLogin'") | Should -Be 0
+
+                $state = & $getFailState
+                $state.LoginSid | Should -Be $failBefore.LoginSid
+                $state.IsDisabled | Should -Be $false
+                $state.DatabaseOwner | Should -Be $failLogin
+            } finally {
+                $failSession.ConnectionContext.SqlConnectionObject.Dispose()
+            }
+        }
+
+        It "Keeps the transaction of the caller and the work in it" {
+            $failServer.ConnectionContext.BeginTransaction()
+            $null = $failServer.ConnectionContext.ExecuteNonQuery("CREATE LOGIN [$failCallerLogin] WITH PASSWORD = 'Str0ng!Passw0rd', CHECK_POLICY = OFF")
+            $result = Copy-DbaLogin @splatFailCopy
+            $tranCount = $failServer.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT")
+            $failServer.ConnectionContext.CommitTransaction()
+
+            $result.Status | Should -Be "Failed"
+            $tranCount | Should -Be 1
+            (& $getFailState).LoginSid | Should -Be $failBefore.LoginSid
+            $failReader.ConnectionContext.ExecuteScalar("SELECT COUNT(*) FROM sys.server_principals WHERE name = '$failCallerLogin'") | Should -Be 1
+        }
+
+        It "Replaces the login and gives what it owns to sa when the create works" {
+            $null = $failReader.ConnectionContext.ExecuteNonQuery("DROP LOGIN [$failOtherLogin]")
+            $failSaName = $failReader.ConnectionContext.ExecuteScalar("SELECT name FROM sys.server_principals WHERE principal_id = 1")
+            $result = Copy-DbaLogin @splatFailCopy -ExcludePermissionSync
+            $result.Status | Should -Be "Successful"
+            $failServer.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT") | Should -Be 0
+
+            $state = & $getFailState
+            $state.LoginSid | Should -Be $failSourceSid
+            $state.DatabaseOwner | Should -Be $failSaName
+            $state.JobOwner | Should -Be $failSaName
+        }
+    }
+
     Context "Existing logins are updated in place with -UpdateExisting (#10772)" {
         BeforeAll {
             # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.

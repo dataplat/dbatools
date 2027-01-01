@@ -92,6 +92,7 @@ function Copy-DbaLogin {
     .PARAMETER Force
         Drops and recreates existing logins on the destination server, transferring ownership of databases and SQL Agent jobs to sa (principal 1, under its current name) first.
         Use this when you need to update login passwords or properties that can't be modified in place, but ensure job ownership changes are acceptable.
+        If the login cannot be created again, the existing login and the ownership of its databases and jobs are kept.
         When -UpdateExisting is also specified, it takes precedence: only logins with a different SID on the destination are dropped and recreated.
         A SQL login whose password hash cannot be read on the source, which requires CONTROL SERVER there, is not dropped but gets a Failed result, because it could not be created again.
 
@@ -458,6 +459,7 @@ function Copy-DbaLogin {
                 }
             }
 
+            $replaceLogin = $false
             if ($null -ne $destServer.Logins.Item($newUserName) -and ($force -or $UpdateExisting)) {
                 if ($newUserName -eq $destServer.ServiceAccount) {
                     if ($Pscmdlet.ShouldProcess($destinstance, "$newUserName is the destination service account, skipping")) {
@@ -766,89 +768,140 @@ function Copy-DbaLogin {
                 }
 
                 if ($Pscmdlet.ShouldProcess($destinstance, "Dropping $newUserName")) {
-
-                    # Kill connections, delete user
-                    Write-Message -Level Verbose -Message "Attempting to migrate $newUserName"
-                    Write-Message -Level Verbose -Message "Force was specified. Attempting to drop $newUserName on $destinstance."
-
-                    try {
-                        # The databases and jobs of the login go to sa, principal 1, under the name it has now. It can have
-                        # another name than sa, from the start or because -SyncSaName renamed it before the logins of this
-                        # destination were copied, and an owner of a name that no login has made the copy fail.
-                        $destSaName = ($destServer.Logins | Where-Object Id -eq 1).Name
-                        # Only what belongs to this login: on a case sensitive destination, -eq also took the databases, the
-                        # jobs and the sessions of a login whose name differs only in case.
-                        $ownedDbs = $destServer.Databases | Where-Object { $DestComparer.Compare([string]$PSItem.Owner, $newUserName) -eq 0 }
-
-                        foreach ($ownedDb in $ownedDbs) {
-                            Write-Message -Level Verbose -Message "Changing database owner for $($ownedDb.name) from $newUserName to $destSaName."
-                            $ownedDb.SetOwner($destSaName)
-                            $ownedDb.Alter()
-                        }
-
-                        $ownedJobs = $destServer.JobServer.Jobs | Where-Object { $DestComparer.Compare([string]$PSItem.OwnerLoginName, $newUserName) -eq 0 }
-
-                        foreach ($ownedJob in $ownedJobs) {
-                            Write-Message -Level Verbose -Message "Changing job owner for $($ownedJob.name) from $newUserName to $destSaName."
-                            $ownedJob.Set_OwnerLoginName($destSaName)
-                            $ownedJob.Alter()
-                        }
-
-                        $activeConnections = $destServer.EnumProcesses() | Where-Object { $DestComparer.Compare([string]$PSItem.Login, $newUserName) -eq 0 }
-
-                        if ($activeConnections -and $KillActiveConnection) {
-                            if (!$destServer.Logins.Item($newUserName).IsDisabled) {
-                                $disabled = $true
-                                $destServer.Logins.Item($newUserName).Disable()
-                            }
-
-                            $activeConnections | ForEach-Object { $destServer.KillProcess($_.Spid) }
-                            Write-Message -Level Verbose -Message "-KillActiveConnection was provided. There are $($activeConnections.Count) active connections killed."
-                        } elseif ($activeConnections) {
-                            Write-Message -Level Verbose -Message "There are $($activeConnections.Count) active connections found for the login $newUserName. Utilize -KillActiveConnection to kill the connections."
-                        }
-                        try {
-                            $destServer.Logins.Item($newUserName).Drop()
-                        } catch {
-                            # just in case the kill didn't work, it'll leave behind a disabled account
-                            if ($disabled) { $destServer.Logins.Item($newUserName).Enable() }
-                            throw $_
-                        }
-                        Write-Message -Level Verbose -Message "Successfully dropped $newUserName on $destinstance."
-                    } catch {
-                        $copyLoginStatus.Status = "Failed"
-                        $copyLoginStatus.Notes = (Get-ErrorMessage -Record $_)
-                        $copyLoginStatus | Select-DefaultView -Property DateTime, SourceServer, DestinationServer, Name, Type, Status, Notes -TypeName MigrationObject
-                        Write-Message -Level Verbose -Message "Could not drop $newuserName on $destinstance | $PSItem"
-                        return
-                    }
+                    $replaceLogin = $true
                 }
             }
 
             if ($Pscmdlet.ShouldProcess($destinstance, "Adding SQL login $newUserName")) {
-
-                Write-Message -Level Verbose -Message "Attempting to add $newUserName to $destinstance."
+                $replaceOpen = $false
+                $ownsTransaction = $false
+                $disabled = $false
                 try {
-                    $splatNewLogin = @{
-                        SqlInstance          = $destServer
-                        InputObject          = $Login
-                        NewSid               = $NewSid
-                        LoginRenameHashtable = $loginRename
+                    if ($replaceLogin) {
+                        # Kill connections, delete user
+                        Write-Message -Level Verbose -Message "Attempting to migrate $newUserName"
+                        Write-Message -Level Verbose -Message "Force was specified. Attempting to drop $newUserName on $destinstance."
+
+                        try {
+                            # Before the transaction, because KILL is not allowed in one.
+                            # Only what belongs to this login: on a case sensitive destination, -eq also took the databases, the
+                            # jobs and the sessions of a login whose name differs only in case.
+                            $activeConnections = $destServer.EnumProcesses() | Where-Object { $DestComparer.Compare([string]$PSItem.Login, $newUserName) -eq 0 }
+
+                            if ($activeConnections -and $KillActiveConnection) {
+                                if (!$destServer.Logins.Item($newUserName).IsDisabled) {
+                                    $disabled = $true
+                                    $destServer.Logins.Item($newUserName).Disable()
+                                }
+
+                                $activeConnections | ForEach-Object { $destServer.KillProcess($_.Spid) }
+                                Write-Message -Level Verbose -Message "-KillActiveConnection was provided. There are $($activeConnections.Count) active connections killed."
+                            } elseif ($activeConnections) {
+                                Write-Message -Level Verbose -Message "There are $($activeConnections.Count) active connections found for the login $newUserName. Utilize -KillActiveConnection to kill the connections."
+                            }
+
+                            # One transaction up to the create, so the login still exists and owns its databases and jobs when
+                            # the new one cannot be created, for example because another login of the destination has its SID.
+                            # The connection can come from the caller with a transaction of its own. A rollback would take back
+                            # the work of the caller as well, so inside that transaction the statements are only taken back to
+                            # a savepoint.
+                            $ownsTransaction = $destServer.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT") -eq 0
+                            if ($ownsTransaction) {
+                                $destServer.ConnectionContext.BeginTransaction()
+                            } else {
+                                $null = $destServer.ConnectionContext.ExecuteNonQuery("SAVE TRANSACTION dbatools_CopyDbaLogin")
+                            }
+                            $replaceOpen = $true
+
+                            # The databases and jobs of the login go to sa, principal 1, under the name it has now. It can have
+                            # another name than sa, from the start or because -SyncSaName renamed it before the logins of this
+                            # destination were copied, and an owner of a name that no login has made the copy fail.
+                            $destSaName = ($destServer.Logins | Where-Object Id -eq 1).Name
+                            $ownedDbs = @($destServer.Databases | Where-Object { $DestComparer.Compare([string]$PSItem.Owner, $newUserName) -eq 0 })
+
+                            foreach ($ownedDb in $ownedDbs) {
+                                Write-Message -Level Verbose -Message "Changing database owner for $($ownedDb.name) from $newUserName to $destSaName."
+                                $ownedDb.SetOwner($destSaName)
+                                $ownedDb.Alter()
+                            }
+
+                            $ownedJobs = @($destServer.JobServer.Jobs | Where-Object { $DestComparer.Compare([string]$PSItem.OwnerLoginName, $newUserName) -eq 0 })
+
+                            foreach ($ownedJob in $ownedJobs) {
+                                Write-Message -Level Verbose -Message "Changing job owner for $($ownedJob.name) from $newUserName to $destSaName."
+                                $ownedJob.Set_OwnerLoginName($destSaName)
+                                $ownedJob.Alter()
+                            }
+
+                            $destServer.Logins.Item($newUserName).Drop()
+                            Write-Message -Level Verbose -Message "Successfully dropped $newUserName on $destinstance."
+                        } catch {
+                            $copyLoginStatus.Status = "Failed"
+                            $copyLoginStatus.Notes = (Get-ErrorMessage -Record $_)
+                            $copyLoginStatus | Select-DefaultView -Property DateTime, SourceServer, DestinationServer, Name, Type, Status, Notes -TypeName MigrationObject
+                            Write-Message -Level Verbose -Message "Could not drop $newuserName on $destinstance | $PSItem"
+                            return
+                        }
                     }
-                    $defaultDatabaseExists = $destServer.Databases | Where-Object { $DestComparer.Compare($PSItem.Name, [string]$Login.DefaultDatabase) -eq 0 }
-                    if (-not $defaultDatabaseExists) {
-                        $copyLoginStatus.Notes = "Database $($Login.DefaultDatabase) does not exist on $destServer, switching DefaultDatabase to 'master' for $($Login.Name)"
-                        Write-Message -Level Warning -Message $copyLoginStatus.Notes
-                        $splatNewLogin.DefaultDatabase = 'master'
+
+                    Write-Message -Level Verbose -Message "Attempting to add $newUserName to $destinstance."
+                    try {
+                        $splatNewLogin = @{
+                            SqlInstance          = $destServer
+                            InputObject          = $Login
+                            NewSid               = $NewSid
+                            LoginRenameHashtable = $loginRename
+                        }
+                        $defaultDatabaseExists = $destServer.Databases | Where-Object { $DestComparer.Compare($PSItem.Name, [string]$Login.DefaultDatabase) -eq 0 }
+                        if (-not $defaultDatabaseExists) {
+                            $copyLoginStatus.Notes = "Database $($Login.DefaultDatabase) does not exist on $destServer, switching DefaultDatabase to 'master' for $($Login.Name)"
+                            Write-Message -Level Warning -Message $copyLoginStatus.Notes
+                            $splatNewLogin.DefaultDatabase = "master"
+                        }
+                        $destLogin = New-DbaLogin @splatNewLogin -EnableException:$true
+                        if ($replaceOpen) {
+                            if ($ownsTransaction) {
+                                $destServer.ConnectionContext.CommitTransaction()
+                            }
+                            $replaceOpen = $false
+                        }
+                        $disabled = $false
+                        $copyLoginStatus.Status = "Successful"
+                    } catch {
+                        $copyLoginStatus.Status = "Failed"
+                        $copyLoginStatus.Notes = (Get-ErrorMessage -Record $_)
+                        $copyLoginStatus | Select-DefaultView -Property DateTime, SourceServer, DestinationServer, Name, Type, Status, Notes -TypeName MigrationObject
+                        Write-Message -Level Verbose -Message "Could not create $newuserName on $destinstance | $PSItem"
+                        return
                     }
-                    $destLogin = New-DbaLogin @splatNewLogin -EnableException:$true
-                    $copyLoginStatus.Status = "Successful"
-                } catch {
-                    $copyLoginStatus.Status = "Failed"
-                    $copyLoginStatus.Notes = (Get-ErrorMessage -Record $_)
-                    $copyLoginStatus | Select-DefaultView -Property DateTime, SourceServer, DestinationServer, Name, Type, Status, Notes -TypeName MigrationObject
-                    Write-Message -Level Verbose -Message "Could not create $newuserName on $destinstance | $PSItem"
-                    return
+                } finally {
+                    # Also reached when the pipeline is stopped.
+                    if ($replaceOpen) {
+                        try {
+                            if ($ownsTransaction) {
+                                $destServer.ConnectionContext.RollBackTransaction()
+                            } elseif ($destServer.ConnectionContext.ExecuteScalar("SELECT XACT_STATE()") -eq 1) {
+                                # Back to the savepoint only. A transaction of the caller that can no longer commit can only
+                                # be rolled back as a whole, and that is up to the caller.
+                                $null = $destServer.ConnectionContext.ExecuteNonQuery("ROLLBACK TRANSACTION dbatools_CopyDbaLogin")
+                            }
+                            # The server object can come from the caller and still has the state before the rollback.
+                            $destServer.Logins.Refresh()
+                            foreach ($ownedObject in @($ownedDbs) + @($ownedJobs)) {
+                                if ($ownedObject) { $ownedObject.Refresh() }
+                            }
+                        } catch {
+                            Write-Message -Level Warning -Message "Could not roll back the transaction on $destinstance, check login $newUserName | $PSItem"
+                        }
+                    }
+                    if ($disabled) {
+                        # just in case the kill didn't work, it'll leave behind a disabled account
+                        try {
+                            $destServer.Logins.Item($newUserName).Enable()
+                        } catch {
+                            Write-Message -Level Warning -Message "Could not enable login $newUserName on $destinstance again | $PSItem"
+                        }
+                    }
                 }
 
                 if (-not $ExcludePermissionSync) {
