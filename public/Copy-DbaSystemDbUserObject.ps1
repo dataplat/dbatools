@@ -260,7 +260,7 @@ function Copy-DbaSystemDbUserObject {
                     Write-Message -Level Verbose -Message "Copying from $systemDb"
                     foreach ($userobject in $userobjects) {
 
-                        $name = "[$($userobject.SchemaName)].[$($userobject.Name)]"
+                        $name = "[$($userobject.SchemaName.Replace("]", "]]"))].[$($userobject.Name.Replace("]", "]]"))]"
                         $db = $userobject.Database
                         $type = get-sqltypename $userobject.Type
                         $sql = $userobject.Definition
@@ -279,7 +279,7 @@ function Copy-DbaSystemDbUserObject {
                         try {
                             Write-Message -Level Verbose -Message "Searching for $name in $db on $destinstance"
                             $result = Get-DbaModule -SqlInstance $destServer -ExcludeSystemObjects -Database $db |
-                                Where-Object { $PSItem.Name -eq $userobject.Name -and $PSItem.Type -eq $userobject.Type }
+                                Where-Object { $PSItem.Name -eq $userobject.Name -and $PSItem.SchemaName -eq $userobject.SchemaName -and $PSItem.Type -eq $userobject.Type }
                             if ($result) {
                                 Write-Message -Level Verbose -Message "Found $name in $db on $destinstance"
                                 if (-not $Force) {
@@ -314,7 +314,7 @@ function Copy-DbaSystemDbUserObject {
                                         }
                                     } else {
                                         if ($PSCmdlet.ShouldProcess($destInstance, "Attempting to drop $type $name from $systemDb using T-SQL")) {
-                                            $null = $destdb.Query("DROP FUNCTION $($userobject.name)")
+                                            $null = $destdb.Query("DROP FUNCTION $name")
                                         }
                                     }
                                     if ($PSCmdlet.ShouldProcess($destInstance, "Attempting to add $type $name to $systemDb")) {
