@@ -263,6 +263,17 @@ Describe $CommandName -Tag IntegrationTests {
             $results.Sid | Should -Be (Convert-HexStringToByte $sid)
             $results.LoginType | Should -Be "SqlLogin"
         }
+        It "Should be created successfully - a sid that starts with a zero byte" {
+            $zeroSidLogin = "dbatoolsci_zerosid$(Get-Random)"
+            $zeroSid = "0x00A7" + [guid]::NewGuid().ToString("N").Substring(4).ToUpper()
+            try {
+                $null = New-DbaLogin -SqlInstance $server1 -Login $zeroSidLogin -SecurePassword $securePassword -Sid $zeroSid
+                $WarnVar | Should -BeNullOrEmpty
+                & $getSid $zeroSidLogin | Should -Be $zeroSid
+            } finally {
+                & $removeLogin $server1 $zeroSidLogin
+            }
+        }
         It "Should be created successfully - password and all the flags (exclude -PasswordMustChange)" {
             $results = New-DbaLogin -SqlInstance $server1 -Login port -Password $securePassword -PasswordPolicy -PasswordExpiration -DefaultDatabase tempdb -Disabled -Language Nederlands -DenyWindowsLogin
             $results.Name | Should -Be "port"

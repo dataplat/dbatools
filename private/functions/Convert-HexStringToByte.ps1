@@ -30,7 +30,8 @@ function Convert-HexStringToByte {
     param (
         [string]$InputObject
     )
-    $hexString = $InputObject.TrimStart("0x")
+    # Not with TrimStart, which also takes the zeros after the prefix, and with them a leading zero byte.
+    $hexString = $InputObject -replace "^0x", ""
     if ($hexString.Length % 2 -eq 1) { $hexString = '0' + $hexString }
     [byte[]]$outByte = $null; $outByte += 0 .. (($hexString.Length) / 2 - 1) | ForEach-Object { [Int16]::Parse($hexString.Substring($_ * 2, 2), 'HexNumber') }
     Return $outByte

@@ -246,7 +246,7 @@ function New-DbaLogin {
 
         if ($Sid) {
             if ($Sid.GetType().Name -ne 'Byte[]') {
-                foreach ($symbol in $Sid.TrimStart("0x").ToCharArray()) {
+                foreach ($symbol in ("$Sid" -replace "^0x", "").ToCharArray()) {
                     if ($symbol -notin "0123456789ABCDEF".ToCharArray()) {
                         Stop-Function -Message "Sid has invalid character '$symbol', cannot proceed." -Category InvalidArgument -EnableException $EnableException
                         return
