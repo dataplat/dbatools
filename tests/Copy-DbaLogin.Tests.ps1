@@ -356,6 +356,7 @@ Describe $CommandName -Tag IntegrationTests {
             # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
+            $lockoutUserDomain = $env:USERDOMAIN
             $lockoutRandom = Get-Random -Maximum 999999
             $lockoutUser = "dbalocku$lockoutRandom"
             $lockoutGroup = "dbalockg$lockoutRandom"
@@ -379,6 +380,10 @@ Describe $CommandName -Tag IntegrationTests {
             }
             $lockoutComputer = Invoke-Command2 @splatCreateAccounts
             $lockoutCredential = New-Object -TypeName System.Management.Automation.PSCredential -ArgumentList "$lockoutComputer\$lockoutUser", $lockoutPassword
+
+            # Connect-DbaInstance changes computer\user to user@computer when USERDOMAIN is not the computer name, which is so
+            # for a service that runs as SYSTEM. In Windows PowerShell, the logon with a local user fails with that form.
+            $env:USERDOMAIN = $env:COMPUTERNAME
 
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query "CREATE SERVER ROLE [$lockoutRole]; GRANT ALTER ANY LOGIN TO [$lockoutRole]"
 
@@ -405,6 +410,8 @@ Describe $CommandName -Tag IntegrationTests {
         AfterAll {
             # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $env:USERDOMAIN = $lockoutUserDomain
 
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query "DROP SERVER ROLE [$lockoutRole]"
             $splatRemoveAccounts = @{
