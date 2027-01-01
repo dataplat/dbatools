@@ -400,12 +400,16 @@ function Export-DbaUser {
                             if ($Template) {
                                 # Only where SMO writes the name of the user or of its login: a role or a schema can have the same name,
                                 # and the login can have the name of the user. SMO doubles a ] between brackets and a ' in a string literal.
+                                # With the Permissions scripting option SMO also writes the permissions on the user, one grantee each, as in
+                                # GRANT IMPERSONATE ON USER::[user] TO [grantee] AS [grantor]. After TO and AS the name is a database principal,
+                                # so it is the user: a role cannot have the name of a user. With ExtendedProperties SMO names the user in
+                                # fn_listextendedproperty and sp_addextendedproperty, and with IncludeHeaders in the header of the script.
                                 $userIdentifier = "[" + $dbuser.Name.Replace("]", "]]") + "]"
                                 $userLiteral = "N'" + $dbuser.Name.Replace("'", "''") + "'"
-                                foreach ($userPrefix in "CREATE USER ", "DROP USER ", "DROP USER IF EXISTS ", "ADD MEMBER ") {
+                                foreach ($userPrefix in "CREATE USER ", "DROP USER ", "DROP USER IF EXISTS ", "ADD MEMBER ", "ON USER::", " TO ", " AS ", "Object:  User ") {
                                     $permissionScript = $permissionScript.Replace($userPrefix + $userIdentifier, $userPrefix + "[{templateUser}]")
                                 }
-                                foreach ($userPrefix in "WHERE name = ", "@membername = ", "@name_in_db = ", "sp_revokedbaccess ") {
+                                foreach ($userPrefix in "WHERE name = ", "@membername = ", "@name_in_db = ", "sp_revokedbaccess ", "N'USER',", "@level0type=N'USER',@level0name=") {
                                     $permissionScript = $permissionScript.Replace($userPrefix + $userLiteral, $userPrefix + "N'{templateUser}'")
                                 }
                                 if ($dbuser.Login) {

@@ -527,8 +527,8 @@ WHERE dp.name = @userName
         BeforeDiscovery {
             # SQL Server 2008 has no ALTER ROLE ... ADD MEMBER, so that template adds the user to the role with sp_addrolemember.
             $templateVersionCases = @(
-                @{ DestinationVersion = "SQLServer2022" },
-                @{ DestinationVersion = "SQLServer2008/2008R2" }
+                @{ DestinationVersion = "SQLServer2022"; TargetServerVersion = "Version160" },
+                @{ DestinationVersion = "SQLServer2008/2008R2"; TargetServerVersion = "Version100" }
             )
         }
 
@@ -545,6 +545,7 @@ WHERE dp.name = @userName
             $roleNameLogin = "dbatoolsci_tpl_ops'east]$templateRandom"
             $roleNameLoginUser = "dbatoolsci_tpl_alice_$templateRandom"
             $templateTable = "dbatoolsci_tpl_table"
+            $templateAuditor = "dbatoolsci_tpl_aud]itor"
             $templateCases = @(
                 @{
                     User     = $sameNameLogin
@@ -566,6 +567,8 @@ WHERE dp.name = @userName
 
             $sameNameIdentifier = "[" + $sameNameLogin.Replace("]", "]]") + "]"
             $roleNameIdentifier = "[" + $roleNameLogin.Replace("]", "]]") + "]"
+            $templateAuditorIdentifier = "[" + $templateAuditor.Replace("]", "]]") + "]"
+            $sameNameLiteral = "N'" + $sameNameLogin.Replace("'", "''") + "'"
             $templateSetupQuery = @"
 CREATE USER $sameNameIdentifier FOR LOGIN $sameNameIdentifier;
 CREATE USER [$roleNameLoginUser] FOR LOGIN $roleNameIdentifier;
@@ -575,6 +578,11 @@ ALTER ROLE $roleNameIdentifier ADD MEMBER [$roleNameLoginUser];
 CREATE TABLE dbo.$templateTable (C1 INT);
 GRANT SELECT ON OBJECT::dbo.$templateTable TO $sameNameIdentifier;
 GRANT SELECT ON OBJECT::dbo.$templateTable TO [$roleNameLoginUser];
+CREATE USER $templateAuditorIdentifier WITHOUT LOGIN;
+GRANT IMPERSONATE ON USER::$sameNameIdentifier TO $templateAuditorIdentifier;
+GRANT IMPERSONATE ON USER::[$roleNameLoginUser] TO $templateAuditorIdentifier;
+EXEC sys.sp_addextendedproperty @name = N'dbatoolsci_note', @value = N'template test', @level0type = N'USER', @level0name = $sameNameLiteral;
+EXEC sys.sp_addextendedproperty @name = N'dbatoolsci_note', @value = N'template test', @level0type = N'USER', @level0name = N'$roleNameLoginUser';
 "@
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "CREATE DATABASE [$templateDb];"
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $templateDb -Query $templateSetupQuery
@@ -586,6 +594,12 @@ SELECT CASE WHEN dp.sid = SUSER_SID(@loginName) THEN 1 ELSE 0 END AS IsUserOfLog
        (SELECT COUNT(*) FROM sys.database_principals AS r WHERE r.name IN (@roleName, @loginName) AND r.type = 'R') AS RoleCount
 FROM sys.database_principals AS dp
 WHERE dp.name = @userName
+"@
+            $templateOptionsCheckQuery = @"
+SELECT (SELECT COUNT(*) FROM sys.database_permissions AS p WHERE p.class = 4 AND p.major_id = DATABASE_PRINCIPAL_ID(@userName) AND p.grantee_principal_id = DATABASE_PRINCIPAL_ID(@auditorName) AND p.permission_name = 'IMPERSONATE' AND p.state = 'G') AS NewUserGrantCount,
+       (SELECT COUNT(*) FROM sys.database_permissions AS p WHERE p.class = 4 AND p.major_id = DATABASE_PRINCIPAL_ID(@oldUserName) AND p.grantee_principal_id = DATABASE_PRINCIPAL_ID(@auditorName) AND p.permission_name = 'IMPERSONATE' AND p.state = 'G') AS OldUserGrantCount,
+       (SELECT COUNT(*) FROM sys.extended_properties AS ep WHERE ep.class = 4 AND ep.major_id = DATABASE_PRINCIPAL_ID(@userName) AND ep.name = N'dbatoolsci_note') AS NewUserPropertyCount,
+       (SELECT COUNT(*) FROM sys.extended_properties AS ep WHERE ep.class = 4 AND ep.major_id = DATABASE_PRINCIPAL_ID(@oldUserName) AND ep.name = N'dbatoolsci_note') AS OldUserPropertyCount
 "@
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
@@ -654,6 +668,62 @@ WHERE dp.name = @userName
 
                 $newUserIdentifier = "[" + $templateCase.NewUser.Replace("]", "]]") + "]"
                 $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $templateDb -Query "DROP USER $newUserIdentifier;" -EnableException
+            }
+        }
+
+        It "Gives the new user the permissions on the user and its extended properties when the scripting options include them for <DestinationVersion>" -ForEach $templateVersionCases {
+            # With Permissions, SMO also writes the permissions that others have on the user, as in
+            # GRANT IMPERSONATE ON USER::[user] TO [grantee] AS [grantor], with ExtendedProperties the properties of the user,
+            # and with IncludeHeaders a header that names the user. The filled in template has to give them to the new user.
+            $permissionOptions = New-DbaScriptingOption
+            $permissionOptions.TargetServerVersion = [Microsoft.SqlServer.Management.Smo.SqlServerVersion]$TargetServerVersion
+            $permissionOptions.IncludeDatabaseRoleMemberships = $true
+            $permissionOptions.IncludeIfNotExists = $true
+            $permissionOptions.Permissions = $true
+            $permissionOptions.ExtendedProperties = $true
+            $permissionOptions.IncludeHeaders = $true
+            foreach ($templateCase in $templateCases) {
+                $splatPermissionTemplate = @{
+                    SqlInstance            = $TestConfig.InstanceSingle
+                    Database               = $templateDb
+                    User                   = $templateCase.User
+                    ScriptingOptionsObject = $permissionOptions
+                    Template               = $true
+                    Passthru               = $true
+                }
+                $templateScript = Export-DbaUser @splatPermissionTemplate
+                $templateScript | Should -Match ([regex]::Escape("GRANT IMPERSONATE ON USER::[{templateUser}] TO $templateAuditorIdentifier"))
+                $templateScript | Should -Match ([regex]::Escape("@level0type=N'USER',@level0name=N'{templateUser}'"))
+                $templateScript.Contains("[" + $templateCase.User.Replace("]", "]]") + "]") | Should -BeFalse
+                $templateScript.Contains("N'" + $templateCase.User.Replace("'", "''") + "'") | Should -BeFalse
+                $filledScript = $templateScript.Replace("[{templateUser}]", "[" + $templateCase.NewUser.Replace("]", "]]") + "]")
+                $filledScript = $filledScript.Replace("'{templateUser}'", "'" + $templateCase.NewUser.Replace("'", "''") + "'")
+                $filledScript = $filledScript.Replace("[{templateLogin}]", "[" + $templateCase.NewLogin.Replace("]", "]]") + "]")
+                $filledScript = $filledScript.Replace("'{templateLogin}'", "'" + $templateCase.NewLogin.Replace("'", "''") + "'")
+                $filledScript | Should -Not -Match "\{template"
+
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $templateDb -Query $filledScript -EnableException
+
+                $splatOptionsCheck = @{
+                    SqlInstance  = $TestConfig.InstanceSingle
+                    Database     = $templateDb
+                    Query        = $templateOptionsCheckQuery
+                    SqlParameter = @{
+                        userName    = $templateCase.NewUser
+                        oldUserName = $templateCase.User
+                        auditorName = $templateAuditor
+                    }
+                }
+                $optionsCheck = Invoke-DbaQuery @splatOptionsCheck
+                $optionsCheck.NewUserGrantCount | Should -Be 1
+                $optionsCheck.OldUserGrantCount | Should -Be 1
+                $optionsCheck.NewUserPropertyCount | Should -Be 1
+                $optionsCheck.OldUserPropertyCount | Should -Be 1
+
+                # SQL Server records a user as the grantor of the permissions on it, so the grant goes before the user.
+                $newUserIdentifier = "[" + $templateCase.NewUser.Replace("]", "]]") + "]"
+                $newUserCleanupQuery = "REVOKE IMPERSONATE ON USER::$newUserIdentifier FROM $templateAuditorIdentifier AS $newUserIdentifier; DROP USER $newUserIdentifier;"
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $templateDb -Query $newUserCleanupQuery -EnableException
             }
         }
     }
