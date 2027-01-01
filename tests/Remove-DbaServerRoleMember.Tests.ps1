@@ -25,6 +25,13 @@ Describe $CommandName -Tag UnitTests {
 }
 
 Describe $CommandName -Tag IntegrationTests {
+    BeforeDiscovery {
+        # Server roles whose names differ only in case exist on a case sensitive instance only. No CI environment has such an
+        # instance, so InstanceCaseSensitive comes from a lab configuration, and these tests skip themselves everywhere else.
+        # The value decides a Skip, so it has to exist at discovery time.
+        $hasCaseSensitive = -not [string]::IsNullOrWhiteSpace($TestConfig.InstanceCaseSensitive)
+    }
+
     BeforeAll {
         # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
         $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
@@ -181,6 +188,89 @@ Describe $CommandName -Tag IntegrationTests {
             Remove-DbaServerRoleMember @splatEmptyRole
 
             ($WarnVar -join " ") | Should -BeLike "*-ServerRole names no server role*"
+        }
+    }
+
+    Context "When server roles differ only in case on a case sensitive instance" -Skip:(-not $hasCaseSensitive) {
+        BeforeAll {
+            # We want to run all commands in the BeforeAll block with EnableException to ensure that the test fails if the setup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $csRandom = Get-Random
+            $csInstance = $TestConfig.InstanceCaseSensitive
+            $csUpperRole = "dbatoolsci_MemberCase_$csRandom"
+            $csLowerRole = $csUpperRole.ToLowerInvariant()
+            $csLogin = "dbatoolsci_casemember_$csRandom"
+            $csPipedLogin = "dbatoolsci_casepiped_$csRandom"
+
+            $csServer = Connect-DbaInstance -SqlInstance $csInstance
+            # In master, whose collation is the collation of the server, whatever the default database of the login is.
+            $csBehaviour = $csServer.Query("SELECT CASE WHEN N'A' = N'a' THEN 0 ELSE 1 END AS IsCaseSensitive", "master")
+            $splatCsLogin = @{
+                SqlInstance = $csServer
+                Login       = $csLogin, $csPipedLogin
+                Password    = $password
+            }
+            $null = New-DbaLogin @splatCsLogin
+            foreach ($csRole in $csUpperRole, $csLowerRole) {
+                $null = $csServer.Query("CREATE SERVER ROLE [$csRole]", "master")
+                foreach ($csMember in $csLogin, $csPipedLogin) {
+                    $null = $csServer.Query("ALTER SERVER ROLE [$csRole] ADD MEMBER [$csMember]", "master")
+                }
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The logins first, so that the roles have no member left when they are dropped.
+            foreach ($csMember in $csLogin, $csPipedLogin) {
+                $null = $csServer.Query("IF SUSER_ID(N'$csMember') IS NOT NULL DROP LOGIN [$csMember]", "master")
+            }
+            foreach ($csRole in $csUpperRole, $csLowerRole) {
+                $null = $csServer.Query("IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'$csRole' AND type = 'R') DROP SERVER ROLE [$csRole]", "master")
+            }
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "runs on an instance that compares names with case" {
+            # On any other instance the tests below would pass without proving anything.
+            $csBehaviour.IsCaseSensitive | Should -Be 1
+        }
+
+        It "removes the login only from the role of the name given" {
+            $splatRemoveCaseRole = @{
+                SqlInstance = $csInstance
+                ServerRole  = $csUpperRole
+                Login       = $csLogin
+            }
+            Remove-DbaServerRoleMember @splatRemoveCaseRole
+            $WarnVar | Should -BeNullOrEmpty
+            $membershipQuery = @"
+SELECT r.name AS RoleName
+FROM sys.server_role_members AS m
+JOIN sys.server_principals AS r ON r.principal_id = m.role_principal_id
+JOIN sys.server_principals AS l ON l.principal_id = m.member_principal_id
+WHERE l.name = N'$csLogin'
+"@
+            @($csServer.Query($membershipQuery, "master").RoleName) | Should -BeExactly $csLowerRole
+        }
+
+        It "removes the login only from the role of the name given for a piped instance name" {
+            "$csInstance" | Remove-DbaServerRoleMember -ServerRole $csLowerRole -Login $csPipedLogin
+            $WarnVar | Should -BeNullOrEmpty
+            $membershipQuery = @"
+SELECT r.name AS RoleName
+FROM sys.server_role_members AS m
+JOIN sys.server_principals AS r ON r.principal_id = m.role_principal_id
+JOIN sys.server_principals AS l ON l.principal_id = m.member_principal_id
+WHERE l.name = N'$csPipedLogin'
+"@
+            @($csServer.Query($membershipQuery, "master").RoleName) | Should -BeExactly $csUpperRole
         }
     }
 }
