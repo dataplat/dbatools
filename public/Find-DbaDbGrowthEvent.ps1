@@ -277,10 +277,10 @@ function Find-DbaDbGrowthEvent {
             }
 
             #Create dblist name in 'db1', 'db2' format
-            $dbsList = "'$($($dbs | ForEach-Object {$_.Name}) -join "','")'"
+            $dbsList = "N'$($($dbs | ForEach-Object { $_.Name.Replace("'", "''") }) -join "',N'")'"
             Write-Message -Level Verbose -Message "Executing query against $dbsList on $instance"
 
-            $sql = $sqlTemplate -replace '_DatabaseList_', $dbsList
+            $sql = $sqlTemplate.Replace("_DatabaseList_", $dbsList)
             Write-Message -Level Debug -Message "Executing SQL Statement:`n $sql"
 
             $defaults = 'ComputerName', 'InstanceName', 'SqlInstance', 'EventClass', 'DatabaseName', 'Filename', 'Duration', 'StartTime', 'EndTime', 'ChangeInSize', 'ApplicationName', 'HostName'
