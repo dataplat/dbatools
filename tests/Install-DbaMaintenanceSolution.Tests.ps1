@@ -186,6 +186,31 @@ Describe $CommandName -Tag IntegrationTests {
             $warnVar | Should -Match "already exists"
         }
 
+        It "does not overwrite existing with -ReplaceExisting:`$false" {
+            $splatInstall = @{
+                SqlInstance     = $TestConfig.InstanceMulti1
+                Database        = "tempdb"
+                ReplaceExisting = $true
+            }
+            $null = Install-DbaMaintenanceSolution @splatInstall
+
+            $splatMarker = @{
+                SqlInstance     = $TestConfig.InstanceMulti1
+                Database        = "tempdb"
+                Query           = "ALTER PROCEDURE dbo.CommandExecute AS SELECT 'dbatoolsci_marker' AS marker"
+                EnableException = $true
+            }
+            $null = Invoke-DbaQuery @splatMarker
+
+            $splatInstall.ReplaceExisting = $false
+            $results = Install-DbaMaintenanceSolution @splatInstall -WarningAction SilentlyContinue
+            $WarnVar | Should -Match "already exists"
+            $results | Should -BeNullOrEmpty
+
+            $splatMarker.Query = "SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.CommandExecute')) AS Definition"
+            (Invoke-DbaQuery @splatMarker).Definition | Should -Match "dbatoolsci_marker"
+        }
+
         It "Continues the installation on other servers" {
             $results = Install-DbaMaintenanceSolution -SqlInstance $TestConfig.InstanceMulti1, $TestConfig.InstanceMulti2 -Database tempdb -WarningAction SilentlyContinue
             $sproc = Get-DbaModule -SqlInstance $TestConfig.InstanceMulti2 -Database tempdb | Where-Object { $_.Name -eq "CommandExecute" }

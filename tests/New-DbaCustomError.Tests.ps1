@@ -45,6 +45,7 @@ Describe $CommandName -Tag IntegrationTests {
         $server.Query("IF EXISTS (SELECT 1 FROM master.sys.messages WHERE message_id = 70004) BEGIN EXEC msdb.dbo.sp_dropmessage @msgnum = 70004, @lang = 'all'; END")
         $server.Query("IF EXISTS (SELECT 1 FROM master.sys.messages WHERE message_id = 70005) BEGIN EXEC msdb.dbo.sp_dropmessage @msgnum = 70005, @lang = 'all'; END")
         $server.Query("IF EXISTS (SELECT 1 FROM master.sys.messages WHERE message_id = 70006) BEGIN EXEC msdb.dbo.sp_dropmessage @msgnum = 70006, @lang = 'all'; END")
+        $server.Query("IF EXISTS (SELECT 1 FROM master.sys.messages WHERE message_id = 70007) BEGIN EXEC msdb.dbo.sp_dropmessage @msgnum = 70007, @lang = 'all'; END")
         $server2.Query("IF EXISTS (SELECT 1 FROM master.sys.messages WHERE message_id = 70006) BEGIN EXEC msdb.dbo.sp_dropmessage @msgnum = 70006, @lang = 'all'; END")
 
         $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
@@ -110,6 +111,19 @@ Describe $CommandName -Tag IntegrationTests {
             $results.Severity | Should -Be 25
             $results.ID | Should -Be 70005
             $results.IsLogged | Should -Be $true
+        }
+
+        It "Does not log the message with -WithLog:`$false" {
+            $splatNotLogged = @{
+                SqlInstance = $server
+                MessageID   = 70007
+                Severity    = 16
+                MessageText = "test_70007"
+                WithLog     = $false
+            }
+            $results = New-DbaCustomError @splatNotLogged
+            $results.ID | Should -Be 70007
+            $results.IsLogged | Should -Be $false
         }
     }
 

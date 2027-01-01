@@ -483,7 +483,7 @@ function Install-DbaMaintenanceSolution {
                         Stop-Function -Message "Database $Database not found on $instance. Skipping." -Target $instance -Continue
                     }
 
-                    if ((Test-Bound -ParameterName ReplaceExisting -Not)) {
+                    if (-not $ReplaceExisting) {
                         $procs = Get-DbaModule -SqlInstance $server -Database $Database | Where-Object Name -in 'CommandExecute', 'DatabaseBackup', 'DatabaseIntegrityCheck', 'IndexOptimize'
                         $tables = Get-DbaDbTable -SqlInstance $server -Database $Database -Table CommandLog, Queue, QueueDatabase -IncludeSystemDBs | Where-Object Database -eq $Database
 

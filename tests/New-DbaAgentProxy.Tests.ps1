@@ -44,6 +44,7 @@ Describe $CommandName -Tag IntegrationTests {
             $proxyName1 = "proxy_$(Get-Random)"
             $proxyName2 = "proxy_$(Get-Random)"
             $proxyName3 = "proxy_$(Get-Random)"
+            $proxyName4 = "proxy_$(Get-Random)"
 
             $splatInvoke = @{
                 ComputerName = $computerName
@@ -71,6 +72,15 @@ Describe $CommandName -Tag IntegrationTests {
 
             $agentProxySSISDisabled = New-DbaAgentProxy -SqlInstance $InstanceSingle -Name $proxyName2 -Description "SSIS disabled test" -ProxyCredential $userName -Subsystem SSIS -Disabled
 
+            $splatNotDisabled = @{
+                SqlInstance     = $InstanceSingle
+                Name            = $proxyName4
+                ProxyCredential = $userName
+                SubSystem       = "CmdExec"
+                Disabled        = $false
+            }
+            $agentProxyNotDisabled = New-DbaAgentProxy @splatNotDisabled
+
             $loginName = "login_$random"
             $loginPassword = "MyV3ry`$ecur3P@ssw0rd"
             $securePassword = ConvertTo-SecureString $loginPassword -AsPlainText -Force
@@ -97,6 +107,7 @@ Describe $CommandName -Tag IntegrationTests {
             if ($agentProxyAllSubsystems) { $agentProxyAllSubsystems.Drop() }
             if ($agentProxySSISDisabled) { $agentProxySSISDisabled.Drop() }
             if ($agentProxyLoginRole) { $agentProxyLoginRole.Drop() }
+            if ($agentProxyNotDisabled) { $agentProxyNotDisabled.Drop() }
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
@@ -131,6 +142,11 @@ Describe $CommandName -Tag IntegrationTests {
             $agentProxySSISDisabled.InstanceName | Should -Be $InstanceSingle.DbaInstanceName
             $agentProxySSISDisabled.SubSystems.Name | Should -Be SSIS
             $agentProxySSISDisabled.IsEnabled | Should -Be $false
+        }
+
+        It "creates an enabled proxy with -Disabled:`$false" {
+            $agentProxyNotDisabled.Name | Should -Be $proxyName4
+            $agentProxyNotDisabled.IsEnabled | Should -Be $true
         }
 
         It "validate a proxy with a login and roles specified" {

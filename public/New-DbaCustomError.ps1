@@ -163,7 +163,7 @@ function New-DbaCustomError {
                     $userDefinedMessage.Severity = $Severity
                     $userDefinedMessage.Text = $MessageText
 
-                    if (Test-Bound WithLog) {
+                    if ($WithLog) {
                         $userDefinedMessage.IsLogged = $true
                     }
 

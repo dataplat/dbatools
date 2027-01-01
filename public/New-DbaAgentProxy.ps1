@@ -201,7 +201,7 @@ function New-DbaAgentProxy {
                 if ($Pscmdlet.ShouldProcess($instance, "Adding $proxyname with the $ProxyCredential credential")) {
                     # the new-object is stubborn and $true/$false has to be forced in
                     try {
-                        switch (Test-Bound -ParameterName Disabled) {
+                        switch ([bool]$Disabled) {
                             $false {
                                 $proxy = New-Object Microsoft.SqlServer.Management.Smo.Agent.ProxyAccount -ArgumentList $jobServer, $ProxyName, $ProxyCredential, $true, $Description
                             }
