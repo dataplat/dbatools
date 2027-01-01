@@ -271,6 +271,13 @@ Describe $CommandName -Tag IntegrationTests {
 
             $null = $callerServer | Disconnect-DbaInstance
 
+            $splatDropCaller = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Database    = "tempdb"
+                Query       = "DROP PROCEDURE IF EXISTS dbo.CommandExecute, dbo.DatabaseBackup, dbo.DatabaseIntegrityCheck, dbo.IndexOptimize"
+            }
+            $null = Invoke-DbaQuery @splatDropCaller
+
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
 
