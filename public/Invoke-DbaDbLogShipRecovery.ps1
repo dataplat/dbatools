@@ -161,7 +161,7 @@ function Invoke-DbaDbLogShipRecovery {
                     INNER JOIN msdb.dbo.log_shipping_secondary_databases AS lsd ON lsd.secondary_id = lss.secondary_id
                     INNER JOIN msdb.dbo.sysjobs AS sj1 ON sj1.job_id = lss.copy_job_id
                     INNER JOIN msdb.dbo.sysjobs AS sj2 ON sj2.job_id = lss.restore_job_id
-                WHERE lsd.secondary_database = '$($db.Name)'"
+                WHERE lsd.secondary_database = N'$($db.Name.Replace("'", "''"))'"
 
             try {
                 # Retrieve the log shipping information from the secondary instance
@@ -307,7 +307,7 @@ function Invoke-DbaDbLogShipRecovery {
                                     if ($PSCmdlet.ShouldProcess($secondarydb, "Restoring database with recovery")) {
                                         Write-Message -Message "Restoring the database to it's normal state" -Level Verbose
                                         try {
-                                            $query = "RESTORE DATABASE [$secondarydb] WITH RECOVERY"
+                                            $query = "RESTORE DATABASE [$($secondarydb.Replace("]", "]]"))] WITH RECOVERY"
                                             # Query() returns a $null for a statement without a result set.
                                             $null = $server.Query($query)
 
