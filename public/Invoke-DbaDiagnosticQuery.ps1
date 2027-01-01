@@ -189,6 +189,8 @@ function Invoke-DbaDiagnosticQuery {
     )
     begin {
         $ProgressId = Get-Random
+        $first = $true
+        $selectionCancelled = $false
 
         function Invoke-DiagnosticQuerySelectionHelper {
             [CmdletBinding()]
@@ -244,6 +246,8 @@ function Invoke-DbaDiagnosticQuery {
     }
     process {
         if (Test-FunctionInterrupt) { return }
+        # Every piped instance has a process block of its own, and a cancelled selection counts for all of them
+        if ($selectionCancelled) { return }
 
         try {
             foreach ($instance in $SqlInstance) {
@@ -294,12 +298,12 @@ function Invoke-DbaDiagnosticQuery {
 
                 $parsedscript = $scriptversions | Where-Object -Property Version -eq $version | Select-Object -ExpandProperty Script
 
-                if ($null -eq $first) { $first = $true }
                 if ($UseSelectionHelper -and $first) {
                     $QueryName = Invoke-DiagnosticQuerySelectionHelper $parsedscript
                     $first = $false
                     if ($QueryName.Count -eq 0) {
                         Write-Message -Level Output -Message "No query selected through SelectionHelper, halting script execution"
+                        $selectionCancelled = $true
                         return
                     }
                 }

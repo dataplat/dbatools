@@ -71,5 +71,40 @@ Describe $CommandName -Tag IntegrationTests {
             $WarnVar | Should -BeNullOrEmpty
             $results | Should -HaveCount 0
         }
+
+        # The mocked grid is called for every query that is piped to it, so one of the queries is counted
+        It "runs no query on any piped instance when the selection of -UseSelectionHelper is cancelled" {
+            Mock Out-GridView -ModuleName dbatools -MockWith { }
+            $results = @($server1, $server2 | Invoke-DbaDiagnosticQuery -UseSelectionHelper @splatQueryList)
+            $WarnVar | Should -BeNullOrEmpty
+            $results | Should -HaveCount 0
+            Should -Invoke Out-GridView -ModuleName dbatools -Times 1 -Exactly -ParameterFilter { $InputObject.QueryName -eq "Version Info" }
+        }
+
+        It "asks once with -UseSelectionHelper and runs the selected queries on every piped instance" {
+            Mock Out-GridView -ModuleName dbatools -MockWith { $InputObject | Where-Object QueryName -eq "Version Info" }
+            $results = @($server1, $server2 | Invoke-DbaDiagnosticQuery -UseSelectionHelper @splatQueryList)
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Name | Should -Be "Version Info", "Version Info"
+            $results.SqlInstance | Should -Be $server1.DomainInstanceName, $server2.DomainInstanceName
+            Should -Invoke Out-GridView -ModuleName dbatools -Times 1 -Exactly -ParameterFilter { $InputObject.QueryName -eq "Version Info" }
+        }
+
+        It "asks with -UseSelectionHelper when the session has a variable named first" {
+            Mock Out-GridView -ModuleName dbatools -MockWith { $InputObject | Where-Object QueryName -eq "Version Info" }
+            $previousFirst = Get-Variable -Name first -Scope Global -ErrorAction SilentlyContinue
+            try {
+                $global:first = $false
+                $results = @(Invoke-DbaDiagnosticQuery -SqlInstance $server1 -UseSelectionHelper @splatQueryList)
+            } finally {
+                if ($previousFirst) {
+                    $global:first = $previousFirst.Value
+                } else {
+                    Remove-Variable -Name first -Scope Global
+                }
+            }
+            $results.Name | Should -Be "Version Info"
+            Should -Invoke Out-GridView -ModuleName dbatools -Times 1 -Exactly -ParameterFilter { $InputObject.QueryName -eq "Version Info" }
+        }
     }
 }
