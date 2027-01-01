@@ -186,35 +186,63 @@ Describe $CommandName -Tag IntegrationTests {
             $warnVar | Should -Match "already exists"
         }
 
-        It "does not overwrite existing with -ReplaceExisting:`$false" {
-            $splatInstall = @{
-                SqlInstance     = $TestConfig.InstanceMulti1
-                Database        = "tempdb"
-                ReplaceExisting = $true
-            }
-            $null = Install-DbaMaintenanceSolution @splatInstall
-
-            $splatMarker = @{
-                SqlInstance     = $TestConfig.InstanceMulti1
-                Database        = "tempdb"
-                Query           = "ALTER PROCEDURE dbo.CommandExecute AS SELECT 'dbatoolsci_marker' AS marker"
-                EnableException = $true
-            }
-            $null = Invoke-DbaQuery @splatMarker
-
-            $splatInstall.ReplaceExisting = $false
-            $results = Install-DbaMaintenanceSolution @splatInstall -WarningAction SilentlyContinue
-            $WarnVar | Should -Match "already exists"
-            $results | Should -BeNullOrEmpty
-
-            $splatMarker.Query = "SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.CommandExecute')) AS Definition"
-            (Invoke-DbaQuery @splatMarker).Definition | Should -Match "dbatoolsci_marker"
-        }
-
         It "Continues the installation on other servers" {
             $results = Install-DbaMaintenanceSolution -SqlInstance $TestConfig.InstanceMulti1, $TestConfig.InstanceMulti2 -Database tempdb -WarningAction SilentlyContinue
             $sproc = Get-DbaModule -SqlInstance $TestConfig.InstanceMulti2 -Database tempdb | Where-Object { $_.Name -eq "CommandExecute" }
             $sproc | Should -Not -BeNullOrEmpty
+        }
+    }
+
+    Context "Does not take -ReplaceExisting:`$false for -ReplaceExisting" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $splatReplace = @{
+                SqlInstance     = $TestConfig.InstanceMulti1
+                Database        = "tempdb"
+                ReplaceExisting = $true
+            }
+            $null = Install-DbaMaintenanceSolution @splatReplace
+
+            # A changed procedure shows whether the command installed its own version over it.
+            $splatMarker = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Database    = "tempdb"
+                Query       = "ALTER PROCEDURE dbo.CommandExecute AS SELECT 'dbatoolsci_marker' AS marker"
+            }
+            $null = Invoke-DbaQuery @splatMarker
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatReplace.ReplaceExisting = $false
+            $replaceResult = Install-DbaMaintenanceSolution @splatReplace -WarningAction SilentlyContinue
+            $replaceWarning = $WarnVar
+
+            $splatMarker.Query = "SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.CommandExecute')) AS Definition"
+            $replaceDefinition = (Invoke-DbaQuery @splatMarker).Definition
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $splatDrop = @{
+                SqlInstance = $TestConfig.InstanceMulti1
+                Database    = "tempdb"
+                Query       = "DROP PROCEDURE IF EXISTS dbo.CommandExecute, dbo.DatabaseBackup, dbo.DatabaseIntegrityCheck, dbo.IndexOptimize"
+            }
+            $null = Invoke-DbaQuery @splatDrop
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Warns that the solution already exists" {
+            $replaceWarning | Should -Match "already exists"
+            $replaceResult | Should -BeNullOrEmpty
+        }
+
+        It "Leaves the existing procedure as it is" {
+            # Not with -Match, which prints the whole procedure on a failure.
+            $replaceDefinition -like "*dbatoolsci_marker*" | Should -BeTrue
         }
     }
 

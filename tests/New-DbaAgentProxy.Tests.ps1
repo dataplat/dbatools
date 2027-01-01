@@ -59,7 +59,7 @@ Describe $CommandName -Tag IntegrationTests {
                 Identity    = $identity
                 Password    = $password
             }
-            $null = New-DbaCredential @splatCredential
+            $credential = New-DbaCredential @splatCredential
 
             # if replication is installed then these can be tested also: Distribution, LogReader, Merge, QueueReader, Snapshot
             $isReplicationInstalled = $InstanceSingle.Databases["master"].Query("DECLARE @installed int;BEGIN TRY EXEC @installed = sys.sp_MS_replication_installed; END TRY BEGIN CATCH SET @installed = 0; END CATCH SELECT @installed AS IsReplicationInstalled;").IsReplicationInstalled
@@ -102,12 +102,13 @@ Describe $CommandName -Tag IntegrationTests {
                 ArgumentList = $userName
             }
             Invoke-Command2 @splatInvoke
-            if ($credential) { $credential.Drop() }
             if ($sqlLogin) { $sqlLogin.Drop() }
             if ($agentProxyAllSubsystems) { $agentProxyAllSubsystems.Drop() }
             if ($agentProxySSISDisabled) { $agentProxySSISDisabled.Drop() }
             if ($agentProxyLoginRole) { $agentProxyLoginRole.Drop() }
             if ($agentProxyNotDisabled) { $agentProxyNotDisabled.Drop() }
+            # After the proxies, because they use it.
+            if ($credential) { $credential.Drop() }
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
