@@ -512,7 +512,7 @@ function Expand-DbaDbLogFile {
                                 }
 
                                 try {
-                                    $sql = "SELECT last_log_backup_lsn FROM sys.database_recovery_status WHERE database_id = DB_ID('$dbName')"
+                                    $sql = "SELECT last_log_backup_lsn FROM sys.database_recovery_status WHERE database_id = $($db.ID)"
                                     $sqlResult = $server.ConnectionContext.ExecuteWithResults($sql);
 
                                     if ($sqlResult.Tables[0].Rows[0]["last_log_backup_lsn"] -is [System.DBNull]) {

@@ -215,4 +215,44 @@ Describe $CommandName -Tag IntegrationTests {
             $openIds | Should -BeNullOrEmpty
         }
     }
+
+    Context "When the database name contains special characters and the log is shrunk first" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $specialName = "dbatoolsci_it's]expand_$(Get-Random)"
+            $null = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $specialName -RecoveryModel Full
+            $backupPath = Join-Path -Path $TestConfig.Temp -ChildPath "dbatoolsci_expand_$(Get-Random)"
+            $null = New-Item -Path $backupPath -ItemType Directory
+            $null = Backup-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $specialName -FilePath "$backupPath\full.bak" -Type Full
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $specialName
+            Remove-Item -Path $backupPath -Recurse -ErrorAction SilentlyContinue
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Backs up the log and grows the file" {
+            $splatShrinkAndGrow = @{
+                SqlInstance                = $TestConfig.InstanceSingle
+                Database                   = $specialName
+                TargetLogSize              = 200
+                ShrinkLogFile              = $true
+                ShrinkSize                 = 1
+                BackupDirectory            = $backupPath
+                ExcludeDiskSpaceValidation = $true
+            }
+            $results = Expand-DbaDbLogFile @splatShrinkAndGrow
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Database | Should -Be $specialName
+            Get-ChildItem -Path $backupPath -Filter "*.trn" | Should -Not -BeNullOrEmpty
+            (Get-DbaDbFile -SqlInstance $TestConfig.InstanceSingle -Database $specialName | Where-Object TypeDescription -eq "LOG").Size.Megabyte | Should -Be 200
+        }
+    }
 }
