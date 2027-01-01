@@ -89,8 +89,10 @@ function New-DbaLogin {
         Use with Microsoft Entra user principal names or service principal names supported by the target platform.
 
     .PARAMETER Force
-        Removes any existing login with the same name before creating the new one. If the new login cannot be created, the existing one is kept.
-        Allows overwriting existing logins without manual cleanup; use carefully to avoid unintended access loss.
+        Removes an existing login with the same name before creating the new login. Without this parameter, an existing login is left alone and a warning is written.
+        If creation fails after the existing login has been removed, the original login is lost. The command does not automatically restore it.
+        Dropping a login also removes its server-level permissions and server role memberships. Database users may become orphaned if the replacement login has a different SID.
+        Use this parameter only when you accept these consequences.
 
     .PARAMETER WhatIf
         Shows what would happen if the command were to run. No actions are actually performed
@@ -421,12 +423,17 @@ function New-DbaLogin {
                     Stop-Function -Message "Azure SQL Database does not accept a hashed password. Use -SecurePassword to create login $loginName on $instance." -Target $loginName -Continue
                 }
 
-                $dropExistingLogin = $false
+                $existingLoginDropped = $false
                 #verify if login exists on the server
                 if (($existingLogin = $server.Logins[$loginName])) {
                     if ($force) {
                         if ($Pscmdlet.ShouldProcess($existingLogin, "Dropping existing login $loginName on $instance because -Force was used")) {
-                            $dropExistingLogin = $true
+                            try {
+                                $existingLogin.Drop()
+                                $existingLoginDropped = $true
+                            } catch {
+                                Stop-Function -Message "Could not remove existing login $loginName on $instance, skipping." -Target $loginName -ErrorRecord $_ -Continue
+                            }
                         }
                     } else {
                         Stop-Function -Message "Login $loginName already exists on $instance and -Force was not specified" -Target $loginName -Continue
@@ -435,29 +442,7 @@ function New-DbaLogin {
 
 
                 if ($Pscmdlet.ShouldProcess($SqlInstance, "Creating login $loginName on $instance")) {
-                    $replaceOpen = $false
-                    $ownsTransaction = $false
                     try {
-                        if ($dropExistingLogin) {
-                            # One transaction for the drop and the create, so the existing login is still there when the
-                            # new one cannot be created.
-                            # The connection can come from the caller with a transaction of its own. A rollback would take
-                            # back the work of the caller as well, so inside that transaction the statements are only taken
-                            # back to a savepoint.
-                            $ownsTransaction = $server.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT") -eq 0
-                            if ($ownsTransaction) {
-                                $server.ConnectionContext.BeginTransaction()
-                            } else {
-                                $null = $server.ConnectionContext.ExecuteNonQuery("SAVE TRANSACTION dbatools_NewDbaLogin")
-                            }
-                            $replaceOpen = $true
-                            try {
-                                $existingLogin.Drop()
-                            } catch {
-                                Stop-Function -Message "Could not remove existing login $loginName on $instance, skipping." -Target $loginName -ErrorRecord $_ -Continue
-                            }
-                        }
-
                         $quotedLoginName = "[" + $loginName.Replace("]", "]]") + "]"
                         $quotedDefaultDatabase = "[" + "$currentDefaultDatabase".Replace("]", "]]") + "]"
                         $quotedLanguage = "[" + "$currentLanguage".Replace("]", "]]") + "]"
@@ -537,6 +522,10 @@ function New-DbaLogin {
 
                         Write-Message -Level Verbose -Message "Adding as login type $loginType"
 
+                        $failedMessage = "Failed to add $loginName to $instance."
+                        if ($existingLoginDropped) {
+                            $failedMessage = "The existing login $loginName on $instance was removed, but the replacement could not be created."
+                        }
                         $credentialFailed = $false
                         # Attempt to add login using SMO, then T-SQL
                         try {
@@ -555,7 +544,7 @@ function New-DbaLogin {
                                 } catch {
                                     $credentialFailed = $true
                                     $newLogin.Drop()
-                                    Stop-Function -Message "Failed to add $loginName to $instance." -Category InvalidOperation -ErrorRecord $_ -Target $instance -Continue
+                                    Stop-Function -Message $failedMessage -Category InvalidOperation -ErrorRecord $_ -Target $instance -Continue
                                 }
                             }
                             Write-Message -Level Verbose -Message "Successfully added $loginName to $instance."
@@ -585,7 +574,7 @@ function New-DbaLogin {
                                 Write-Message -Level Verbose -Message "Successfully added $loginName to $instance."
                                 $usedTsql = $true
                             } catch {
-                                Stop-Function -Message "Failed to add $loginName to $instance." -Category InvalidOperation -ErrorRecord $_ -Target $instance -Continue
+                                Stop-Function -Message $failedMessage -Category InvalidOperation -ErrorRecord $_ -Target $instance -Continue
                             }
                         }
 
@@ -648,14 +637,6 @@ function New-DbaLogin {
                             }
                         }
 
-                        # Only now, so a login that could not be disabled or denied does not take the place of the existing one.
-                        if ($replaceOpen) {
-                            if ($ownsTransaction) {
-                                $server.ConnectionContext.CommitTransaction()
-                            }
-                            $replaceOpen = $false
-                        }
-
                         #Display results
                         # If we ever used T-SQL, the smo is some times not up to date and should be refreshed
                         if ($usedTsql) {
@@ -682,23 +663,6 @@ function New-DbaLogin {
 
                     } catch {
                         Stop-Function -Message "Failed to create login $loginName on $instance." -Target $credential -InnerErrorRecord $_ -Continue
-                    } finally {
-                        # Also reached when the pipeline is stopped.
-                        if ($replaceOpen) {
-                            try {
-                                if ($ownsTransaction) {
-                                    $server.ConnectionContext.RollBackTransaction()
-                                } elseif ($server.ConnectionContext.ExecuteScalar("SELECT XACT_STATE()") -eq 1) {
-                                    # Back to the savepoint only. A transaction of the caller that can no longer commit can
-                                    # only be rolled back as a whole, and that is up to the caller.
-                                    $null = $server.ConnectionContext.ExecuteNonQuery("ROLLBACK TRANSACTION dbatools_NewDbaLogin")
-                                }
-                                $server.Logins.Refresh()
-                                Write-Message -Level Verbose -Message "The existing login $loginName on $instance was kept."
-                            } catch {
-                                Write-Message -Level Warning -Message "Could not roll back the transaction on $instance, check login $loginName | $PSItem"
-                            }
-                        }
                     }
                 }
             }

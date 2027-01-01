@@ -497,21 +497,21 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
-    Context "When -Force cannot create the new login" {
+    Context "Replacing an existing login with -Force" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
-            $keptName = "dbatoolsci_kept$(Get-Random)"
-            $keptCallerName = "dbatoolsci_caller$(Get-Random)"
-            $null = New-DbaLogin -SqlInstance $server1 -Login $keptName -SecurePassword $securePassword
-            $keptSid = & $getSid $keptName
-            $keptServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceMulti1 -NonPooledConnection
+            $forceName = "dbatoolsci_force$(Get-Random)"
+            $forceCredential = "dbatoolsci_forcecred$(Get-Random)"
+            $null = $server1.Query("CREATE CREDENTIAL [$forceCredential] WITH IDENTITY = 'dbatoolsci'")
+            $null = New-DbaLogin -SqlInstance $server1 -Login $forceName -SecurePassword $securePassword
+            $forceSid = & $getSid $forceName
 
-            $splatKept = @{
-                SqlInstance     = $keptServer
-                Login           = $keptName
+            $splatForce = @{
+                SqlInstance     = $server1
+                Login           = $forceName
                 SecurePassword  = $securePassword
-                DefaultDatabase = "dbatoolsci_missing$(Get-Random)"
+                DefaultDatabase = "tempdb"
                 Force           = $true
                 WarningAction   = "SilentlyContinue"
             }
@@ -522,58 +522,71 @@ Describe $CommandName -Tag IntegrationTests {
         AfterAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
-            $null = $keptServer | Disconnect-DbaInstance
-            foreach ($name in $keptName, $keptCallerName) {
-                & $removeLogin $server1 $name
-            }
+            & $removeLogin $server1 $forceName
+            $null = $server1.Query("DROP CREDENTIAL [$forceCredential]")
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
 
-        It "Keeps the existing login" {
-            $result = New-DbaLogin @splatKept
+        It "Leaves the existing login alone without -Force" {
+            $splatNoForce = $splatForce.Clone()
+            $splatNoForce.Remove("Force")
+            $result = New-DbaLogin @splatNoForce
             $result | Should -BeNullOrEmpty
-            $WarnVar | Should -BeLike "*does not exist*"
-            $keptServer.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT") | Should -Be 0
-            & $getSid $keptName | Should -Be $keptSid
+            $WarnVar | Should -BeLike "*Login $forceName already exists*"
+            & $getSid $forceName | Should -Be $forceSid
         }
 
-        It "Keeps the existing login with -EnableException" {
-            { New-DbaLogin @splatKept -EnableException } | Should -Throw
-            $keptServer.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT") | Should -Be 0
-            & $getSid $keptName | Should -Be $keptSid
-        }
-
-        It "Keeps the transaction of the caller and the work in it" {
-            $keptServer.ConnectionContext.BeginTransaction()
-            $null = $keptServer.Query("CREATE LOGIN [$keptCallerName] WITH PASSWORD = 'Str0ng!Passw0rd', CHECK_POLICY = OFF")
-            $null = New-DbaLogin @splatKept
-            $tranCount = $keptServer.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT")
-            $keptServer.ConnectionContext.CommitTransaction()
-
-            $tranCount | Should -Be 1
-            & $getSid $keptName | Should -Be $keptSid
-            & $getSid $keptCallerName | Should -Not -BeNullOrEmpty
-        }
-
-        It "Replaces the login when nothing fails" {
-            $splatKept.DefaultDatabase = "tempdb"
-            $splatKept.Disabled = $true
-            $splatKept.DenyWindowsLogin = $true
-            $splatKept.PasswordMustChange = $true
-            $result = New-DbaLogin @splatKept
+        It "Changes nothing with -WhatIf" {
+            $result = New-DbaLogin @splatForce -WhatIf
+            $result | Should -BeNullOrEmpty
             $WarnVar | Should -BeNullOrEmpty
-            $keptServer.ConnectionContext.ExecuteScalar("SELECT @@TRANCOUNT") | Should -Be 0
+            & $getSid $forceName | Should -Be $forceSid
+        }
+
+        It "Leaves the existing login alone when the sid is not valid" {
+            $result = New-DbaLogin @splatForce -Sid "0xNOTASID"
+            $result | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*Sid has invalid character*"
+            & $getSid $forceName | Should -Be $forceSid
+        }
+
+        It "Gives the reason when the existing login cannot be dropped" {
+            # A login with a credential cannot be dropped.
+            $null = $server1.Query("ALTER LOGIN [$forceName] ADD CREDENTIAL [$forceCredential]")
+            try {
+                $result = New-DbaLogin @splatForce
+                $result | Should -BeNullOrEmpty
+                $WarnVar | Should -BeLike "*Could not remove existing login $forceName*credential*"
+                & $getSid $forceName | Should -Be $forceSid
+            } finally {
+                $null = $server1.Query("ALTER LOGIN [$forceName] DROP CREDENTIAL [$forceCredential]")
+            }
+        }
+
+        It "Replaces the login with the requested properties" {
+            $result = New-DbaLogin @splatForce -Disabled -DenyWindowsLogin -PasswordMustChange
+            $WarnVar | Should -BeNullOrEmpty
+            $result.Name | Should -Be $forceName
             $result.DefaultDatabase | Should -Be "tempdb"
             $result.IsDisabled | Should -BeTrue
             $result.DenyWindowsLogin | Should -BeTrue
             $result.MustChangePassword | Should -BeTrue
-            $newSid = & $getSid $keptName
+            $newSid = & $getSid $forceName
             $newSid | Should -Not -BeNullOrEmpty
-            $newSid | Should -Not -Be $keptSid
+            $newSid | Should -Not -Be $forceSid
+        }
+
+        It "Gives the reason when the new login cannot be created, and says whether the existing one was removed" {
+            $splatForce.DefaultDatabase = "dbatoolsci_missing$(Get-Random)"
+            $result = New-DbaLogin @splatForce
+            $result | Should -BeNullOrEmpty
+            $WarnVar | Should -BeLike "*$($splatForce.DefaultDatabase)*does not exist*"
+            # The command does not promise that the existing login is lost, only that the message is true.
+            $isRemoved = $null -eq (& $getSid $forceName)
+            "$WarnVar" -like "*The existing login $forceName * was removed, but the replacement could not be created*" | Should -Be $isRemoved
         }
     }
-
     Context "When the credential does not exist" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
@@ -725,31 +738,6 @@ Describe $CommandName -Tag IntegrationTests {
                 $WarnVar | Should -BeLike "*does not accept a hashed password*"
             } finally {
                 $null = $azureMaster.Query("IF EXISTS (SELECT 1 FROM sys.sql_logins WHERE name = '$keptLogin') DROP LOGIN [$keptLogin]")
-            }
-        }
-
-        It "keeps an existing login when -Force cannot create the new one" -Skip:(-not $hasAzureSqlDb) {
-            $failedLogin = "dbatoolsci_failed$(Get-Random)"
-            $null = $azureMaster.Query("CREATE LOGIN [$failedLogin] WITH PASSWORD = 'Str0ng!Passw0rd'")
-            $azureMaster.Logins.Refresh()
-            try {
-                $sidQuery = "SELECT CONVERT(varchar(200), sid, 1) AS sid FROM sys.sql_logins WHERE name = '$failedLogin'"
-                $failedSid = $azureMaster.Query($sidQuery).sid
-                $splatWeak = @{
-                    SqlInstance    = $azureMaster
-                    Login          = $failedLogin
-                    SecurePassword = ConvertTo-SecureString -String "a" -AsPlainText -Force
-                    Force          = $true
-                    WarningAction  = "SilentlyContinue"
-                }
-                $result = New-DbaLogin @splatWeak
-
-                $result | Should -BeNullOrEmpty
-                $WarnVar | Should -BeLike "*Failed to add $failedLogin*"
-                $failedSid | Should -Not -BeNullOrEmpty
-                $azureMaster.Query($sidQuery).sid | Should -Be $failedSid
-            } finally {
-                $null = $azureMaster.Query("IF EXISTS (SELECT 1 FROM sys.sql_logins WHERE name = '$failedLogin') DROP LOGIN [$failedLogin]")
             }
         }
 
