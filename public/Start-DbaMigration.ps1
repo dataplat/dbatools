@@ -555,7 +555,18 @@ function Start-DbaMigration {
                     }
                 }
 
+                # Read before the copy, because a detached database is no longer on the source afterwards
+                # Ordinal, because Orders and orders are two databases on a case sensitive instance
+                $trustworthyOwners = New-Object -TypeName System.Collections.Hashtable -ArgumentList ([System.StringComparer]::Ordinal)
+                foreach ($sourceDb in ($sourceServer.Databases | Where-Object { -not $PSItem.IsSystemObject -and $PSItem.Trustworthy })) {
+                    $trustworthyOwners[$sourceDb.Name] = Get-DatabaseOwnerInfo -Server $sourceServer -Database $sourceDb.Name
+                }
+                $trustworthyCopies = @()
+
                 Copy-DbaDatabase @CopyDatabaseSplat | ForEach-Object {
+                    if ($PSItem.Status -eq "Successful" -and $trustworthyOwners.ContainsKey($PSItem.Name)) {
+                        $trustworthyCopies += $PSItem
+                    }
                     $PSItem
                 }
             }
@@ -572,6 +583,25 @@ function Start-DbaMigration {
                 Write-Message -Level Verbose -Message "Updating database owners to match newly migrated logins"
                 foreach ($dest in $Destination) {
                     $null = Update-SqlDbOwner -Source $sourceserver -Destination $dest -DestinationSqlCredential $DestinationSqlCredential
+                }
+
+                # Copy-DbaDatabase leaves TRUSTWORTHY off for a database whose owner had no login on the destination yet
+                foreach ($dest in $Destination) {
+                    if ($trustworthyCopies.Count -eq 0) { break }
+                    $destServer = Connect-DbaInstance -SqlInstance $dest -SqlCredential $DestinationSqlCredential
+                    foreach ($copy in ($trustworthyCopies | Where-Object DestinationServer -eq $destServer.Name)) {
+                        $destDbName = $copy.DestinationDatabase
+                        if ((Get-DatabaseOwnerInfo -Server $destServer -Database $destDbName).Trustworthy) { continue }
+                        if (-not (Test-DatabaseOwnerKept -Server $destServer -Database $destDbName -OwnerInfo $trustworthyOwners[$copy.Name])) { continue }
+                        if ($PSCmdlet.ShouldProcess($destServer.Name, "Setting TRUSTWORTHY for $destDbName, which has its owner back")) {
+                            try {
+                                $null = $destServer.Query("ALTER DATABASE [$($destDbName.Replace("]", "]]"))] SET TRUSTWORTHY ON")
+                                Write-Message -Level Verbose -Message "$destDbName on $dest has its owner back, TRUSTWORTHY is on again."
+                            } catch {
+                                Stop-Function -Message "Failed to set TRUSTWORTHY for $destDbName on $dest" -ErrorRecord $_ -Target $destDbName -Continue
+                            }
+                        }
+                    }
                 }
             }
 
