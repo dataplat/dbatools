@@ -269,6 +269,169 @@ Describe $CommandName -Tag UnitTests {
                 @{ ColumnName = "Ipv4Osoite"; NotExpected = "Address" }
             )
 
+            # Spellings that only the short forms of a rule find
+            $shortKnownNameCases = @(
+                @{ ColumnName = "First_Nm"; Expected = "First name" }
+                @{ ColumnName = "FrstNme"; Expected = "First name" }
+                @{ ColumnName = "f_name"; Expected = "First name" }
+                @{ ColumnName = "Cust_F_Name"; Expected = "First name" }
+                @{ ColumnName = "MidName"; Expected = "Middle name" }
+                @{ ColumnName = "CustomerMidName"; Expected = "Middle name" }
+                @{ ColumnName = "Middle_Nm"; Expected = "Middle name" }
+                @{ ColumnName = "M_Name"; Expected = "Middle name" }
+                @{ ColumnName = "BirthDate"; Expected = "Date" }
+                @{ ColumnName = "birth_date"; Expected = "Date" }
+                @{ ColumnName = "CustomerBirthDate"; Expected = "Date" }
+                @{ ColumnName = "BirthDt"; Expected = "Date" }
+                @{ ColumnName = "Birthday"; Expected = "Date" }
+                @{ ColumnName = "DayOfBirth"; Expected = "Date" }
+                @{ ColumnName = "DtOfB"; Expected = "Date" }
+                @{ ColumnName = "B_Date"; Expected = "Date" }
+                @{ ColumnName = "BDay"; Expected = "Date" }
+                @{ ColumnName = "CustBDate"; Expected = "Date" }
+                @{ ColumnName = "Street"; Expected = "Address" }
+                @{ ColumnName = "StreetNo"; Expected = "Address" }
+                @{ ColumnName = "Str_Addr"; Expected = "Address" }
+                @{ ColumnName = "HomeStrAddr"; Expected = "Address" }
+                @{ ColumnName = "Contact_Number"; Expected = "Phone" }
+                @{ ColumnName = "ContactNo"; Expected = "Phone" }
+                @{ ColumnName = "CntctNbr"; Expected = "Phone" }
+                @{ ColumnName = "TelNo"; Expected = "Phone" }
+                @{ ColumnName = "HomeTelNo"; Expected = "Phone" }
+                @{ ColumnName = "TelNoHome"; Expected = "Phone" }
+                @{ ColumnName = "Web_Address"; Expected = "Website" }
+                @{ ColumnName = "WebAddr"; Expected = "Website" }
+                @{ ColumnName = "Post_Code"; Expected = "Zipcode" }
+                @{ ColumnName = "HomePostCd"; Expected = "Zipcode" }
+                @{ ColumnName = "AccountNumber"; Expected = "Bank Account" }
+                @{ ColumnName = "Account_No"; Expected = "Bank Account" }
+                @{ ColumnName = "AccntNum"; Expected = "Bank Account" }
+                @{ ColumnName = "Acct_Nbr"; Expected = "Bank Account" }
+                # The letters of ID inside of another word are no ID
+                @{ ColumnName = "AcctNoPaidTo"; Expected = "Bank Account" }
+                @{ ColumnName = "AcctNo_Individual"; Expected = "Bank Account" }
+                @{ ColumnName = "acctnopaid"; Expected = "Bank Account" }
+                @{ ColumnName = "ACCTNOVALID"; Expected = "Bank Account" }
+                @{ ColumnName = "BirthDateValid"; Expected = "Date" }
+                @{ ColumnName = "StreetPaidTo"; Expected = "Address" }
+                @{ ColumnName = "ContactNo_Individual"; Expected = "Phone" }
+                @{ ColumnName = "WebAddressIsValid"; Expected = "Website" }
+                @{ ColumnName = "AcctNo_Plaid"; Expected = "Bank Account" }
+                @{ ColumnName = "AcctNoPlaid"; Expected = "Bank Account" }
+                @{ ColumnName = "AcctNo_Plaid_US"; Expected = "Bank Account" }
+                @{ ColumnName = "acctno_plaid"; Expected = "Bank Account" }
+                @{ ColumnName = "acctnoplaid"; Expected = "Bank Account" }
+                @{ ColumnName = "AcctNoHybrid"; Expected = "Bank Account" }
+            )
+
+            # IP is a word of its own in these names, or follows or precedes a word of a network in a name without capitals
+            $ipKnownNameCases = @(
+                "IP", "ip", "IPs", "IP1", "ClientIP", "client_ip", "LastLoginIP", "DescriptionIp", "IPNumber", "IPRange", "VPNIPRange",
+                "clientip", "CLIENTIP", "srcip", "hostip", "remoteip", "iprange", "ipfrom", "ip_subnet_mask",
+                "IPAddress", "ipaddress", "IP_Address", "IpAddr", "RemoteIPAddress", "srcipaddr",
+                "IPv4", "ServerIPv6", "start_ipv6_address", "ip_v4", "IPAdresse", "ipadresse", "AdresseIP", "adresse_ip", "adresseip", "AdresIP", "adres_ip", "adresip", "DireccionIP", "direccionip"
+            )
+
+            # The letters of ip are a part of another word here
+            $notIpKnownNameCases = @(
+                "Zipcode", "ZIP", "ZIPCode", "TaxZIP", "Description", "event_description", "Recipient", "RecipientName",
+                "ShipDate", "SHIPDATE", "ship_via", "ShipName", "ShipAddress", "SHIPADDRESS", "ShipAdresse", "is_ms_shipped",
+                "Membership", "Relationship", "Tip", "TripId", "Equipment", "Script", "Principal", "principal_id", "Receipt", "iPhone", "ipad_id"
+            )
+
+            # These hold personal data, but were only found as IP addresses or behind that rule
+            $formerIpKnownNameCases = @(
+                @{ ColumnName = "ShipAddress"; Expected = "Address" }
+                @{ ColumnName = "ship_address"; Expected = "Address" }
+                @{ ColumnName = "ShippingAddress"; Expected = "Address" }
+                @{ ColumnName = "ShipToAddress"; Expected = "Address" }
+                @{ ColumnName = "RecipientAddress"; Expected = "Address" }
+                @{ ColumnName = "ShipAdresse"; Expected = "Address" }
+                @{ ColumnName = "Lieferadresse"; Expected = "Address" }
+                @{ ColumnName = "Zipcode"; Expected = "Zipcode" }
+                @{ ColumnName = "ShipPostalCode"; Expected = "Zipcode" }
+                @{ ColumnName = "RecipientPhone"; Expected = "Phone" }
+            )
+
+            # An address of a person or a company has a word in front that tells whose or which address it is
+            $addressKnownNameCases = @(
+                "HomeAddress", "homeaddress", "HOME_ADDRESS", "HomeAddr", "HomeAddressLine1", "BillingAddress", "billing_address_2", "BillToAddress",
+                "BillAddr", "DeliveryAddress", "InvoiceAddress", "CustomerAddress", "customerhomeaddress", "CustAddr", "EmployeeAddress", "emp_address",
+                "WorkAddress", "OfficeAddress", "PostalAddress", "PrimaryAddress", "CurrentAddress", "PatientAddress", "ContactAddress",
+                "SupplierAddress", "VendorAddress", "HomeAddressValid", "Address", "AddressLine1"
+            )
+
+            # The address of a computer, of memory or of a mailbox, and the ID or the type of an address
+            $notAddressKnownNameCases = @(
+                "net_address", "client_net_address", "network_address", "NetworkAddress", "DomainAddress", "MacAddress", "host_address",
+                "memory_address", "worker_address", "parent_task_address", "lock_owner_address", "total_virtual_address_space_kb", "TempAddress", "restoreaddress",
+                "EmailAddress", "HomeEmailAddress", "WebAddress", "CustomerIPAddress", "HomeAddressId", "BillingAddressType", "customer_address_id"
+            )
+
+            # The short forms start and end with a word: an underscore, a digit or a capital after a small letter. These
+            # names have one inside of another word, or are the ID or the type of what the rule looks for.
+            $notShortKnownNameCases = @(
+                @{ ColumnName = "Staff_Name"; NotExpected = "First name" }
+                @{ ColumnName = "Pdf_Name"; NotExpected = "First name" }
+                @{ ColumnName = "Item_Name"; NotExpected = "Middle name" }
+                @{ ColumnName = "program_name"; NotExpected = "Middle name" }
+                @{ ColumnName = "is_system_named"; NotExpected = "Middle name" }
+                @{ ColumnName = "Pyramid_Name"; NotExpected = "Middle name" }
+                @{ ColumnName = "JobDate"; NotExpected = "Date" }
+                @{ ColumnName = "Web_Date"; NotExpected = "Date" }
+                @{ ColumnName = "SubDate"; NotExpected = "Date" }
+                @{ ColumnName = "BlobData"; NotExpected = "Date" }
+                @{ ColumnName = "tempdb_data_space_kb"; NotExpected = "Date" }
+                @{ ColumnName = "freq_subday_type"; NotExpected = "Date" }
+                @{ ColumnName = "B_Data"; NotExpected = "Date" }
+                @{ ColumnName = "BirthDataType"; NotExpected = "Date" }
+                @{ ColumnName = "StreetId"; NotExpected = "Address" }
+                @{ ColumnName = "StreetType"; NotExpected = "Address" }
+                @{ ColumnName = "Registraddr"; NotExpected = "Address" }
+                @{ ColumnName = "ContactNotes"; NotExpected = "Phone" }
+                @{ ColumnName = "CONTACTNOTES"; NotExpected = "Phone" }
+                @{ ColumnName = "ContactNode"; NotExpected = "Phone" }
+                @{ ColumnName = "HotelNo"; NotExpected = "Phone" }
+                @{ ColumnName = "TelNoId"; NotExpected = "Phone" }
+                @{ ColumnName = "Post_Content"; NotExpected = "Zipcode" }
+                @{ ColumnName = "PostDate"; NotExpected = "Zipcode" }
+                @{ ColumnName = "date_posted"; NotExpected = "Zipcode" }
+                @{ ColumnName = "postcommand"; NotExpected = "Zipcode" }
+                @{ ColumnName = "Compost_Code"; NotExpected = "Zipcode" }
+                @{ ColumnName = "Post_Code_Id"; NotExpected = "Zipcode" }
+                @{ ColumnName = "AccountName"; NotExpected = "Bank Account" }
+                @{ ColumnName = "ServiceAccount"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AccountId"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AccountNotes"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AccountNumberId"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AcctType"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AcctId"; NotExpected = "Bank Account" }
+                @{ ColumnName = "acctid"; NotExpected = "Bank Account" }
+                @{ ColumnName = "ACCTID"; NotExpected = "Bank Account" }
+                @{ ColumnName = "Acct_ID"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AcctIds"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AcctIDValue"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AcctIdentifier"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AcctNo_Type_Code"; NotExpected = "Bank Account" }
+                @{ ColumnName = "acctcampaignid"; NotExpected = "Bank Account" }
+                @{ ColumnName = "BirthDateId"; NotExpected = "Date" }
+                @{ ColumnName = "WebAddressType"; NotExpected = "Website" }
+                @{ ColumnName = "STREETTYPECODE"; NotExpected = "Address" }
+                @{ ColumnName = "StreetIDFK"; NotExpected = "Address" }
+                @{ ColumnName = "streetnameid2"; NotExpected = "Address" }
+                @{ ColumnName = "StreetGUID_1"; NotExpected = "Address" }
+                @{ ColumnName = "AccountNumberSEPAType"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AccountNumberSEPAIdentifier"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AccountNumberSEPAId"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AcctNo_CampaignId"; NotExpected = "Bank Account" }
+                @{ ColumnName = "ACCTNO_ID"; NotExpected = "Bank Account" }
+                @{ ColumnName = "AcctNo_Plaid_Id"; NotExpected = "Bank Account" }
+                @{ ColumnName = "StreetNameIDFK"; NotExpected = "Address" }
+                @{ ColumnName = "Street_IDFK"; NotExpected = "Address" }
+                @{ ColumnName = "CustomerCTYGUID"; NotExpected = "City" }
+                @{ ColumnName = "Streetnameid"; NotExpected = "Address" }
+            )
+
             $patternCases = @(
                 @{ CountryCode = "SE"; Name = "National ID"; Value = "121212-1212"; Expected = $true }
                 @{ CountryCode = "SE"; Name = "National ID"; Value = "19121212-1212"; Expected = $true }
@@ -325,6 +488,17 @@ Describe $CommandName -Tag UnitTests {
                 # boundary and has a digit in its third group.
                 @{ CountryCode = "All"; Name = "IBAN Number"; Value = "Windows10 Home Edition"; Expected = $false }
                 @{ CountryCode = "All"; Name = "IBAN Number"; Value = "Room AB12 Main Road"; Expected = $false }
+                @{ CountryCode = "All"; Name = "Address"; Value = "12 Main St Apt 4"; Expected = $true }
+                @{ CountryCode = "All"; Name = "Address"; Value = "12 Main St Suite 5"; Expected = $true }
+                @{ CountryCode = "All"; Name = "Address"; Value = "Ste. 200, Dallas"; Expected = $true }
+                @{ CountryCode = "All"; Name = "Address"; Value = "Suite B"; Expected = $true }
+                @{ CountryCode = "All"; Name = "Address"; Value = "c/o John Doe"; Expected = $true }
+                @{ CountryCode = "All"; Name = "Address"; Value = "Care of J. Doe"; Expected = $true }
+                # A suite needs its number or letter, and the c/o its slash, else ordinary text is an address
+                @{ CountryCode = "All"; Name = "Address"; Value = "a suite of tools"; Expected = $false }
+                @{ CountryCode = "All"; Name = "Address"; Value = "Poste restante"; Expected = $false }
+                @{ CountryCode = "All"; Name = "Address"; Value = "San Francisco CA"; Expected = $false }
+                @{ CountryCode = "All"; Name = "Address"; Value = "take care of the dog"; Expected = $false }
                 @{ CountryCode = "All"; Name = "Website"; Value = "https://example.com/page"; Expected = $true }
             )
         }
@@ -372,12 +546,47 @@ Describe $CommandName -Tag UnitTests {
             $patterns | Where-Object { $PSItem.Name -ne "Website" -and $PSItem.Pattern -match "\[[^\]]*,[^\]]*\]" } | Should -BeNullOrEmpty
         }
 
+        It "has no literal pipe in the known names" {
+            # A \| is the character and no alternative. No column name has it, so the pattern never matches.
+            $knownNames.Pattern | Where-Object { $PSItem -match "\\\|" } | Should -BeNullOrEmpty
+        }
+
         It "uses ISO 3166 country codes" {
             $patterns | Where-Object { $PSItem.CountryCode -cnotmatch "^([A-Z]{2}|All)$" -and $PSItem.CountryCode -ne "UK" } | Should -BeNullOrEmpty
         }
 
         It "finds the Nordic column name <ColumnName> as <Expected>" -ForEach $nordicKnownNameCases {
             Get-KnownNameMatch -ColumnName $ColumnName | Should -Contain $Expected
+        }
+
+        It "finds the short form <ColumnName> as <Expected>" -ForEach $shortKnownNameCases {
+            Get-KnownNameMatch -ColumnName $ColumnName | Should -Contain $Expected
+        }
+
+        It "finds the name <_> as a street address" -ForEach $addressKnownNameCases {
+            Get-KnownNameMatch -ColumnName $PSItem | Should -Contain "Address"
+        }
+
+        It "does not find the name <_> as a street address" -ForEach $notAddressKnownNameCases {
+            Get-KnownNameMatch -ColumnName $PSItem | Should -Not -Contain "Address"
+        }
+
+        It "finds the name <_> as an IP address and not as a street address" -ForEach $ipKnownNameCases {
+            $ipMatches = Get-KnownNameMatch -ColumnName $PSItem
+            $ipMatches | Should -Contain "IPAddress"
+            $ipMatches | Should -Not -Contain "Address"
+        }
+
+        It "does not find the name <_> as an IP address" -ForEach $notIpKnownNameCases {
+            Get-KnownNameMatch -ColumnName $PSItem | Should -Not -Contain "IPAddress"
+        }
+
+        It "finds <ColumnName>, which has the letters of ip, as <Expected>" -ForEach $formerIpKnownNameCases {
+            Get-KnownNameMatch -ColumnName $ColumnName | Should -Be $Expected
+        }
+
+        It "does not find a short form in <ColumnName>, so it is no <NotExpected>" -ForEach $notShortKnownNameCases {
+            Get-KnownNameMatch -ColumnName $ColumnName | Should -Not -Contain $NotExpected
         }
 
         It "does not find <ColumnName> as <NotExpected>" -ForEach $notKnownNameCases {
@@ -768,6 +977,87 @@ INSERT dbo.NationalId (FrValid, FrUnknownMonth, FrInvalidMonth, FiValid, FiInval
         It "Reports only the three valid columns" {
             @($nationalIdResults | Where-Object { $null -eq $PSItem }).Count | Should -Be 0
             $nationalIdResults.Count | Should -Be 3
+        }
+    }
+
+    Context "When scanning names that have the letters of ip" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Created here, after the scan at the top, which reads every table of the database
+            $shippingSql = @"
+CREATE TABLE dbo.Shipping (Id INT IDENTITY(1,1) NOT NULL, ShipDate DATE NOT NULL, ShipVia INT NOT NULL, Description VARCHAR(30) NOT NULL, ShipAddress VARCHAR(60) NOT NULL, HomeAddress VARCHAR(60) NOT NULL, BillingAddress VARCHAR(60) NOT NULL, BillingAddressId INT NOT NULL, Zipcode VARCHAR(10) NOT NULL, ClientIP VARCHAR(45) NOT NULL);
+INSERT dbo.Shipping (ShipDate, ShipVia, Description, ShipAddress, HomeAddress, BillingAddress, BillingAddressId, Zipcode, ClientIP) VALUES ('20200101', 1, 'a', 'b', 'e', 'f', 2, 'c', 'd');
+"@
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $nationalIdDb -Query $shippingSql
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $shippingResults = @(Invoke-DbaDbPiiScan -SqlInstance $TestConfig.InstanceSingle -Database $nationalIdDb -Table Shipping)
+            $shippingWarnings = @($WarnVar)
+        }
+
+        It "Finds the addresses, the zip code and the IP address and nothing else" {
+            $shippingWarnings | Should -BeNullOrEmpty
+            $shippingResults.Count | Should -Be 5
+            ($shippingResults | Where-Object Column -eq "ShipAddress")."PII-Name" | Should -Be "Address"
+            ($shippingResults | Where-Object Column -eq "HomeAddress")."PII-Name" | Should -Be "Address"
+            ($shippingResults | Where-Object Column -eq "BillingAddress")."PII-Name" | Should -Be "Address"
+            ($shippingResults | Where-Object Column -eq "Zipcode")."PII-Name" | Should -Be "Zipcode"
+            ($shippingResults | Where-Object Column -eq "ClientIP")."PII-Name" | Should -Be "IPAddress"
+        }
+    }
+
+    Context "When scanning short forms of column names, a suite and a c/o address" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # Created here, after the scan at the top, which reads every table of the database
+            $shortFormSql = @"
+CREATE TABLE dbo.ShortForm (Id INT IDENTITY(1,1) NOT NULL, BirthDate DATE NOT NULL, Contact_Number VARCHAR(30) NOT NULL, AccountNumber INT NOT NULL, Post_Code VARCHAR(10) NOT NULL, Item_Name VARCHAR(30) NOT NULL, Job_Date DATE NOT NULL, HotelNo INT NOT NULL, AccountId INT NOT NULL, Extra1 VARCHAR(30) NOT NULL, Extra2 VARCHAR(30) NOT NULL, Remark VARCHAR(30) NOT NULL, AccountNumberPaidTo VARCHAR(30) NOT NULL, AccountNumberId INT NOT NULL, AcctNo_Plaid VARCHAR(32) NOT NULL, AcctNo_Plaid_US VARCHAR(32) NOT NULL);
+INSERT dbo.ShortForm (BirthDate, Contact_Number, AccountNumber, Post_Code, Item_Name, Job_Date, HotelNo, AccountId, Extra1, Extra2, Remark, AccountNumberPaidTo, AccountNumberId, AcctNo_Plaid, AcctNo_Plaid_US) VALUES ('19800101', 'a', 1, 'b', 'c', '20200101', 2, 3, 'Suite 5', 'c/o John Doe', 'a suite of tools', 'j', 7, 'l', 'm'), ('19810101', 'd', 4, 'e', 'f', '20210101', 5, 6, 'g', 'h', 'i', 'k', 8, 'n', 'o');
+"@
+            $splatShortFormTable = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $nationalIdDb
+                Query       = $shortFormSql
+            }
+            $null = Invoke-DbaQuery @splatShortFormTable
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $splatShortFormScan = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $nationalIdDb
+                Table       = "ShortForm"
+                CountryCode = "All"
+            }
+            $shortFormResults = @(Invoke-DbaDbPiiScan @splatShortFormScan)
+            $shortFormWarnings = @($WarnVar)
+        }
+
+        It "Does not warn" {
+            $shortFormWarnings | Should -BeNullOrEmpty
+        }
+
+        It "Finds the short forms by their names" {
+            $shortFormNames = $shortFormResults | Where-Object FoundWith -eq "KnownName"
+            ($shortFormNames | Where-Object Column -eq "BirthDate")."PII-Name" | Should -Be "Date"
+            ($shortFormNames | Where-Object Column -eq "Contact_Number")."PII-Name" | Should -Be "Phone"
+            ($shortFormNames | Where-Object Column -eq "AccountNumber")."PII-Name" | Should -Be "Bank Account"
+            ($shortFormNames | Where-Object Column -eq "AccountNumberPaidTo")."PII-Name" | Should -Be "Bank Account"
+            ($shortFormNames | Where-Object Column -eq "AcctNo_Plaid")."PII-Name" | Should -Be "Bank Account"
+            ($shortFormNames | Where-Object Column -eq "AcctNo_Plaid_US")."PII-Name" | Should -Be "Bank Account"
+            ($shortFormNames | Where-Object Column -eq "Post_Code")."PII-Name" | Should -Be "Zipcode"
+        }
+
+        It "Does not report names that only have a short form inside of another word" {
+            $shortFormResults | Where-Object { $PSItem.FoundWith -eq "KnownName" -and $PSItem.Column -in "Item_Name", "Job_Date", "HotelNo", "AccountId", "AccountNumberId" } | Should -BeNullOrEmpty
+        }
+
+        It "Finds a suite and a c/o address by their values and not a suite of tools" {
+            $addressResults = @($shortFormResults | Where-Object { $PSItem.FoundWith -eq "Pattern" -and $PSItem."PII-Name" -eq "Address" })
+            $addressResults.Column | Sort-Object | Should -Be "Extra1", "Extra2"
         }
     }
 

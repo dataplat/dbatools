@@ -70,13 +70,95 @@ Describe $CommandName -Tag UnitTests {
                     @{ ColumnName = "Fodelsedatum"; DataTypeName = "char"; MaximumLength = 8; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
                     @{ ColumnName = "Telefon"; DataTypeName = "varchar"; MaximumLength = 15; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
                     @{ ColumnName = "Postnummer"; DataTypeName = "char"; MaximumLength = 6; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "Fornamn"; DataTypeName = "varchar"; MaximumLength = 10; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "MidName"; DataTypeName = "char"; MaximumLength = 1; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "StreetNo"; DataTypeName = "varchar"; MaximumLength = 5; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "Street"; DataTypeName = "nvarchar"; MaximumLength = 29; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "WebAddr"; DataTypeName = "varchar"; MaximumLength = 23; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
                     # One that is long enough keeps the recommendation, and so does a column of the maximum length
                     @{ ColumnName = "Gender"; DataTypeName = "varchar"; MaximumLength = 6; ExpectedType = "Person"; ExpectedSubType = "Gender" }
                     @{ ColumnName = "Telefon"; DataTypeName = "nvarchar"; MaximumLength = 21; ExpectedType = "Phone"; ExpectedSubType = "PhoneNumber" }
                     @{ ColumnName = "Postnummer"; DataTypeName = "varchar"; MaximumLength = 10; ExpectedType = "Address"; ExpectedSubType = "Zipcode" }
                     @{ ColumnName = "Fodelsedatum"; DataTypeName = "nvarchar"; MaximumLength = -1; ExpectedType = "Person"; ExpectedSubType = "DateOfBirth" }
-                    # No length is known for the values of the other generators, so their recommendation stays
-                    @{ ColumnName = "Fornamn"; DataTypeName = "varchar"; MaximumLength = 5; ExpectedType = "Name"; ExpectedSubType = "FirstName" }
+                    @{ ColumnName = "Fornamn"; DataTypeName = "varchar"; MaximumLength = 11; ExpectedType = "Name"; ExpectedSubType = "FirstName" }
+                    @{ ColumnName = "Street"; DataTypeName = "nvarchar"; MaximumLength = 30; ExpectedType = "Address"; ExpectedSubType = "StreetAddress" }
+                    @{ ColumnName = "WebAddr"; DataTypeName = "varchar"; MaximumLength = 24; ExpectedType = "Internet"; ExpectedSubType = "Url" }
+                    # None of the known names generates a GUID, so the data type decides
+                    @{ ColumnName = "AccountNumber"; DataTypeName = "uniqueidentifier"; MaximumLength = 16; ExpectedType = "Random"; ExpectedSubType = "Guid" }
+                    @{ ColumnName = "BirthDate"; DataTypeName = "uniqueidentifier"; MaximumLength = 16; ExpectedType = "Random"; ExpectedSubType = "Guid" }
+                    # A date column takes a date of birth, but no account number, phone number or address
+                    @{ ColumnName = "AccountNumberValidFrom"; DataTypeName = "date"; MaximumLength = 3; ExpectedType = "Date"; ExpectedSubType = "Past" }
+                    @{ ColumnName = "StreetChanged"; DataTypeName = "datetime"; MaximumLength = 8; ExpectedType = "Date"; ExpectedSubType = "Past" }
+                    @{ ColumnName = "TelNoSince"; DataTypeName = "datetime2"; MaximumLength = 8; ExpectedType = "Date"; ExpectedSubType = "Past" }
+                    @{ ColumnName = "BirthDate"; DataTypeName = "date"; MaximumLength = 3; ExpectedType = "Person"; ExpectedSubType = "DateOfBirth" }
+                    @{ ColumnName = "BirthDate"; DataTypeName = "smalldatetime"; MaximumLength = 4; ExpectedType = "Person"; ExpectedSubType = "DateOfBirth" }
+                    # An account number gets as many digits as the column takes, which are too many for a text column
+                    @{ ColumnName = "AccountNumber"; DataTypeName = "text"; MaximumLength = 16; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "AccountNumber"; DataTypeName = "varchar"; MaximumLength = 5; ExpectedType = "Finance"; ExpectedSubType = "Account" }
+                    @{ ColumnName = "StreetNo"; DataTypeName = "text"; MaximumLength = 16; ExpectedType = "Address"; ExpectedSubType = "StreetAddress" }
+                    # The longest value of every other generator, and a column that is one character shorter
+                    @{ ColumnName = "Efternamn"; DataTypeName = "varchar"; MaximumLength = 12; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "Efternamn"; DataTypeName = "varchar"; MaximumLength = 13; ExpectedType = "Name"; ExpectedSubType = "LastName" }
+                    @{ ColumnName = "NomComplet"; DataTypeName = "varchar"; MaximumLength = 24; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "NomComplet"; DataTypeName = "varchar"; MaximumLength = 25; ExpectedType = "Name"; ExpectedSubType = "FullName" }
+                    @{ ColumnName = "City"; DataTypeName = "nvarchar"; MaximumLength = 23; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "City"; DataTypeName = "nvarchar"; MaximumLength = 24; ExpectedType = "Address"; ExpectedSubType = "City" }
+                    @{ ColumnName = "CompanyName"; DataTypeName = "nvarchar"; MaximumLength = 45; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "CompanyName"; DataTypeName = "nvarchar"; MaximumLength = 46; ExpectedType = "Company"; ExpectedSubType = "CompanyName" }
+                    @{ ColumnName = "EMail"; DataTypeName = "varchar"; MaximumLength = 38; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "EMail"; DataTypeName = "varchar"; MaximumLength = 39; ExpectedType = "Internet"; ExpectedSubType = "Email" }
+                    @{ ColumnName = "Username"; DataTypeName = "varchar"; MaximumLength = 26; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "Username"; DataTypeName = "varchar"; MaximumLength = 27; ExpectedType = "Internet"; ExpectedSubType = "Username" }
+                    @{ ColumnName = "Country"; DataTypeName = "nvarchar"; MaximumLength = 50; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "Country"; DataTypeName = "nvarchar"; MaximumLength = 51; ExpectedType = "Address"; ExpectedSubType = "Country" }
+                    @{ ColumnName = "State"; DataTypeName = "char"; MaximumLength = 2; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "State"; DataTypeName = "varchar"; MaximumLength = 14; ExpectedType = "Address"; ExpectedSubType = "State" }
+                    @{ ColumnName = "County"; DataTypeName = "varchar"; MaximumLength = 14; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "County"; DataTypeName = "varchar"; MaximumLength = 15; ExpectedType = "Address"; ExpectedSubType = "County" }
+                    @{ ColumnName = "Location"; DataTypeName = "varchar"; MaximumLength = 5; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "Location"; DataTypeName = "varchar"; MaximumLength = 9; ExpectedType = "Address"; ExpectedSubType = "Latitude" }
+                    @{ ColumnName = "IPAddress"; DataTypeName = "varchar"; MaximumLength = 14; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "IPAddress"; DataTypeName = "varchar"; MaximumLength = 15; ExpectedType = "Internet"; ExpectedSubType = "Ip" }
+                    @{ ColumnName = "CreditCard"; DataTypeName = "varchar"; MaximumLength = 16; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "CreditCard"; DataTypeName = "varchar"; MaximumLength = 24; ExpectedType = "Finance"; ExpectedSubType = "CreditcardNumber" }
+                    @{ ColumnName = "Cvv"; DataTypeName = "char"; MaximumLength = 3; ExpectedType = "Finance"; ExpectedSubType = "CreditcardCvv" }
+                    # A password and a resume get as many characters as the column takes, which for a text column are more
+                    # than the PowerShell process survives
+                    @{ ColumnName = "Password"; DataTypeName = "text"; MaximumLength = 16; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "Resume"; DataTypeName = "text"; MaximumLength = 16; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "Password"; DataTypeName = "varchar"; MaximumLength = 5; ExpectedType = "Internet"; ExpectedSubType = "Password" }
+                    # Commerce/Categories generates a list, which no text column takes, however long it is
+                    @{ ColumnName = "ProductName"; DataTypeName = "nvarchar"; MaximumLength = 40; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "ProductName"; DataTypeName = "varchar"; MaximumLength = -1; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    @{ ColumnName = "ProductName"; DataTypeName = "ntext"; MaximumLength = 16; ExpectedType = "Random"; ExpectedSubType = "KeepFormat" }
+                    # The letters of ip in another word are no IP address
+                    @{ ColumnName = "Zipcode"; DataTypeName = "varchar"; MaximumLength = 15; ExpectedType = "Address"; ExpectedSubType = "Zipcode" }
+                    @{ ColumnName = "ShipAddress"; DataTypeName = "nvarchar"; MaximumLength = 60; ExpectedType = "Address"; ExpectedSubType = "StreetAddress" }
+                    @{ ColumnName = "HomeAddress"; DataTypeName = "nvarchar"; MaximumLength = 60; ExpectedType = "Address"; ExpectedSubType = "StreetAddress" }
+                    @{ ColumnName = "BillingAddressId"; DataTypeName = "int"; MaximumLength = 4; ExpectedType = "Random"; ExpectedSubType = "Number" }
+                    @{ ColumnName = "Description"; DataTypeName = "nvarchar"; MaximumLength = 60; ExpectedType = "Random"; ExpectedSubType = "String2" }
+                    @{ ColumnName = "IPAdresse"; DataTypeName = "varchar"; MaximumLength = 45; ExpectedType = "Internet"; ExpectedSubType = "Ip" }
+                    # Names that match nothing, so the data type decides. Random/Date is no valid combination.
+                    @{ ColumnName = "Opened"; DataTypeName = "smalldatetime"; MaximumLength = 4; ExpectedType = "Date"; ExpectedSubType = "Past" }
+                    @{ ColumnName = "Opened"; DataTypeName = "time"; MaximumLength = 5; ExpectedType = "Date"; ExpectedSubType = "Past" }
+                )
+
+                # A known name that recommends Random/Int: a whole number only fits a column without decimals
+                $scaleCases = @(
+                    @{ ColumnName = "CPR"; DataTypeName = "numeric"; Precision = 3; Scale = 3; ExpectedSubType = "Decimal" }
+                    @{ ColumnName = "Personnummer"; DataTypeName = "decimal"; Precision = 3; Scale = 2; ExpectedSubType = "Decimal" }
+                    @{ ColumnName = "Personnummer"; DataTypeName = "decimal"; Precision = 12; Scale = 0; ExpectedSubType = "Int" }
+                )
+
+                # Without a MaxValue the masking generates numbers up to 10
+                $decimalCases = @(
+                    @{ DataTypeName = "decimal"; Precision = 10; Scale = 2; InPrimaryKey = $false; ExpectedMin = 1.1; ExpectedMax = $null }
+                    @{ DataTypeName = "numeric"; Precision = 10; Scale = 2; InPrimaryKey = $false; ExpectedMin = 1.1; ExpectedMax = $null }
+                    @{ DataTypeName = "numeric"; Precision = 10; Scale = 2; InPrimaryKey = $true; ExpectedMin = 2; ExpectedMax = $null }
+                    @{ DataTypeName = "decimal"; Precision = 3; Scale = 2; InPrimaryKey = $false; ExpectedMin = 1.1; ExpectedMax = 9.99 }
+                    @{ DataTypeName = "numeric"; Precision = 1; Scale = 0; InPrimaryKey = $false; ExpectedMin = 1.1; ExpectedMax = 9 }
+                    @{ DataTypeName = "numeric"; Precision = 3; Scale = 3; InPrimaryKey = $false; ExpectedMin = 0; ExpectedMax = 0.999 }
+                    @{ DataTypeName = "decimal"; Precision = 3; Scale = 3; InPrimaryKey = $true; ExpectedMin = 0; ExpectedMax = 0.999 }
                 )
 
                 # A custom rule is used as configured, whatever the data type of the column. Only the recommendation of a
@@ -100,7 +182,10 @@ Describe $CommandName -Tag UnitTests {
                     param(
                         [string]$ColumnName,
                         [string]$DataTypeName = "nvarchar",
-                        [int]$MaximumLength = 20
+                        [int]$MaximumLength = 20,
+                        [int]$NumericPrecision = 0,
+                        [int]$NumericScale = 0,
+                        [bool]$InPrimaryKey = $false
                     )
 
                     $mockServer = [PSCustomObject]@{
@@ -125,13 +210,14 @@ Describe $CommandName -Tag UnitTests {
                                         IsForeignKey        = $false
                                         Computed            = $false
                                         GeneratedAlwaysType = "None"
-                                        InPrimaryKey        = $false
+                                        InPrimaryKey        = $InPrimaryKey
                                         Nullable            = $true
                                         DataType            = [PSCustomObject]@{
-                                            Name          = $DataTypeName
-                                            SqlDataType   = $DataTypeName
-                                            MaximumLength = $MaximumLength
-                                            NumericScale  = 0
+                                            Name             = $DataTypeName
+                                            SqlDataType      = $DataTypeName
+                                            MaximumLength    = $MaximumLength
+                                            NumericPrecision = $NumericPrecision
+                                            NumericScale     = $NumericScale
                                         }
                                     }
                                 )
@@ -204,6 +290,55 @@ Describe $CommandName -Tag UnitTests {
                 $column.ColumnType | Should -Be $DataTypeName
                 $column.MaskingType | Should -Be $ExpectedType
                 $column.SubType | Should -Be $ExpectedSubType
+            }
+
+            It "masks the <DataTypeName>(<Precision>,<Scale>) column <ColumnName> as Random/<ExpectedSubType>" -ForEach $scaleCases {
+                $splatDatabase = @{
+                    ColumnName       = $ColumnName
+                    DataTypeName     = $DataTypeName
+                    NumericPrecision = $Precision
+                    NumericScale     = $Scale
+                }
+                $mockDatabase = New-MockMaskingDatabase @splatDatabase
+                Mock Get-DbaDatabase { $mockDatabase }
+
+                $splatConfig = @{
+                    SqlInstance           = "sql1"
+                    Database              = "db1"
+                    Path                  = $TestDrive
+                    ExcludeDefaultPattern = $true
+                }
+                $file = New-DbaDbMaskingConfig @splatConfig
+                $column = Get-MockMaskingColumn -File $file
+
+                $column.MaskingType | Should -Be "Random"
+                $column.SubType | Should -Be $ExpectedSubType
+            }
+
+            It "writes the bounds <ExpectedMin> and <ExpectedMax> for a <DataTypeName>(<Precision>,<Scale>) column, primary key <InPrimaryKey>" -ForEach $decimalCases {
+                $splatDatabase = @{
+                    ColumnName       = "Ratio"
+                    DataTypeName     = $DataTypeName
+                    NumericPrecision = $Precision
+                    NumericScale     = $Scale
+                    InPrimaryKey     = $InPrimaryKey
+                }
+                $mockDatabase = New-MockMaskingDatabase @splatDatabase
+                Mock Get-DbaDatabase { $mockDatabase }
+
+                $splatConfig = @{
+                    SqlInstance           = "sql1"
+                    Database              = "db1"
+                    Path                  = $TestDrive
+                    ExcludeDefaultPattern = $true
+                }
+                $file = New-DbaDbMaskingConfig @splatConfig
+                $column = Get-MockMaskingColumn -File $file
+
+                $column.MaskingType | Should -Be "Random"
+                $column.SubType | Should -Be "Decimal"
+                $column.MinValue | Should -Be $ExpectedMin
+                $column.MaxValue | Should -Be $ExpectedMax
             }
 
             It "uses the custom rule <MaskingType>/<MaskingSubType> for a <DataTypeName> column as configured" -ForEach $customRuleCases {
@@ -306,6 +441,67 @@ SELECT CASE n % 2 WHEN 0 THEN 'K' ELSE 'M' END, '070-123 45 ' + CAST(10 + n AS V
 FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_objects) AS numbers;
 "@
         $null = $testDatabase.Query($memberSql)
+
+        # National IDs by their names, in columns that take numbers with decimals only
+        $readingSql = @"
+CREATE TABLE dbo.Reading
+(
+    Id           INT IDENTITY PRIMARY KEY,
+    CPR          NUMERIC(3, 3) NOT NULL,
+    Personnummer DECIMAL(3, 2) NOT NULL,
+    City         VARCHAR(10) NOT NULL
+);
+INSERT INTO dbo.Reading (CPR, Personnummer, City)
+SELECT -0.001 * n, -0.01 * n, 'Town' + CAST(100 + n AS VARCHAR(3))
+FROM (SELECT TOP (80) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_objects) AS numbers;
+"@
+        $null = $testDatabase.Query($readingSql)
+
+        # Columns that match a known name whose generator cannot write to them: too short for a street address, a first
+        # name or a URL, a GUID, a date, and a text column, for which an account number takes more memory than there is
+        $subscriberSql = @"
+CREATE TABLE dbo.Subscriber
+(
+    Id                     INT IDENTITY PRIMARY KEY,
+    StreetNo               VARCHAR(5) NOT NULL,
+    MidName                CHAR(1) NOT NULL,
+    WebAddr                VARCHAR(10) NOT NULL,
+    AccountNumber          UNIQUEIDENTIFIER NOT NULL,
+    AccountNumberValidFrom DATE NOT NULL,
+    Account_Number         TEXT NOT NULL
+);
+INSERT INTO dbo.Subscriber (StreetNo, MidName, WebAddr, AccountNumber, AccountNumberValidFrom, Account_Number)
+SELECT CAST(10 + n AS VARCHAR(2)) + 'A', CHAR(65 + n), 'a' + CAST(10 + n AS VARCHAR(2)) + '.test', NEWID(), DATEADD(DAY, n, '20000101'), 'DE-' + CAST(1000000 + n AS VARCHAR(7))
+FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_objects) AS numbers;
+"@
+        $null = $testDatabase.Query($subscriberSql)
+
+        # Data types whose values have to fit, and known names whose generators write too much for their column. The
+        # numbers are negative and the generated ones are not, so every value changes.
+        $shipmentSql = @"
+CREATE TABLE dbo.Shipment
+(
+    Id          INT IDENTITY PRIMARY KEY,
+    Opened      SMALLDATETIME NOT NULL,
+    Closes      TIME NOT NULL,
+    Weight      NUMERIC(10, 2) NOT NULL,
+    Score       DECIMAL(3, 2) NOT NULL,
+    Ratio       NUMERIC(3, 3) NOT NULL,
+    LegacyGuid  NUMERIC(8, 2) NOT NULL,
+    City        VARCHAR(10) NOT NULL,
+    Country     VARCHAR(20) NOT NULL,
+    EMail       VARCHAR(20) NOT NULL,
+    CreditCard  CHAR(16) NOT NULL,
+    Password    TEXT NOT NULL,
+    Resume      TEXT NOT NULL,
+    ProductName NVARCHAR(40) NOT NULL
+);
+INSERT INTO dbo.Shipment (Opened, Closes, Weight, Score, Ratio, LegacyGuid, City, Country, EMail, CreditCard, Password, Resume, ProductName)
+SELECT DATEADD(DAY, n, '20000101'), DATEADD(NANOSECOND, 100 * n, CAST('11:22:33.1' AS TIME)), -100 - n, -1 - n / 100.0, -n / 1000.0, 123456.70 + n / 100.0,
+    'Ulm', 'Peru', 'ab' + CAST(10 + n AS VARCHAR(2)) + '@test.de', '41111111111111' + CAST(10 + n AS VARCHAR(2)), 'Secret-' + CAST(10 + n AS VARCHAR(2)), 'Ten years', N'Chair 7'
+FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_objects) AS numbers;
+"@
+        $null = $testDatabase.Query($shipmentSql)
 
         # A four digit code that a constraint keeps at four digits, with distinct digits so that every shuffle fits
         $testDatabase.Query("
@@ -494,6 +690,55 @@ SELECT 1000 + 2 * n FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NU
             $changed.Count | Should -BeGreaterThan 0
         }
 
+        It "Generates a configuration that masks short forms of known names and leaves names that only look like one" {
+            # The first rule that finds a name decides about the masking, so a wrong match changes it
+            $splatContactTable = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = $maskingDbName
+                Query           = "CREATE TABLE dbo.Contact (Id INT IDENTITY PRIMARY KEY, BirthDate DATE NOT NULL, Contact_Number VARCHAR(30) NOT NULL, AccountNumber INT NOT NULL, Account_Number VARCHAR(20) NOT NULL, Item_Name VARCHAR(50) NOT NULL, Job_Date DATE NOT NULL, AcctNoPaidTo VARCHAR(32) NOT NULL, AcctNo_Individual VARCHAR(32) NOT NULL, AcctId VARCHAR(32) NOT NULL, AcctNo_Plaid VARCHAR(32) NOT NULL, AcctType VARCHAR(32) NOT NULL, AccountNumberId VARCHAR(32) NOT NULL); INSERT dbo.Contact VALUES ('19800101', 'a', 1, 'b', 'c', '20200101', 'g', 'h', 'i', 'm', 'n', 'o'), ('19810101', 'd', 2, 'e', 'f', '20210101', 'j', 'k', 'l', 'p', 'q', 'r');"
+                EnableException = $true
+            }
+            $null = Invoke-DbaQuery @splatContactTable
+
+            $splatMaskingConfig = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                Table       = "Contact"
+                Path        = $backupPath
+            }
+            $configResults = New-DbaDbMaskingConfig @splatMaskingConfig
+            $contactColumns = (Get-Content $configResults.FullName | ConvertFrom-Json).Tables.Columns
+            $contactMasking = @{ }
+            foreach ($contactColumn in $contactColumns) {
+                $contactMasking[$contactColumn.Name] = "$($contactColumn.MaskingType)/$($contactColumn.SubType)"
+            }
+
+            $contactMasking["BirthDate"] | Should -Be "Person/DateOfBirth"
+            $contactMasking["Contact_Number"] | Should -Be "Phone/PhoneNumber"
+            $contactMasking["Account_Number"] | Should -Be "Finance/Account"
+            # A bank account does not fit into an int, so its masking follows the data type
+            $contactMasking["AccountNumber"] | Should -Be "Random/Number"
+            $contactMasking["Item_Name"] | Should -Be "Random/String2"
+            $contactMasking["Job_Date"] | Should -Be "Date/Past"
+            # The letters of ID in Paid and Individual are no ID
+            $contactMasking["AcctNoPaidTo"] | Should -Be "Finance/Account"
+            $contactMasking["AcctNo_Individual"] | Should -Be "Finance/Account"
+            $contactMasking["AcctNo_Plaid"] | Should -Be "Finance/Account"
+            $contactMasking["AcctId"] | Should -Be "Random/String2"
+            $contactMasking["AcctType"] | Should -Be "Random/String2"
+            $contactMasking["AccountNumberId"] | Should -Be "Random/String2"
+
+            $splatMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                FilePath    = $configResults.FullName
+            }
+            $maskingResults = @(Invoke-DbaDbDataMasking @splatMasking)
+            $WarnVar | Should -BeNullOrEmpty
+            $maskingResults.Count | Should -Be 1
+            $maskingResults[0].Status | Should -Be "Successful"
+        }
+
         It "Generates a configuration that masks bigint columns whether or not their known names generate a number" {
             $splatQuery = @{
                 SqlInstance = $TestConfig.InstanceSingle
@@ -620,6 +865,142 @@ SELECT 1000 + 2 * n FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NU
                 $after[$i].Postnummer | Should -Not -BeExactly $before[$i].Postnummer
                 $after[$i].Postnummer | Should -MatchExactly "^[0-9]{5}$"
             }
+        }
+
+        It "Generates a configuration that masks columns that the generator of their known name cannot write to" {
+            $splatQuery = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                Query       = "SELECT Id, StreetNo, MidName, WebAddr, AccountNumber, AccountNumberValidFrom, Account_Number FROM dbo.Subscriber ORDER BY Id"
+            }
+            $before = @(Invoke-DbaQuery @splatQuery)
+
+            $splatMaskingConfig = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                Database              = $maskingDbName
+                Table                 = "Subscriber"
+                Path                  = $backupPath
+                ExcludeDefaultPattern = $true
+            }
+            $configResults = New-DbaDbMaskingConfig @splatMaskingConfig
+
+            # All columns of a row are written by one UPDATE, so one value that does not fit leaves the whole row unmasked
+            $splatMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                FilePath    = $configResults.FullName
+            }
+            $maskingResults = @(Invoke-DbaDbDataMasking @splatMasking)
+
+            $WarnVar | Should -BeNullOrEmpty
+            $maskingResults.Count | Should -Be 1
+            $maskingResults[0].Status | Should -Be "Successful"
+            $maskingResults[0].Rows | Should -Be 20
+
+            $after = @(Invoke-DbaQuery @splatQuery)
+            $after.Count | Should -Be 20
+            for ($i = 0; $i -lt $before.Count; $i++) {
+                $after[$i].Id | Should -Be $before[$i].Id
+                $after[$i].StreetNo | Should -Not -BeExactly $before[$i].StreetNo
+                $after[$i].StreetNo | Should -MatchExactly "^[0-9]{2}[A-Z]$"
+                $after[$i].MidName | Should -Not -BeExactly $before[$i].MidName
+                $after[$i].MidName | Should -MatchExactly "^[A-Z]$"
+                $after[$i].WebAddr | Should -Not -BeExactly $before[$i].WebAddr
+                $after[$i].WebAddr | Should -MatchExactly "^[a-z][0-9]{2}\.[a-z]{4}$"
+                $after[$i].AccountNumber | Should -Not -Be $before[$i].AccountNumber
+                $after[$i].AccountNumberValidFrom | Should -Not -Be $before[$i].AccountNumberValidFrom
+                $after[$i].Account_Number | Should -Not -BeExactly $before[$i].Account_Number
+                $after[$i].Account_Number | Should -MatchExactly "^[A-Z]{2}-[0-9]{7}$"
+            }
+        }
+
+        It "Generates a configuration that masks every row when a National ID is a number with decimals" {
+            $splatQuery = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                Query       = "SELECT Id, CPR, Personnummer, City FROM dbo.Reading ORDER BY Id"
+            }
+            $before = @(Invoke-DbaQuery @splatQuery)
+
+            $splatMaskingConfig = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                Database              = $maskingDbName
+                Table                 = "Reading"
+                Path                  = $backupPath
+                ExcludeDefaultPattern = $true
+            }
+            $configResults = New-DbaDbMaskingConfig @splatMaskingConfig
+            $configColumns = (Get-Content -Path $configResults.FullName -Raw | ConvertFrom-Json).Tables.Columns
+            ($configColumns | Where-Object Name -eq "CPR").SubType | Should -Be "Decimal"
+            ($configColumns | Where-Object Name -eq "Personnummer").SubType | Should -Be "Decimal"
+
+            $splatMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                FilePath    = $configResults.FullName
+            }
+            $maskingResults = @(Invoke-DbaDbDataMasking @splatMasking)
+            $WarnVar | Should -BeNullOrEmpty
+            $maskingResults.Count | Should -Be 1
+            $maskingResults[0].Status | Should -Be "Successful"
+            $maskingResults[0].Rows | Should -Be 80
+
+            $after = @(Invoke-DbaQuery @splatQuery)
+            $after.Count | Should -Be 80
+            for ($i = 0; $i -lt $before.Count; $i++) {
+                $after[$i].City | Should -Not -BeExactly $before[$i].City
+                # Every value was negative and the bounds are not
+                $after[$i].CPR | Should -BeGreaterOrEqual 0
+                $after[$i].Personnummer | Should -BeGreaterThan 0
+            }
+        }
+
+        It "Generates a configuration whose values fit the data type and the length of every column" {
+            $splatQuery = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                Query       = "SELECT * FROM dbo.Shipment ORDER BY Id"
+            }
+            $before = @(Invoke-DbaQuery @splatQuery)
+
+            $splatMaskingConfig = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                Database              = $maskingDbName
+                Table                 = "Shipment"
+                Path                  = $backupPath
+                ExcludeDefaultPattern = $true
+            }
+            $configResults = New-DbaDbMaskingConfig @splatMaskingConfig
+            Test-DbaDbDataMaskingConfig -FilePath $configResults.FullName | Should -BeNullOrEmpty
+
+            # All columns of a row are written by one UPDATE, so one value that does not fit leaves the whole row unmasked
+            $splatMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                FilePath    = $configResults.FullName
+            }
+            $maskingResults = @(Invoke-DbaDbDataMasking @splatMasking)
+
+            $WarnVar | Should -BeNullOrEmpty
+            $maskingResults.Count | Should -Be 1
+            $maskingResults[0].Status | Should -Be "Successful"
+            $maskingResults[0].Rows | Should -Be 20
+
+            $after = @(Invoke-DbaQuery @splatQuery)
+            $after.Count | Should -Be 20
+            for ($i = 0; $i -lt $before.Count; $i++) {
+                $after[$i].Id | Should -Be $before[$i].Id
+                foreach ($columnName in "Opened", "Closes", "Weight", "Score", "Ratio", "City", "Country", "EMail", "CreditCard", "Password", "Resume", "ProductName") {
+                    $after[$i].$columnName | Should -Not -BeExactly $before[$i].$columnName -Because "$columnName is masked"
+                }
+                $after[$i].Ratio | Should -BeGreaterOrEqual 0
+                $after[$i].EMail | Should -MatchExactly "^[a-z]{2}[0-9]{2}@[a-z]{4}\.[a-z]{2}$"
+                $after[$i].CreditCard | Should -MatchExactly "^[0-9]{16}$"
+                $after[$i].Password | Should -MatchExactly "^[A-Z][a-z]{5}-[0-9]{2}$"
+                $after[$i].ProductName | Should -MatchExactly "^[A-Z][a-z]{4} [0-9]$"
+            }
+            # A shuffle of the digits of the value: it can hit the value itself in one row, but not in all of them
+            ($after.LegacyGuid -join ";") | Should -Not -Be ($before.LegacyGuid -join ";")
         }
 
         It "Generates a configuration that uses a custom number rule for a bigint column as configured" {

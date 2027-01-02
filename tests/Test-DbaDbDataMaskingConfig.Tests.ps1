@@ -18,6 +18,20 @@ Describe $CommandName -Tag UnitTests {
         }
     }
 
+    Context "Data types" {
+        It "Accepts a <_> column and a masking that fits it" -ForEach "decimal", "numeric" {
+            $configFile = Join-Path -Path $TestDrive -ChildPath "config-$PSItem.json"
+            $configJson = @"
+{ "Name": "db1", "Type": "DataMaskingConfiguration", "Tables": [{ "Name": "Parcel", "Schema": "dbo", "HasUniqueIndex": false, "FilterQuery": null, "Columns": [
+    { "Name": "Weight", "ColumnType": "$PSItem", "CharacterString": null, "MinValue": 1.1, "MaxValue": null, "MaskingType": "Random", "SubType": "Decimal", "Format": null, "Separator": null, "Deterministic": false, "Nullable": true, "KeepNull": true, "Composite": null, "Action": null, "StaticValue": null }
+] }] }
+"@
+            Set-Content -Path $configFile -Value $configJson
+
+            Test-DbaDbDataMaskingConfig -FilePath $configFile | Should -BeNullOrEmpty
+        }
+    }
+
     Context "PII Known Names" {
         BeforeAll {
             $piiKnownNames = Get-Content "$PSScriptRoot\..\bin\datamasking\pii-knownnames.json" -Raw | ConvertFrom-Json
