@@ -162,11 +162,27 @@ function Invoke-DbaBalanceDataFiles {
 
             # Check the database parameter
             if ($Database) {
-                if ($Database | Where-Object { $PSItem -notin $server.Databases.Name }) {
+                # The names are compared as the server compares them: Orders and orders are two databases on a case sensitive one
+                try {
+                    $nameComparer = $server.GetStringComparer()
+                } catch {
+                    Stop-Function -Message "Could not get the string comparer of $instance to match the names of the databases" -ErrorRecord $_ -Target $instance -Continue
+                }
+                $splatCompare = @{
+                    Property = "Name"
+                    In       = $true
+                    Comparer = $nameComparer
+                }
+                $missingDatabases = foreach ($databaseName in $Database) {
+                    if (-not ($server.Databases | Compare-DbaCollationSensitiveObject @splatCompare -Value $databaseName)) {
+                        $databaseName
+                    }
+                }
+                if ($missingDatabases) {
                     Stop-Function -Message "One or more databases cannot be found on instance on instance $instance" -Target $instance -Continue
                 }
 
-                $DatabaseCollection = $server.Databases | Where-Object { $_.Name -in $Database }
+                $DatabaseCollection = $server.Databases | Compare-DbaCollationSensitiveObject @splatCompare -Value $Database
             } else {
                 Stop-Function -Message "Please supply a database to balance out" -Target $instance -Continue
             }
