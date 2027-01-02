@@ -326,7 +326,7 @@ Describe $CommandName -Tag UnitTests {
                 "IP", "ip", "IPs", "IP1", "ClientIP", "client_ip", "LastLoginIP", "DescriptionIp", "IPNumber", "IPRange", "VPNIPRange",
                 "clientip", "CLIENTIP", "srcip", "hostip", "remoteip", "iprange", "ipfrom", "ip_subnet_mask",
                 "IPAddress", "ipaddress", "IP_Address", "IpAddr", "RemoteIPAddress", "srcipaddr",
-                "IPv4", "ServerIPv6", "start_ipv6_address", "ip_v4", "IPAdresse", "ipadresse", "AdresseIP", "adresse_ip", "DireccionIP"
+                "IPv4", "ServerIPv6", "start_ipv6_address", "ip_v4", "IPAdresse", "ipadresse", "AdresseIP", "adresse_ip", "adresseip", "AdresIP", "adres_ip", "adresip", "DireccionIP", "direccionip"
             )
 
             # The letters of ip are a part of another word here
