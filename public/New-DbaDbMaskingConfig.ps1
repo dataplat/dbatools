@@ -302,6 +302,12 @@ function New-DbaDbMaskingConfig {
             "ULong",
             "UShort"
         )
+        # The ones of them that generate a number with decimals
+        $fractionalRandomSubTypes = @(
+            "Decimal",
+            "Double",
+            "Float"
+        )
         # For a numeric column Invoke-DbaDbDataMasking turns these subtypes into a shuffle of the digits of the
         # existing value, whatever the masking type, so the value keeps its length and can still meet a constraint
         $numericShuffleSubTypes = @(
@@ -698,6 +704,11 @@ function New-DbaDbMaskingConfig {
                                 $isCompatible = $true
                             } else {
                                 $isCompatible = $result.MaskingType -eq "Random" -and $result.MaskingSubType -in $numericRandomSubTypes
+                                # A whole number has no place in a numeric(3,3): the MaxValue 0.999 becomes 1 as an integer,
+                                # which the column does not take. Random/Decimal keeps to the bounds of such a column.
+                                if ($columnType -in "decimal", "numeric" -and $columnobject.DataType.NumericScale -gt 0 -and $result.MaskingSubType -notin $fractionalRandomSubTypes) {
+                                    $isCompatible = $false
+                                }
                             }
                         } elseif ($columnType -in $booleanDataTypes) {
                             $isCompatible = $result.MaskingType -eq "Random" -and $result.MaskingSubType -eq "Bool"

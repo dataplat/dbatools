@@ -136,6 +136,13 @@ Describe $CommandName -Tag UnitTests {
                     @{ ColumnName = "Opened"; DataTypeName = "time"; MaximumLength = 5; ExpectedType = "Date"; ExpectedSubType = "Past" }
                 )
 
+                # A known name that recommends Random/Int: a whole number only fits a column without decimals
+                $scaleCases = @(
+                    @{ ColumnName = "CPR"; DataTypeName = "numeric"; Precision = 3; Scale = 3; ExpectedSubType = "Decimal" }
+                    @{ ColumnName = "Personnummer"; DataTypeName = "decimal"; Precision = 3; Scale = 2; ExpectedSubType = "Decimal" }
+                    @{ ColumnName = "Personnummer"; DataTypeName = "decimal"; Precision = 12; Scale = 0; ExpectedSubType = "Int" }
+                )
+
                 # Without a MaxValue the masking generates numbers up to 10
                 $decimalCases = @(
                     @{ DataTypeName = "decimal"; Precision = 10; Scale = 2; InPrimaryKey = $false; ExpectedMin = 1.1; ExpectedMax = $null }
@@ -278,6 +285,29 @@ Describe $CommandName -Tag UnitTests {
                 $column.SubType | Should -Be $ExpectedSubType
             }
 
+            It "masks the <DataTypeName>(<Precision>,<Scale>) column <ColumnName> as Random/<ExpectedSubType>" -ForEach $scaleCases {
+                $splatDatabase = @{
+                    ColumnName       = $ColumnName
+                    DataTypeName     = $DataTypeName
+                    NumericPrecision = $Precision
+                    NumericScale     = $Scale
+                }
+                $mockDatabase = New-MockMaskingDatabase @splatDatabase
+                Mock Get-DbaDatabase { $mockDatabase }
+
+                $splatConfig = @{
+                    SqlInstance           = "sql1"
+                    Database              = "db1"
+                    Path                  = $TestDrive
+                    ExcludeDefaultPattern = $true
+                }
+                $file = New-DbaDbMaskingConfig @splatConfig
+                $column = Get-MockMaskingColumn -File $file
+
+                $column.MaskingType | Should -Be "Random"
+                $column.SubType | Should -Be $ExpectedSubType
+            }
+
             It "writes the bounds <ExpectedMin> and <ExpectedMax> for a <DataTypeName>(<Precision>,<Scale>) column, primary key <InPrimaryKey>" -ForEach $decimalCases {
                 $splatDatabase = @{
                     ColumnName       = "Ratio"
@@ -404,6 +434,21 @@ SELECT CASE n % 2 WHEN 0 THEN 'K' ELSE 'M' END, '070-123 45 ' + CAST(10 + n AS V
 FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_objects) AS numbers;
 "@
         $null = $testDatabase.Query($memberSql)
+
+        # National IDs by their names, in columns that take numbers with decimals only
+        $readingSql = @"
+CREATE TABLE dbo.Reading
+(
+    Id           INT IDENTITY PRIMARY KEY,
+    CPR          NUMERIC(3, 3) NOT NULL,
+    Personnummer DECIMAL(3, 2) NOT NULL,
+    City         VARCHAR(10) NOT NULL
+);
+INSERT INTO dbo.Reading (CPR, Personnummer, City)
+SELECT -0.001 * n, -0.01 * n, 'Town' + CAST(100 + n AS VARCHAR(3))
+FROM (SELECT TOP (80) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_objects) AS numbers;
+"@
+        $null = $testDatabase.Query($readingSql)
 
         # Columns that match a known name whose generator cannot write to them: too short for a street address, a first
         # name or a URL, a GUID, a date, and a text column, for which an account number takes more memory than there is
@@ -859,6 +904,47 @@ SELECT 1000 + 2 * n FROM (SELECT TOP (20) ROW_NUMBER() OVER (ORDER BY (SELECT NU
                 $after[$i].AccountNumberValidFrom | Should -Not -Be $before[$i].AccountNumberValidFrom
                 $after[$i].Account_Number | Should -Not -BeExactly $before[$i].Account_Number
                 $after[$i].Account_Number | Should -MatchExactly "^[A-Z]{2}-[0-9]{7}$"
+            }
+        }
+
+        It "Generates a configuration that masks every row when a National ID is a number with decimals" {
+            $splatQuery = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                Query       = "SELECT Id, CPR, Personnummer, City FROM dbo.Reading ORDER BY Id"
+            }
+            $before = @(Invoke-DbaQuery @splatQuery)
+
+            $splatMaskingConfig = @{
+                SqlInstance           = $TestConfig.InstanceSingle
+                Database              = $maskingDbName
+                Table                 = "Reading"
+                Path                  = $backupPath
+                ExcludeDefaultPattern = $true
+            }
+            $configResults = New-DbaDbMaskingConfig @splatMaskingConfig
+            $configColumns = (Get-Content -Path $configResults.FullName -Raw | ConvertFrom-Json).Tables.Columns
+            ($configColumns | Where-Object Name -eq "CPR").SubType | Should -Be "Decimal"
+            ($configColumns | Where-Object Name -eq "Personnummer").SubType | Should -Be "Decimal"
+
+            $splatMasking = @{
+                SqlInstance = $TestConfig.InstanceSingle
+                Database    = $maskingDbName
+                FilePath    = $configResults.FullName
+            }
+            $maskingResults = @(Invoke-DbaDbDataMasking @splatMasking)
+            $WarnVar | Should -BeNullOrEmpty
+            $maskingResults.Count | Should -Be 1
+            $maskingResults[0].Status | Should -Be "Successful"
+            $maskingResults[0].Rows | Should -Be 80
+
+            $after = @(Invoke-DbaQuery @splatQuery)
+            $after.Count | Should -Be 80
+            for ($i = 0; $i -lt $before.Count; $i++) {
+                $after[$i].City | Should -Not -BeExactly $before[$i].City
+                # Every value was negative and the bounds are not
+                $after[$i].CPR | Should -BeGreaterOrEqual 0
+                $after[$i].Personnummer | Should -BeGreaterThan 0
             }
         }
 
