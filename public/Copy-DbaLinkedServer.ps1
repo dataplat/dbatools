@@ -294,7 +294,7 @@ function Copy-DbaLinkedServer {
                         $null = $destServer.Query($sql)
 
                         if ($copyLinkedServer.ProductName -eq 'SQL Server' -and $copyLinkedServer.Name -ne $copyLinkedServer.DataSource) {
-                            $sql2 = "EXEC sp_setnetname '$($copyLinkedServer.Name)', '$($copyLinkedServer.DataSource)'; "
+                            $sql2 = "EXEC sp_setnetname N'$($copyLinkedServer.Name.Replace("'", "''"))', N'$($copyLinkedServer.DataSource.Replace("'", "''"))'; "
                             $null = $destServer.Query($sql2)
                         }
 

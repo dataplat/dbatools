@@ -133,6 +133,7 @@ namespace InvokeDbaBalanceDataFilesTest {
                     })
                 $mockServer | Add-Member -Force -MemberType NoteProperty -Name Edition -Value "Enterprise"
                 $mockServer | Add-Member -Force -MemberType NoteProperty -Name HostPlatform -Value "Linux"
+                $mockServer | Add-Member -Force -MemberType ScriptMethod -Name GetStringComparer -Value { [System.StringComparer]::OrdinalIgnoreCase }
                 $mockDataFiles = @(
                     [PSCustomObject]@{
                         ID              = 1
@@ -194,6 +195,7 @@ namespace InvokeDbaBalanceDataFilesTest {
                     })
                 $mockServer | Add-Member -Force -MemberType NoteProperty -Name Edition -Value "Enterprise"
                 $mockServer | Add-Member -Force -MemberType NoteProperty -Name HostPlatform -Value "Linux"
+                $mockServer | Add-Member -Force -MemberType ScriptMethod -Name GetStringComparer -Value { [System.StringComparer]::OrdinalIgnoreCase }
                 $mockDataFiles = @(
                     [PSCustomObject]@{
                         ID              = 1
@@ -298,6 +300,125 @@ Describe $CommandName -Tag IntegrationTests {
 
             $results | Should -BeNullOrEmpty
             ($warningMessages | Out-String) | Should -Match "does not contain any data files"
+        }
+    }
+
+    Context "When databases differ only in case on a case sensitive instance" {
+        BeforeDiscovery {
+            # Databases whose names differ only in case exist on a case sensitive instance only. No CI environment has such
+            # an instance, so InstanceCaseSensitive comes from a lab configuration, as for the tests of Copy-DbaLogin, and
+            # these tests skip themselves everywhere else.
+            $hasCaseSensitive = -not [string]::IsNullOrWhiteSpace($TestConfig.InstanceCaseSensitive)
+        }
+
+        BeforeAll {
+            if ($TestConfig.InstanceCaseSensitive) {
+                $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+                $caseRandom = Get-Random
+                $caseServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCaseSensitive
+                $upperName = "dbatoolsci_Orders_$caseRandom"
+                $lowerName = "dbatoolsci_orders_$caseRandom"
+                $ledgerName = "dbatoolsci_Ledger_$caseRandom"
+                $casePath = $caseServer.DefaultFile.TrimEnd("\")
+                $caseNumber = 0
+                foreach ($caseName in $upperName, $lowerName, $ledgerName) {
+                    # The file names differ by a number, because the file system ignores case
+                    $caseNumber++
+                    $caseFile = "$casePath\dbatoolsci_case$($caseNumber)_$caseRandom"
+                    $null = $caseServer.Query("CREATE DATABASE [$caseName] ON (NAME = data1, FILENAME = '$caseFile.mdf') LOG ON (NAME = log1, FILENAME = '$caseFile.ldf')")
+                    $null = $caseServer.Query("CREATE TABLE [$caseName].dbo.Balance (ID int IDENTITY PRIMARY KEY, Filler char(4000))")
+                    $null = $caseServer.Query("INSERT INTO [$caseName].dbo.Balance (Filler) SELECT TOP 1000 'x' FROM sys.all_columns")
+                    $null = $caseServer.Query("ALTER DATABASE [$caseName] ADD FILE (NAME = data2, FILENAME = '$($caseFile)_2.ndf')")
+                }
+
+                $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+            }
+        }
+
+        AfterAll {
+            if ($TestConfig.InstanceCaseSensitive) {
+                $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceCaseSensitive -Database $upperName, $lowerName, $ledgerName -EnableException
+            }
+        }
+
+        It "Does nothing when one of the names exists only in another case" -Skip:(-not $hasCaseSensitive) {
+            $splatAbsent = @{
+                SqlInstance    = $TestConfig.InstanceCaseSensitive
+                Database       = $ledgerName, $upperName.ToUpperInvariant()
+                RebuildOffline = $true
+                Force          = $true
+                WarningAction  = "SilentlyContinue"
+            }
+            $results = Invoke-DbaBalanceDataFiles @splatAbsent
+            $WarnVar | Should -BeLike "*databases cannot be found*"
+            $results | Should -BeNullOrEmpty
+        }
+
+        It "Balances only the databases that were named, each of them once" -Skip:(-not $hasCaseSensitive) {
+            $splatNamed = @{
+                SqlInstance    = $TestConfig.InstanceCaseSensitive
+                Database       = $upperName, $ledgerName, $upperName
+                RebuildOffline = $true
+                Force          = $true
+            }
+            $results = Invoke-DbaBalanceDataFiles @splatNamed
+            $WarnVar | Should -BeNullOrEmpty
+            @($results).Count | Should -Be 2
+            $results.Database | Should -Contain $ledgerName
+            @($results | Where-Object Database -ceq $upperName).Count | Should -Be 1
+            @($results | Where-Object Database -ceq $lowerName).Count | Should -Be 0
+            $results.Success | Should -Not -Contain $false
+        }
+    }
+
+    Context "When the database name contains special characters and when more than one database is given" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $balanceRandom = Get-Random
+            $specialName = "dbatoolsci_it's]balance_$balanceRandom"
+            # The databases are processed in the order of their names, so the one that fails is the first one
+            $heapName = "dbatoolsci_heap_$balanceRandom"
+            $tableSql = @{
+                $specialName = "CREATE TABLE dbo.Balance (ID int IDENTITY PRIMARY KEY, Filler char(4000))"
+                $heapName    = "CREATE TABLE dbo.Balance (ID int IDENTITY, Filler char(4000))"
+            }
+            foreach ($newName in $specialName, $heapName) {
+                $newDb = New-DbaDatabase -SqlInstance $server -Name $newName
+                $null = $newDb.Query($tableSql[$newName])
+                $null = $newDb.Query("INSERT INTO dbo.Balance (Filler) SELECT TOP 1000 'x' FROM sys.all_columns")
+                $null = $newDb.Query("ALTER DATABASE [$($newName.Replace("]", "]]"))] ADD FILE (NAME = secondfile, FILENAME = '$defaultdata\$($newName.Replace("'", "''"))_2.ndf')")
+            }
+            $server.Databases.Refresh()
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $null = Remove-DbaDatabase -SqlInstance $server -Database $specialName, $heapName -EnableException
+        }
+
+        It "Checks the disk space and balances the database" {
+            $results = Invoke-DbaBalanceDataFiles -SqlInstance $server -Database $specialName -RebuildOffline
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Database | Should -Be $specialName
+            $results.Success | Should -BeTrue
+            $results.DataFilesEnd[1].UsedSpace.Kilobyte | Should -BeGreaterThan $results.DataFilesStart[1].UsedSpace.Kilobyte
+        }
+
+        It "Processes every database and reports the result of each" {
+            $results = Invoke-DbaBalanceDataFiles -SqlInstance $server -Database $specialName, $heapName -RebuildOffline -Force -WarningAction SilentlyContinue
+            $WarnVar | Should -BeLike "*does not contain any indexes*"
+            $results.Count | Should -Be 2
+            ($results | Where-Object Database -eq $heapName).Success | Should -BeFalse
+            ($results | Where-Object Database -eq $specialName).Success | Should -BeTrue
+        }
+
+        It "Warns when one of the databases does not exist" {
+            $results = Invoke-DbaBalanceDataFiles -SqlInstance $server -Database $specialName, "dbatoolsci_missing_$balanceRandom" -RebuildOffline -Force -WarningAction SilentlyContinue
+            $WarnVar | Should -BeLike "*databases cannot be found*"
+            $results | Should -BeNullOrEmpty
         }
     }
 }

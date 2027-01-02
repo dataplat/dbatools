@@ -162,11 +162,27 @@ function Invoke-DbaBalanceDataFiles {
 
             # Check the database parameter
             if ($Database) {
-                if ($Database -notin $server.Databases.Name) {
+                # The names are compared as the server compares them: Orders and orders are two databases on a case sensitive one
+                try {
+                    $nameComparer = $server.GetStringComparer()
+                } catch {
+                    Stop-Function -Message "Could not get the string comparer of $instance to match the names of the databases" -ErrorRecord $_ -Target $instance -Continue
+                }
+                $splatCompare = @{
+                    Property = "Name"
+                    In       = $true
+                    Comparer = $nameComparer
+                }
+                $missingDatabases = foreach ($databaseName in $Database) {
+                    if (-not ($server.Databases | Compare-DbaCollationSensitiveObject @splatCompare -Value $databaseName)) {
+                        $databaseName
+                    }
+                }
+                if ($missingDatabases) {
                     Stop-Function -Message "One or more databases cannot be found on instance on instance $instance" -Target $instance -Continue
                 }
 
-                $DatabaseCollection = $server.Databases | Where-Object { $_.Name -in $Database }
+                $DatabaseCollection = $server.Databases | Compare-DbaCollationSensitiveObject @splatCompare -Value $Database
             } else {
                 Stop-Function -Message "Please supply a database to balance out" -Target $instance -Continue
             }
@@ -206,6 +222,10 @@ function Invoke-DbaBalanceDataFiles {
 
             # Loop through each of the databases
             foreach ($db in $DatabaseCollection) {
+                # Every database has a result of its own
+                $success = $true
+                $unsuccessfulTables = @()
+
                 $dataFilesStarting = Get-DbaDbFile -SqlInstance $server -Database $db.Name | Where-Object { $_.TypeDescription -eq 'ROWS' } | Select-Object ID, LogicalName, PhysicalName, Size, UsedSpace, AvailableSpace | Sort-Object ID
 
                 if (-not $Force -and $server.HostPlatform -eq "Windows") {
@@ -213,7 +233,7 @@ function Invoke-DbaBalanceDataFiles {
                     $query = "SELECT SUBSTRING(physical_name, 0, 4) AS 'Drive' ,
                                         SUM(( CAST( size AS BIGINT ) * 8 ) / 1024) AS 'SizeMB'
                                 FROM    sys.master_files
-                                WHERE    DB_NAME(database_id) = '$($db.Name)'
+                                WHERE    database_id = $($db.ID)
                                 GROUP BY SUBSTRING(physical_name, 0, 4)"
                     # Execute the query
                     try {
@@ -225,7 +245,8 @@ function Invoke-DbaBalanceDataFiles {
 
                     # Get the free space for each drive
                     try {
-                        $result = $Server.Query("xp_fixeddrives")
+                        # An array, because the row of a server with only one drive is not a list and [0] would be its first column
+                        $result = @($Server.Query("xp_fixeddrives"))
                     } catch {
                         Stop-Function -Message "Error occurred while finding free space on drives" -ErrorRecord $_ -Target $instance -Continue
                     }

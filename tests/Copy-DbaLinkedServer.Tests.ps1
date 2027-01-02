@@ -49,7 +49,7 @@ Describe $CommandName -Tag IntegrationTests {
         # We want to run all commands in the AfterAll block with EnableException to ensure that the test fails if the cleanup fails.
         $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
 
-        $dropSql = "EXEC master.dbo.sp_dropserver @server=N'dbatoolsci_localhost', @droplogins='droplogins'"
+        $dropSql = "IF EXISTS (SELECT 1 FROM sys.servers WHERE name = N'dbatoolsci_localhost') EXEC master.dbo.sp_dropserver @server=N'dbatoolsci_localhost', @droplogins='droplogins'"
 
         $server1.Query($dropSql)
         $server2.Query($dropSql)
@@ -138,6 +138,43 @@ IF EXISTS (SELECT 1 FROM sys.servers WHERE name = N'dbatoolsci_netname')
         It "Keeps the network name on the destination" {
             $server2.LinkedServers.Refresh()
             $server2.LinkedServers["dbatoolsci_netname"].DataSource | Should -BeExactly "localhost"
+        }
+    }
+
+    Context "When the names of the linked server contain special characters" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $specialLink = "dbatoolsci_it's]link"
+            $specialNetName = "net'name"
+            $specialLinkSql = @"
+EXEC master.dbo.sp_addlinkedserver @server = N'$($specialLink.Replace("'", "''"))', @srvproduct = N'SQL Server';
+EXEC master.dbo.sp_setnetname @server = N'$($specialLink.Replace("'", "''"))', @netname = N'$($specialNetName.Replace("'", "''"))';
+"@
+            $null = $server1.Query($specialLinkSql)
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $dropSpecialLinkSql = @"
+IF EXISTS (SELECT 1 FROM sys.servers WHERE name = N'$($specialLink.Replace("'", "''"))')
+    EXEC master.dbo.sp_dropserver @server = N'$($specialLink.Replace("'", "''"))', @droplogins = 'droplogins';
+"@
+            $null = $server1.Query($dropSpecialLinkSql)
+            $null = $server2.Query($dropSpecialLinkSql)
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Copies the linked server with its network name" {
+            $specialResult = Copy-DbaLinkedServer -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 -LinkedServer $specialLink
+            $WarnVar | Should -BeNullOrEmpty
+            $specialResult.Status | Should -Be "Successful"
+            $server2.LinkedServers.Refresh()
+            $server2.LinkedServers[$specialLink].DataSource | Should -BeExactly $specialNetName
         }
     }
 
