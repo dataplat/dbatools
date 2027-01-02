@@ -4,7 +4,7 @@
         "Category": "Personal",
         "Pattern": [
             "(\\w*)(?i)(firstname|fname|first_name)(\\w*)",
-            "(?>(fi?rst)_?(na?me?)\\|f_?name)(?!\\w*ID)",
+            "(?>(fi?rst)_?(na?me?)|(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])))f_?name)(?!(?:GU|UU)?ID|\\w*(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:(?:GU|UU)?ID(?:entifier|[FP]K)?)s?(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z])))|(?-i:(?<=^\\w?[^A-Z]*)(?=[^A-Z]*$)|(?<=^[^a-z]*)(?=[^a-z]*$))[a-z0-9]*(?:(?<!pa|pla|val|vo)ID|identifier)s?(?![a-z]))",
             "(\\w*)(?i)(vorname|vname|vor_name)(\\w*)",
             "(\\w*)(?i)(prenom|pnom)(\\w*)",
             "(\\w*)(?i)(nombredepila|npila|apellido)(\\w*)",
@@ -19,7 +19,7 @@
         "Category": "Personal",
         "Pattern": [
             "(\\w*)(?i)(middlename|mname|middle_name)(\\w*)",
-            "(?>(mid(dle)?)_?(na?me?)\\|m_?name)(?!\\w*ID)",
+            "(?>(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])))(mid(dle)?)_?(na?me?)|(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])))m_?name)(?!(?:GU|UU)?ID|\\w*(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:(?:GU|UU)?ID(?:entifier|[FP]K)?)s?(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z])))|(?-i:(?<=^\\w?[^A-Z]*)(?=[^A-Z]*$)|(?<=^[^a-z]*)(?=[^a-z]*$))[a-z0-9]*(?:(?<!pa|pla|val|vo)ID|identifier)s?(?![a-z]))",
             "(\\w*)(?i)(mittelname|mname|mittel_name)(\\w*)"
         ],
         "MaskingType": "Name",
@@ -66,9 +66,9 @@
         "Category": "Personal",
         "Pattern": [
             "(\\w*)(?i)(date_of_birth|dateofbirth|dob|date_of_death|dateofdeath)(\\w*)",
-            "(?>dob\\|dtofb\\|(day\\|date?\\|dt)_?(of)?_?(bi?rth))(?!\\w*ID)",
-            "(?>(bi?rth)_?(date?\\|day\\|dt))(?!\\w*ID)",
-            "(?>b_?(date?\\|day))(?!\\w*ID)",
+            "(?>dob|dtofb|(day|date?|dt)_?(of)?_?(bi?rth))(?!(?:GU|UU)?ID|\\w*(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:(?:GU|UU)?ID(?:entifier|[FP]K)?)s?(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z])))|(?-i:(?<=^\\w?[^A-Z]*)(?=[^A-Z]*$)|(?<=^[^a-z]*)(?=[^a-z]*$))[a-z0-9]*(?:(?<!pa|pla|val|vo)ID|identifier)s?(?![a-z]))",
+            "(?>(bi?rth)_?(date?(?!a)|day|dt))(?!(?:GU|UU)?ID|\\w*(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:(?:GU|UU)?ID(?:entifier|[FP]K)?)s?(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z])))|(?-i:(?<=^\\w?[^A-Z]*)(?=[^A-Z]*$)|(?<=^[^a-z]*)(?=[^a-z]*$))[a-z0-9]*(?:(?<!pa|pla|val|vo)ID|identifier)s?(?![a-z]))",
+            "(?>(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])))b_?(date?(?!a)|day))(?!(?:GU|UU)?ID|\\w*(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:(?:GU|UU)?ID(?:entifier|[FP]K)?)s?(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z])))|(?-i:(?<=^\\w?[^A-Z]*)(?=[^A-Z]*$)|(?<=^[^a-z]*)(?=[^a-z]*$))[a-z0-9]*(?:(?<!pa|pla|val|vo)ID|identifier)s?(?![a-z]))",
             "(\\w*)(?i)(Geburtsdatum|Geburtsjahr)(\\w*)",
             "(\\w*)(?i)(datedenaissance|date_de_naissance)(\\w*)",
             "(\\w*)(?i)(geboortedatum)(\\w*)",
@@ -107,7 +107,7 @@
         "Category": "Communication",
         "Pattern": [
             "(\\w*)(?i)(email|e-mail|mail)(\\w*)",
-            "^(?:(?!invalid).)*email(?!\\w*ID)",
+            "^(?:(?!invalid).)*email(?!(?:GU|UU)?ID|\\w*(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:(?:GU|UU)?ID(?:entifier|[FP]K)?)s?(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z])))|(?-i:(?<=^\\w?[^A-Z]*)(?=[^A-Z]*$)|(?<=^[^a-z]*)(?=[^a-z]*$))[a-z0-9]*(?:(?<!pa|pla|val|vo)ID|identifier)s?(?![a-z]))",
             "(\\w*)(?i)(^e_?post|_e_?post|(?-i:(?<![A-Z])E_?[Pp]ost)|(?-i:(?<![rR])epost(?=$|_|[0-9A-Z]|adress|address))|(?-i:(?<!R)EPOST(?=$|_|[0-9]|ADRESS|ADDRESS))|sahkoposti|sähköposti)(\\w*)"
         ],
         "MaskingType": "Internet",
@@ -142,7 +142,7 @@
         "Category": "Location",
         "Pattern": [
             "(\\w*)(?i)^(?!ipaddress)(address)(\\w*)",
-            "(?>(str(eet)?_?addre?s?s?\\|street))(?!\\w*(ID\\|type))",
+            "(?>((?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])))str(eet)?_?addre?s?s?|street))(?!(?:GU|UU)?ID|type|\\w*(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:(?:GU|UU)?ID(?:entifier|[FP]K)?|type)s?(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z])))|(?-i:(?<=^\\w?[^A-Z]*)(?=[^A-Z]*$)|(?<=^[^a-z]*)(?=[^a-z]*$))[a-z0-9]*(?:(?<!pa|pla|val|vo)ID|identifier|type)s?(?![a-z]))",
             "(\\w*)(?i)adresse(\\w*)",
             "(\\w*)(?i)direccion(\\w*)",
             "(\\w*)(?i)adres(\\w*)",
@@ -156,7 +156,7 @@
         "Category": "Location",
         "Pattern": [
             "(\\w*)(?i)city(\\w*)",
-            "ci?ty(?!\\w*ID)",
+            "ci?ty(?!(?:GU|UU)?ID|\\w*(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:(?:GU|UU)?ID(?:entifier|[FP]K)?)s?(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z])))|(?-i:(?<=^\\w?[^A-Z]*)(?=[^A-Z]*$)|(?<=^[^a-z]*)(?=[^a-z]*$))[a-z0-9]*(?:(?<!pa|pla|val|vo)ID|identifier)s?(?![a-z]))",
             "(\\w*)(?i)stadt(\\w*)",
             "(\\w*)(?i)ville(\\w*)",
             "(\\w*)(?i)ciudad(\\w*)",
@@ -181,7 +181,7 @@
         "Category": "Location",
         "Pattern": [
             "(\\w*)(?i)county(\\w*)",
-            "c(ou)?nty(?!\\w*ID)",
+            "c(ou)?nty(?!(?:GU|UU)?ID|\\w*(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:(?:GU|UU)?ID(?:entifier|[FP]K)?)s?(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z])))|(?-i:(?<=^\\w?[^A-Z]*)(?=[^A-Z]*$)|(?<=^[^a-z]*)(?=[^a-z]*$))[a-z0-9]*(?:(?<!pa|pla|val|vo)ID|identifier)s?(?![a-z]))",
             "(\\w*)(?i)bezirk(\\w*)",
             "(\\w*)(?i)comte(\\w*)",
             "(\\w*)(?i)condado(\\w*)"
@@ -194,7 +194,7 @@
         "Category": "Location",
         "Pattern": [
             "(\\w*)(?i)country(\\w*)",
-            "c(ou)?ntry(?!\\w*ID)",
+            "c(ou)?ntry(?!(?:GU|UU)?ID|\\w*(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:(?:GU|UU)?ID(?:entifier|[FP]K)?)s?(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z])))|(?-i:(?<=^\\w?[^A-Z]*)(?=[^A-Z]*$)|(?<=^[^a-z]*)(?=[^a-z]*$))[a-z0-9]*(?:(?<!pa|pla|val|vo)ID|identifier)s?(?![a-z]))",
             "(\\w*)(?i)land(\\w*)",
             "(\\w*)(?i)pays(\\w*)",
             "(\\w*)(?i)pais(\\w*)"
@@ -216,7 +216,7 @@
         "Category": "Communication",
         "Pattern": [
             "(\\w*)(?i)(phone|phonenumber)(\\w*)",
-            "(?>((tele?)?phone)\\|(co?nta?ct\\|tel)_?(num(ber)?\\|nbr\\|no))(?!\\w*(ID\\|type))",
+            "(?>((tele?)?phone)|(co?nta?ct|(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])))tel)_?(num(ber)?|nbr|no(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z])))))(?!(?:GU|UU)?ID|type|\\w*(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:(?:GU|UU)?ID(?:entifier|[FP]K)?|type)s?(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z])))|(?-i:(?<=^\\w?[^A-Z]*)(?=[^A-Z]*$)|(?<=^[^a-z]*)(?=[^a-z]*$))[a-z0-9]*(?:(?<!pa|pla|val|vo)ID|identifier|type)s?(?![a-z]))",
             "(\\w*)(?i)(telefon|mobilnummer|mobiltelefon|puhelin)(\\w*)"
         ],
         "MaskingType": "Phone",
@@ -227,7 +227,7 @@
         "Category": "Communication",
         "Pattern": [
             "(\\w*)(?i)(fax|faxnumber)(\\w*)",
-            "(?>fax_?(num(ber)?\\|nbr\\|no)?)(?!\\w*(ID\\|type))"
+            "(?>fax_?(num(ber)?|nbr|no)?)(?!(?:GU|UU)?ID|type|\\w*(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:(?:GU|UU)?ID(?:entifier|[FP]K)?|type)s?(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z])))|(?-i:(?<=^\\w?[^A-Z]*)(?=[^A-Z]*$)|(?<=^[^a-z]*)(?=[^a-z]*$))[a-z0-9]*(?:(?<!pa|pla|val|vo)ID|identifier|type)s?(?![a-z]))"
         ],
         "MaskingType": "Phone",
         "MaskingSubType": "PhoneNumber"
@@ -237,7 +237,7 @@
         "Category": "Communication",
         "Pattern": [
             "(\\w*)(?i)(website|url|link)(\\w*)",
-            "(?>(url\\|web_?addre?s?s?))(?!\\w*(ID\\|type))"
+            "(?>(url|web_?addre?s?s?))(?!(?:GU|UU)?ID|type|\\w*(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:(?:GU|UU)?ID(?:entifier|[FP]K)?|type)s?(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z])))|(?-i:(?<=^\\w?[^A-Z]*)(?=[^A-Z]*$)|(?<=^[^a-z]*)(?=[^a-z]*$))[a-z0-9]*(?:(?<!pa|pla|val|vo)ID|identifier|type)s?(?![a-z]))"
         ],
         "MaskingType": "Internet",
         "MaskingSubType": "Url"
@@ -247,7 +247,7 @@
         "Category": "System",
         "Pattern": [
             "(\\w*)(?i)(ip|ipaddress|ipv4|ipv6)(\\w*)",
-            "(?>(ip_?addre?s?s?))(?!\\w*(ID\\|type))"
+            "(?>(ip_?addre?s?s?))(?!(?:GU|UU)?ID|type|\\w*(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:(?:GU|UU)?ID(?:entifier|[FP]K)?|type)s?(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z])))|(?-i:(?<=^\\w?[^A-Z]*)(?=[^A-Z]*$)|(?<=^[^a-z]*)(?=[^a-z]*$))[a-z0-9]*(?:(?<!pa|pla|val|vo)ID|identifier|type)s?(?![a-z]))"
         ],
         "MaskingType": "Internet",
         "MaskingSubType": "Ip"
@@ -281,7 +281,7 @@
         "Category": "Location",
         "Pattern": [
             "(\\w*)(?i)(postalcode|zip)(\\w*)",
-            "(?>(zip\\|post(al)?)_?((co?de?)?4?))(?!\\w*ID)",
+            "(?>(zip_?(co?de?)?|(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])))post(al)?_?(co?de?))4?)(?!(?:GU|UU)?ID|\\w*(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:(?:GU|UU)?ID(?:entifier|[FP]K)?)s?(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z])))|(?-i:(?<=^\\w?[^A-Z]*)(?=[^A-Z]*$)|(?<=^[^a-z]*)(?=[^a-z]*$))[a-z0-9]*(?:(?<!pa|pla|val|vo)ID|identifier)s?(?![a-z]))",
             "(\\w*)(?i)postal(\\w*)",
             "(\\w*)(?i)postleitzahl(\\w*)",
             "(\\w*)(?i)postcode(\\w*)",
@@ -295,7 +295,7 @@
         "Category": "Financial",
         "Pattern": [
             "(\\w*)(?i)(bank|bankaccount)(\\w*)",
-            "(?>(acc(oun\\|n)?t)_?(num(ber)?\\|nbrjno)?)(?!\\w\\*(ID\\|type))"
+            "(?>(acct|(acc(oun|n)t)_?(num(ber)?|nbr|no(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z]))))))(?!(?:GU|UU)?ID|type|\\w*(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:(?:GU|UU)?ID(?:entifier|[FP]K)?|type)s?(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z])))|(?-i:(?<=^\\w?[^A-Z]*)(?=[^A-Z]*$)|(?<=^[^a-z]*)(?=[^a-z]*$))[a-z0-9]*(?:(?<!pa|pla|val|vo)ID|identifier|type)s?(?![a-z]))"
         ],
         "MaskingType": "Finance",
         "MaskingSubType": "Account"
@@ -314,7 +314,7 @@
         "Category": "Financial",
         "Pattern": [
             "(\\w*)(?i)(credit|creditcard)(\\w*)",
-            "(?>cre?di?t_?(ca?rd)?_?(num(ber)?\\|nbr\\|no)?)(?!\\w*ID)"
+            "(?>cre?di?t_?(ca?rd)?_?(num(ber)?|nbr|no)?)(?!(?:GU|UU)?ID|\\w*(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:(?:GU|UU)?ID(?:entifier|[FP]K)?)s?(?:(?![a-z])|(?-i:(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z])))|(?-i:(?<=^\\w?[^A-Z]*)(?=[^A-Z]*$)|(?<=^[^a-z]*)(?=[^a-z]*$))[a-z0-9]*(?:(?<!pa|pla|val|vo)ID|identifier)s?(?![a-z]))"
         ],
         "MaskingType": "Finance",
         "MaskingSubType": "CreditcardNumber"

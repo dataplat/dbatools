@@ -4,7 +4,7 @@
         "Category": "Location",
         "Country": "All",
         "CountryCode": "All",
-        "Pattern": "(.*[\\s]*ap(ar)?t(ment)?[\\s]+.*)|(.*[\\s]*s(ui)?te[\\s]+.*)\\|(c(are)?[\\s]*[\\\\]?[/]?o(f)?[\\s]+.*)",
+        "Pattern": "(.*[\\s]*ap(ar)?t(ment)?[\\s]+.*)|(\\bs(ui)?te\\.?[\\s]+(#|no\\.?)?[\\s]*([0-9]+[a-z]?|[a-z][0-9]*)\\b)|((^[\\s]*care[\\s]+of|\\bc[\\\\/]o)[\\s]+[^\\s])",
         "Description": "",
         "MaskingType": "Address",
         "MaskingSubType": "StreetAddress"
