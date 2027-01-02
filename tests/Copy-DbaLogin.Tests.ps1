@@ -421,8 +421,11 @@ Describe $CommandName -Tag IntegrationTests {
                     ComputerName = $TestConfig.InstanceCopy2
                     ArgumentList = $lockoutUser, $lockoutGroup, $accessGroup
                     ScriptBlock  = {
-                        Get-LocalGroup | Where-Object Name -in $args[1], $args[2] | Remove-LocalGroup
-                        Get-LocalUser | Where-Object Name -eq $args[0] | Remove-LocalUser
+                        # Listed completely before the first one is removed, otherwise the listing skips the one after it
+                        $accountGroups = @(Get-LocalGroup | Where-Object Name -in $args[1], $args[2])
+                        $accountUsers = @(Get-LocalUser | Where-Object Name -eq $args[0])
+                        $accountGroups | Remove-LocalGroup
+                        $accountUsers | Remove-LocalUser
                     }
                 }
                 Invoke-Command2 @splatRemoveAccounts
