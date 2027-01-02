@@ -360,21 +360,21 @@ Describe $CommandName -Tag IntegrationTests {
             $lockoutRandom = Get-Random -Maximum 999999
             $lockoutUser = "dbalocku$lockoutRandom"
             $lockoutGroup = "dbalockg$lockoutRandom"
-            $lockoutNestedGroup = "dbalockn$lockoutRandom"
+            $accessGroup = "dbalocka$lockoutRandom"
             $lockoutRole = "dbatoolsci_lockout$lockoutRandom"
             $lockoutPassword = ConvertTo-SecureString -String "Dba!$(New-Guid)9x" -AsPlainText -Force
 
-            # The user is a direct member of the first group and a member of the second one through Authenticated Users
+            # The user is the only member of both groups, so a right given to one of them reaches nobody else
             $splatCreateAccounts = @{
                 ComputerName = $TestConfig.InstanceCopy2
-                ArgumentList = $lockoutUser, $lockoutPassword, $lockoutGroup, $lockoutNestedGroup
+                ArgumentList = $lockoutUser, $lockoutPassword, $lockoutGroup, $accessGroup
                 Raw          = $true
                 ScriptBlock  = {
                     $null = New-LocalUser -Name $args[0] -Password $args[1] -ErrorAction Stop
                     $null = New-LocalGroup -Name $args[2] -ErrorAction Stop
                     Add-LocalGroupMember -Group $args[2] -Member $args[0] -ErrorAction Stop
                     $null = New-LocalGroup -Name $args[3] -ErrorAction Stop
-                    Add-LocalGroupMember -Group $args[3] -Member "S-1-5-11" -ErrorAction Stop
+                    Add-LocalGroupMember -Group $args[3] -Member $args[0] -ErrorAction Stop
                     $env:COMPUTERNAME
                 }
             }
@@ -386,6 +386,8 @@ Describe $CommandName -Tag IntegrationTests {
             $env:USERDOMAIN = $env:COMPUTERNAME
 
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query "CREATE SERVER ROLE [$lockoutRole]; GRANT ALTER ANY LOGIN TO [$lockoutRole]"
+            # The groups with a login through which a connection gets in
+            $tokenQuery = "SELECT name FROM sys.login_token WHERE type = 'WINDOWS GROUP' AND usage = 'GRANT OR DENY' AND principal_id > 0"
 
             # We want to run all commands outside of the BeforeAll block without EnableException to be able to test for specific warnings.
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
@@ -393,15 +395,13 @@ Describe $CommandName -Tag IntegrationTests {
 
         BeforeEach {
             foreach ($lockoutInstance in $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2) {
-                foreach ($groupName in $lockoutGroup, $lockoutNestedGroup) {
-                    $null = Invoke-DbaQuery -SqlInstance $lockoutInstance -Query "CREATE LOGIN [$lockoutComputer\$groupName] FROM WINDOWS" -EnableException
-                }
+                $null = Invoke-DbaQuery -SqlInstance $lockoutInstance -Query "CREATE LOGIN [$lockoutComputer\$lockoutGroup] FROM WINDOWS" -EnableException
             }
         }
 
         AfterEach {
             foreach ($lockoutInstance in $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2) {
-                foreach ($groupName in $lockoutGroup, $lockoutNestedGroup) {
+                foreach ($groupName in $lockoutGroup, $accessGroup) {
                     $null = Invoke-DbaQuery -SqlInstance $lockoutInstance -Query "IF SUSER_ID(N'$lockoutComputer\$groupName') IS NOT NULL DROP LOGIN [$lockoutComputer\$groupName]" -EnableException
                 }
             }
@@ -413,33 +413,32 @@ Describe $CommandName -Tag IntegrationTests {
 
             $env:USERDOMAIN = $lockoutUserDomain
 
-            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query "DROP SERVER ROLE [$lockoutRole]"
-            $splatRemoveAccounts = @{
-                ComputerName = $TestConfig.InstanceCopy2
-                ArgumentList = $lockoutUser, $lockoutGroup, $lockoutNestedGroup
-                ScriptBlock  = {
-                    Remove-LocalGroup -Name $args[1]
-                    Remove-LocalGroup -Name $args[2]
-                    Remove-LocalUser -Name $args[0]
+            # The accounts go even when the role cannot be dropped, and a setup that failed halfway has not created all of them
+            try {
+                $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'$lockoutRole' AND type = 'R') DROP SERVER ROLE [$lockoutRole]"
+            } finally {
+                $splatRemoveAccounts = @{
+                    ComputerName = $TestConfig.InstanceCopy2
+                    ArgumentList = $lockoutUser, $lockoutGroup, $accessGroup
+                    ScriptBlock  = {
+                        Get-LocalGroup | Where-Object Name -in $args[1], $args[2] | Remove-LocalGroup
+                        Get-LocalUser | Where-Object Name -eq $args[0] | Remove-LocalUser
+                    }
                 }
+                Invoke-Command2 @splatRemoveAccounts
             }
-            Invoke-Command2 @splatRemoveAccounts
 
             $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
         }
 
         It "Skips a group with <Right>, <Mode>" -ForEach @(
-            @{ Right = "ALTER ANY LOGIN"; Mode = "Force"; Nested = $false; Statement = "GRANT ALTER ANY LOGIN TO [{0}]" }
-            @{ Right = "ALTER ANY LOGIN"; Mode = "UpdateExisting"; Nested = $false; Statement = "GRANT ALTER ANY LOGIN TO [{0}]" }
-            @{ Right = "CONTROL SERVER"; Mode = "Force"; Nested = $false; Statement = "GRANT CONTROL SERVER TO [{0}]" }
-            @{ Right = "ALTER ANY LOGIN through a server role"; Mode = "Force"; Nested = $false; Statement = "ALTER SERVER ROLE [{1}] ADD MEMBER [{0}]" }
-            @{ Right = "sysadmin"; Mode = "Force"; Nested = $false; Statement = "ALTER SERVER ROLE sysadmin ADD MEMBER [{0}]" }
-            @{ Right = "sysadmin and the current login as a nested member"; Mode = "Force"; Nested = $true; Statement = "ALTER SERVER ROLE sysadmin ADD MEMBER [{0}]" }
+            @{ Right = "ALTER ANY LOGIN"; Mode = "Force"; Statement = "GRANT ALTER ANY LOGIN TO [{0}]" }
+            @{ Right = "ALTER ANY LOGIN"; Mode = "UpdateExisting"; Statement = "GRANT ALTER ANY LOGIN TO [{0}]" }
+            @{ Right = "CONTROL SERVER"; Mode = "Force"; Statement = "GRANT CONTROL SERVER TO [{0}]" }
+            @{ Right = "ALTER ANY LOGIN through a server role"; Mode = "Force"; Statement = "ALTER SERVER ROLE [{1}] ADD MEMBER [{0}]" }
+            @{ Right = "sysadmin"; Mode = "Force"; Statement = "ALTER SERVER ROLE sysadmin ADD MEMBER [{0}]" }
         ) {
-            $groupLogin = "$lockoutComputer\$(if ($Nested) { $lockoutNestedGroup } else { $lockoutGroup })"
-            $otherGroupLogin = "$lockoutComputer\$(if ($Nested) { $lockoutGroup } else { $lockoutNestedGroup })"
-            # The other group would be a second way in
-            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query "DROP LOGIN [$otherGroupLogin]" -EnableException
+            $groupLogin = "$lockoutComputer\$lockoutGroup"
             $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query ($Statement -f $groupLogin, $lockoutRole) -EnableException
             $idQuery = "SELECT SUSER_ID(N'$groupLogin') AS id"
             $idBefore = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $idQuery).id
@@ -451,6 +450,9 @@ Describe $CommandName -Tag IntegrationTests {
             }
             $callerServer = Connect-DbaInstance @splatCaller
             try {
+                # The group is the only way in
+                @($callerServer.Query($tokenQuery)).name | Should -Contain $groupLogin
+                @($callerServer.Query($tokenQuery)).name | Should -Not -Contain "$lockoutComputer\$accessGroup"
                 $splatLockout = @{
                     Source        = $TestConfig.InstanceCopy1
                     Destination   = $callerServer
@@ -474,10 +476,10 @@ Describe $CommandName -Tag IntegrationTests {
         }
 
         It "Replaces a group with sysadmin that the current login is not a member of" {
-            # The user gets in through the nested group and is taken out of the other one
+            # The user gets in through the second group and is taken out of the first one
             $groupLogin = "$lockoutComputer\$lockoutGroup"
-            $accessLogin = "$lockoutComputer\$lockoutNestedGroup"
-            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query "ALTER SERVER ROLE sysadmin ADD MEMBER [$groupLogin]; ALTER SERVER ROLE sysadmin ADD MEMBER [$accessLogin]" -EnableException
+            $accessLogin = "$lockoutComputer\$accessGroup"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query "CREATE LOGIN [$accessLogin] FROM WINDOWS; ALTER SERVER ROLE sysadmin ADD MEMBER [$groupLogin]; ALTER SERVER ROLE sysadmin ADD MEMBER [$accessLogin]" -EnableException
             $splatMember = @{
                 ComputerName = $TestConfig.InstanceCopy2
                 ArgumentList = $lockoutGroup, $lockoutUser
@@ -490,6 +492,8 @@ Describe $CommandName -Tag IntegrationTests {
                     NonPooledConnection = $true
                 }
                 $callerServer = Connect-DbaInstance @splatCaller
+                @($callerServer.Query($tokenQuery)).name | Should -Contain $accessLogin
+                @($callerServer.Query($tokenQuery)).name | Should -Not -Contain $groupLogin
                 $splatReplace = @{
                     Source      = $TestConfig.InstanceCopy1
                     Destination = $callerServer
