@@ -67,32 +67,86 @@ CREATE RULE dbo.dbatoolsci_range_rule
 AS
 @range>= 1000 AND @range <20000;
 "@
-        $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query $Function
-        $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query $TableFunction
-        $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query $Rule
+        $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query $Function
+        $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query $TableFunction
+        $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query $Rule
     }
 
     AfterAll {
-        $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "DROP FUNCTION dbo.dbatoolscs_ISOweek;"
-        $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "DROP FUNCTION dbo.dbatoolsci_TableFunction;"
-        $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Query "DROP RULE dbo.dbatoolsci_range_rule;"
+        $cleanupQuery = @"
+IF OBJECT_ID('dbo.dbatoolscs_ISOweek') IS NOT NULL DROP FUNCTION dbo.dbatoolscs_ISOweek;
+IF OBJECT_ID('dbo.dbatoolsci_TableFunction') IS NOT NULL DROP FUNCTION dbo.dbatoolsci_TableFunction;
+IF OBJECT_ID('dbo.dbatoolsci_range_rule') IS NOT NULL DROP RULE dbo.dbatoolsci_range_rule;
+"@
+        $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Query $cleanupQuery
     }
 
-    Context "When copying objects to the same instance" {
+    Context "When copying objects to another instance" {
         It "Should execute successfully with default parameters" {
-            $results = Copy-DbaSystemDbUserObject -Source $TestConfig.InstanceSingle -Destination $TestConfig.InstanceSingle
+            $results = Copy-DbaSystemDbUserObject -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2
             $results | Should -Not -BeNullOrEmpty
         }
 
         It "Should execute successfully with -Classic parameter" {
-            $results = Copy-DbaSystemDbUserObject -Source $TestConfig.InstanceSingle -Destination $TestConfig.InstanceSingle -Classic
+            $results = Copy-DbaSystemDbUserObject -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 -Classic
             # The Classic mode returns no output, the $null of every executed statement used to end up here
             @($results).Count | Should -Be 0
         }
 
         It "Should execute successfully with -Force parameter" {
-            $results = Copy-DbaSystemDbUserObject -Source $TestConfig.InstanceSingle -Destination $TestConfig.InstanceSingle -Force
+            $results = Copy-DbaSystemDbUserObject -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 -Force
             $results | Should -Not -BeNullOrEmpty
+        }
+    }
+
+    Context "When a function has a special name or the name of a function in another schema" {
+        BeforeAll {
+            $dropFunctions = @"
+IF OBJECT_ID('dbo.[dbatoolsci_it''s]]odd]') IS NOT NULL DROP FUNCTION dbo.[dbatoolsci_it's]]odd];
+IF OBJECT_ID('guest.dbatoolsci_same') IS NOT NULL DROP FUNCTION guest.dbatoolsci_same;
+IF OBJECT_ID('dbo.dbatoolsci_same') IS NOT NULL DROP FUNCTION dbo.dbatoolsci_same;
+"@
+        }
+
+        BeforeEach {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Database msdb -Query $dropFunctions
+
+            # The source has the function in the schema guest, the destination has one of its own in the schema dbo
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Database msdb -Query "CREATE FUNCTION dbo.[dbatoolsci_it's]]odd] () RETURNS int AS BEGIN RETURN 1 END"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Database msdb -Query "CREATE FUNCTION guest.dbatoolsci_same () RETURNS int AS BEGIN RETURN 2 END"
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Database msdb -Query "CREATE FUNCTION dbo.dbatoolsci_same () RETURNS int AS BEGIN RETURN 99 END"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Database msdb -Query $dropFunctions -EnableException
+        }
+
+        It "Copies the function although the destination has one with the same name in another schema" {
+            $results = Copy-DbaSystemDbUserObject -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2
+            ($results | Where-Object Name -eq "[guest].[dbatoolsci_same]").Status | Should -Be "Successful"
+            $values = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Database msdb -Query "SELECT guest.dbatoolsci_same() AS GuestValue, dbo.dbatoolsci_same() AS DboValue"
+            $values.GuestValue | Should -Be 2
+            $values.DboValue | Should -Be 99
+        }
+
+        It "Replaces only the function of the same schema with -Force" {
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Database msdb -Query "CREATE FUNCTION guest.dbatoolsci_same () RETURNS int AS BEGIN RETURN 98 END"
+            $results = Copy-DbaSystemDbUserObject -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 -Force
+            ($results | Where-Object Name -eq "[guest].[dbatoolsci_same]").Status | Should -Be "Successful"
+            $values = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Database msdb -Query "SELECT guest.dbatoolsci_same() AS GuestValue, dbo.dbatoolsci_same() AS DboValue"
+            $values.GuestValue | Should -Be 2
+            $values.DboValue | Should -Be 99
+        }
+
+        It "Replaces a function with a special name with -Force" {
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Database msdb -Query "CREATE FUNCTION dbo.[dbatoolsci_it's]]odd] () RETURNS int AS BEGIN RETURN 98 END"
+            $results = Copy-DbaSystemDbUserObject -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 -Force
+            ($results | Where-Object Name -eq "[dbo].[dbatoolsci_it's]]odd]").Status | Should -Be "Successful"
+            Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Database msdb -Query "SELECT dbo.[dbatoolsci_it's]]odd]()" -As SingleValue | Should -Be 1
         }
     }
 }

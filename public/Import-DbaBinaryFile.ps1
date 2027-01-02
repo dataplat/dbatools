@@ -218,6 +218,19 @@ function Import-DbaBinaryFile {
                 }
             }
 
+            # Every table needs a statement of its own, unless the caller gave one.
+            if ($Statement) {
+                $insertStatement = $Statement
+            } else {
+                $quotedBinaryColumn = "[$($BinaryColumn.Replace("]", "]]"))]"
+                if ($NoFileNameColumn) {
+                    $insertStatement = "INSERT INTO $db.$tbl ($quotedBinaryColumn) VALUES (@FileContents)"
+                } else {
+                    $quotedFileNameColumn = "[$($FileNameColumn.Replace("]", "]]"))]"
+                    $insertStatement = "INSERT INTO $db.$tbl ($quotedFileNameColumn, $quotedBinaryColumn) VALUES (@FileName, @FileContents)"
+                }
+            }
+
             foreach ($file in $FilePath) {
                 $file = $file.FullName
                 $filename = Split-Path -Path $file -Leaf
@@ -229,17 +242,9 @@ function Import-DbaBinaryFile {
                         $binaryreader = New-Object System.IO.BinaryReader $filestream
                         $fileBytes = $binaryreader.ReadBytes($filestream.Length)
 
-                        if (-not $Statement) {
-                            if ($NoFileNameColumn) {
-                                $Statement = "INSERT INTO $db.$tbl ([$BinaryColumn]) VALUES (@FileContents)"
-                            } else {
-                                $Statement = "INSERT INTO $db.$tbl ([$FileNameColumn], [$BinaryColumn]) VALUES (@FileName, @FileContents)"
-                            }
-                        }
-
-                        Write-Message -Level Verbose -Message "Statement: $Statement"
+                        Write-Message -Level Verbose -Message "Statement: $insertStatement"
                         $cmd = $server.ConnectionContext.SqlConnectionObject.CreateCommand()
-                        $cmd.CommandText = $Statement
+                        $cmd.CommandText = $insertStatement
                         # The connection belongs to the caller, so it is only opened and closed again if it was
                         # closed to begin with. Opening an open connection throws, and closing the connection of
                         # the caller takes their session with it. See #10554.

@@ -84,4 +84,39 @@ DBCC SHRINKFILE ($($databaseName1)_log, TRUNCATEONLY);
         }
         #>
     }
+
+    Context "When the database name contains special characters" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # $& is what -replace would turn into the text it found
+            $specialName = "dbatoolsci_it's]a`$&b_$(Get-Random)"
+            $specialDb = New-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Name $specialName
+            $null = $specialDb.Query("SELECT c.* INTO dbo.Grow FROM sys.all_columns AS c CROSS JOIN (SELECT TOP 20 object_id AS id FROM sys.all_objects) AS o")
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $specialName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Finds the growth events of the database" {
+            $results = Find-DbaDbGrowthEvent -SqlInstance $TestConfig.InstanceSingle -Database $specialName -EventType Growth
+            $WarnVar | Should -BeNullOrEmpty
+            $results | Should -Not -BeNullOrEmpty
+            $results.DatabaseName | Select-Object -Unique | Should -Be $specialName
+            $results.DatabaseId | Select-Object -Unique | Should -Be $specialDb.ID
+        }
+
+        It "Returns nothing and does not warn when no database is left" {
+            $results = Find-DbaDbGrowthEvent -SqlInstance $TestConfig.InstanceSingle -Database $specialName -ExcludeDatabase $specialName
+            $WarnVar | Should -BeNullOrEmpty
+            $results | Should -BeNullOrEmpty
+        }
+    }
 }

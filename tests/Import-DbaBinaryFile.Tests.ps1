@@ -131,4 +131,60 @@ Describe $CommandName -Tag IntegrationTests {
             { $callerServer.ConnectionContext.ExecuteScalar("SELECT COUNT(*) FROM #dbatoolsci_marker") } | Should -Not -Throw
         }
     }
+
+    Context "When the column names contain a closing bracket" {
+        BeforeEach {
+            $splatSpecialTable = @{
+                SqlInstance     = $TestConfig.InstanceSingle
+                Database        = $dbName
+                Query           = "IF OBJECT_ID('dbo.SpecialColumns') IS NOT NULL DROP TABLE dbo.SpecialColumns; CREATE TABLE dbo.SpecialColumns ([file]]name] nvarchar(255), [file]]data] varbinary(max))"
+                EnableException = $true
+            }
+            $null = Invoke-DbaQuery @splatSpecialTable
+        }
+
+        It "Imports the file with its name" {
+            $results = Import-DbaBinaryFile -SqlInstance $TestConfig.InstanceSingle -Database $dbName -Table SpecialColumns -FilePath "$importPath\first.txt"
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Status | Should -Be "Success"
+            $row = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $dbName -Query "SELECT [file]]name] AS FileName, DATALENGTH([file]]data]) AS FileSize FROM dbo.SpecialColumns"
+            $row.FileName | Should -Be "first.txt"
+            $row.FileSize | Should -Be (Get-Item -Path "$importPath\first.txt").Length
+        }
+
+        It "Imports the file without its name" {
+            $splatNoName = @{
+                SqlInstance      = $TestConfig.InstanceSingle
+                Database         = $dbName
+                Table            = "SpecialColumns"
+                FilePath         = "$importPath\first.txt"
+                NoFileNameColumn = $true
+            }
+            $results = Import-DbaBinaryFile @splatNoName
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Status | Should -Be "Success"
+            $row = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $dbName -Query "SELECT [file]]name] AS FileName, DATALENGTH([file]]data]) AS FileSize FROM dbo.SpecialColumns"
+            $row.FileName | Should -BeNullOrEmpty
+            $row.FileSize | Should -Be (Get-Item -Path "$importPath\first.txt").Length
+        }
+    }
+
+    Context "When more than one table is piped in" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $dbName -Query "CREATE TABLE dbo.PipedOne (FileName nvarchar(255), FileData varbinary(max)); CREATE TABLE dbo.PipedTwo (DocumentName nvarchar(255), Document varbinary(max))"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Imports the file into each of them" {
+            $pipedTables = Get-DbaDbTable -SqlInstance $TestConfig.InstanceSingle -Database $dbName -Table PipedOne, PipedTwo
+            $results = $pipedTables | Import-DbaBinaryFile -FilePath "$importPath\first.txt"
+            $results.Table | Should -Be "PipedOne", "PipedTwo"
+            $counts = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceSingle -Database $dbName -Query "SELECT (SELECT COUNT(*) FROM dbo.PipedOne) AS One, (SELECT COUNT(*) FROM dbo.PipedTwo) AS Two"
+            $counts.One | Should -Be 1
+            $counts.Two | Should -Be 1
+        }
+    }
 }

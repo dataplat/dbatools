@@ -109,11 +109,15 @@ Describe $CommandName -Tag IntegrationTests {
             # The command creates the folder of the database below the shared path from this session and then asks the
             # instance whether it exists. An instance that reaches the share over the network can see a new folder only
             # some seconds later, and the setup then fails with "is not valid or can't be reached". So the folder is
-            # created here, and the setup starts once the instance sees it.
+            # created here, and the setup starts once the instance sees it. The same goes for the folder of the database
+            # below the copy destination.
             $null = New-Item -Path (Join-Path -Path $sharedPath -ChildPath $primaryDatabase) -ItemType Directory
-            $folderWatch = [System.Diagnostics.Stopwatch]::StartNew()
-            while (-not (Test-DbaPath -SqlInstance $TestConfig.InstanceSingle -Path "$sharedPathUnc\$primaryDatabase") -and $folderWatch.Elapsed.TotalSeconds -lt 60) {
-                Start-Sleep -Seconds 1
+            $null = New-Item -Path (Join-Path -Path $copyDestinationFolder -ChildPath $primaryDatabase) -ItemType Directory
+            foreach ($setupFolder in "$sharedPathUnc\$primaryDatabase", "$copyDestinationFolder\$primaryDatabase") {
+                $folderWatch = [System.Diagnostics.Stopwatch]::StartNew()
+                while (-not (Test-DbaPath -SqlInstance $TestConfig.InstanceSingle -Path $setupFolder) -and $folderWatch.Elapsed.TotalSeconds -lt 60) {
+                    Start-Sleep -Seconds 1
+                }
             }
             $splatLogShipping = @{
                 SourceSqlInstance       = $TestConfig.InstanceSingle
@@ -158,6 +162,73 @@ Describe $CommandName -Tag IntegrationTests {
 
         It "Brings the database online" {
             (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $secondaryDatabase).Status | Should -Be "Normal"
+        }
+    }
+
+    Context "When the name of the secondary database contains special characters" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # The command needs a restoring database, the two jobs and the rows in msdb that name them, so these are
+            # created directly.
+            $specialRandom = Get-Random
+            $specialName = "dbatoolsci_it's]recovery_$specialRandom"
+            $specialPrimary = "dbatoolsci_primary_$specialRandom"
+            $specialCopyJob = "dbatoolsci_lscopy_$specialRandom"
+            $specialRestoreJob = "dbatoolsci_lsrestore_$specialRandom"
+            $server = Connect-DbaInstance -SqlInstance $TestConfig.InstanceSingle
+
+            $null = New-DbaDatabase -SqlInstance $server -Name $specialName -RecoveryModel Full
+            $null = $server.Query("BACKUP DATABASE [$($specialName.Replace("]", "]]"))] TO DISK = 'NUL'")
+            $null = $server.Query("BACKUP LOG [$($specialName.Replace("]", "]]"))] TO DISK = 'NUL' WITH NORECOVERY")
+            foreach ($specialJob in $specialCopyJob, $specialRestoreJob) {
+                $null = New-DbaAgentJob -SqlInstance $server -Job $specialJob
+                $splatJobStep = @{
+                    SqlInstance = $server
+                    Job         = $specialJob
+                    StepName    = "nothing to do"
+                    Subsystem   = "TransactSql"
+                    Command     = "SELECT 1"
+                }
+                $null = New-DbaAgentJobStep @splatJobStep
+            }
+            $registerSecondary = @"
+DECLARE @id UNIQUEIDENTIFIER = NEWID();
+INSERT INTO msdb.dbo.log_shipping_secondary
+    (secondary_id, primary_server, primary_database, backup_source_directory, backup_destination_directory,
+    file_retention_period, copy_job_id, restore_job_id, monitor_server, monitor_server_security_mode)
+SELECT @id, @@SERVERNAME, N'$specialPrimary', N'none', N'none', 1, c.job_id, r.job_id, @@SERVERNAME, 1
+FROM msdb.dbo.sysjobs AS c CROSS JOIN msdb.dbo.sysjobs AS r
+WHERE c.name = N'$specialCopyJob' AND r.name = N'$specialRestoreJob';
+INSERT INTO msdb.dbo.log_shipping_secondary_databases
+    (secondary_database, secondary_id, restore_delay, restore_all, restore_mode, disconnect_users, block_size, buffer_count, max_transfer_size)
+VALUES (N'$($specialName.Replace("'", "''"))', @id, 0, 1, 0, 0, -1, -1, -1);
+"@
+            $null = $server.Query($registerSecondary)
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $unregisterSecondary = @"
+DELETE FROM msdb.dbo.log_shipping_secondary_databases WHERE secondary_database = N'$($specialName.Replace("'", "''"))';
+DELETE FROM msdb.dbo.log_shipping_secondary WHERE primary_database = N'$specialPrimary';
+"@
+            $null = $server.Query($unregisterSecondary)
+            $null = Remove-DbaAgentJob -SqlInstance $server -Job $specialCopyJob, $specialRestoreJob
+            $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $specialName
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Recovers the database" {
+            $results = Invoke-DbaDbLogShipRecovery -SqlInstance $TestConfig.InstanceSingle -Database $specialName -Delay 1
+            $WarnVar | Should -BeNullOrEmpty
+            $results.Database | Should -Be $specialName
+            $results.RecoverResult | Should -Be "Success"
+            (Get-DbaDatabase -SqlInstance $TestConfig.InstanceSingle -Database $specialName).Status | Should -Be "Normal"
         }
     }
 }

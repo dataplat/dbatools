@@ -201,7 +201,7 @@ function Export-DbaBinaryFile {
             # Stream buffer size in bytes.
             $bufferSize = 8192
             if (-not $PSBoundParameters.Query) {
-                $Query = "SELECT [$FileNameColumn], [$BinaryColumn] FROM $db.$tbl"
+                $Query = "SELECT [$($FileNameColumn.Replace("]", "]]"))], [$($BinaryColumn.Replace("]", "]]"))] FROM $db.$tbl"
             }
             <#
                 INSERT INTO [test].[dbo].[MyTable] ([FileName], TheFile)
@@ -248,7 +248,7 @@ function Export-DbaBinaryFile {
             } catch {
                 Stop-Function -Message "Failed to export binary file from $($tbl.Name) in $($tbl.Parent.Name) on $($server.Name)" -ErrorRecord $PSItem -Continue
             } finally {
-                if (-not $reader.IsClosed ) {
+                if ($reader -and -not $reader.IsClosed) {
                     $reader.Close()
                 }
                 if ($filestream.CanRead) {
