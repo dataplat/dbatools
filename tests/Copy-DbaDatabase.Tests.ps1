@@ -1217,6 +1217,46 @@ Describe $CommandName -Tag IntegrationTests {
             $trustState.Trustworthy | Should -BeTrue
         }
 
+        It "Leaves TRUSTWORTHY off when the login of the same name on the destination is another one" {
+            # Created on its own and not copied, so the login has another SID
+            $splatOtherLogin = @{
+                SqlInstance     = $TestConfig.InstanceCopy2
+                Login           = $trustOwner
+                SecurePassword  = ConvertTo-SecureString "0ther$trustRandom!" -AsPlainText -Force
+                EnableException = $true
+            }
+            $null = New-DbaLogin @splatOtherLogin
+            $splatTrustCopy = @{
+                Source        = $TestConfig.InstanceCopy1
+                Destination   = $TestConfig.InstanceCopy2
+                Database      = $trustDb
+                BackupRestore = $true
+                SharedPath    = $NetworkPath
+                WarningAction = "SilentlyContinue"
+            }
+            $trustResult = Copy-DbaDatabase @splatTrustCopy
+            $WarnVar | Should -BeLike "*TRUSTWORTHY is not carried over*$trustOwner*"
+            $trustResult.Status | Should -Be "Successful"
+            $trustState = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $trustQuery
+            $trustState.OwnerName | Should -Be $trustOwner
+            $trustState.Trustworthy | Should -BeFalse
+        }
+
+        It "Carries TRUSTWORTHY over when sa owns the database on both instances" {
+            $null = Set-DbaDbOwner -SqlInstance $TestConfig.InstanceCopy1 -Database $trustDb -EnableException
+            $splatTrustCopy = @{
+                Source        = $TestConfig.InstanceCopy1
+                Destination   = $TestConfig.InstanceCopy2
+                Database      = $trustDb
+                BackupRestore = $true
+                SharedPath    = $NetworkPath
+            }
+            $trustResult = Copy-DbaDatabase @splatTrustCopy
+            $WarnVar | Should -BeNullOrEmpty
+            $trustResult.Status | Should -Be "Successful"
+            (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Query $trustQuery).Trustworthy | Should -BeTrue
+        }
+
         It "Gives the source its owner back with -Reattach" {
             $splatTrustDetach = @{
                 Source        = $TestConfig.InstanceCopy1

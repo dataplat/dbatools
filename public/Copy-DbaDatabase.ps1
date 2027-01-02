@@ -8,7 +8,7 @@ function Copy-DbaDatabase {
 
         Offers two migration methods: backup/restore (safer, supports cross-version migrations) and detach/attach (faster, requires same SQL Server version). The backup/restore method creates copy-only backups to avoid breaking your existing backup chain, while detach/attach physically moves database files via administrative shares.
 
-        Automatically handles file path mapping, preserves database properties like ownership chaining and trustworthy settings (TRUSTWORTHY is not carried over when the owner has no login on the destination and has to be replaced), and includes safety checks for Availability Groups, mirroring, and replication. By default, databases are placed in the destination server's default data and log directories, but you can preserve the original folder structure or, with backup/restore, name the data, log and FILESTREAM directories.
+        Automatically handles file path mapping, preserves database properties like ownership chaining and trustworthy settings (TRUSTWORTHY is not carried over when the database gets another owner on the destination, which is a login with another SID), and includes safety checks for Availability Groups, mirroring, and replication. By default, databases are placed in the destination server's default data and log directories, but you can preserve the original folder structure or, with backup/restore, name the data, log and FILESTREAM directories.
 
         Works with named instances, clusters, SQL Server Express Edition, and Azure blob storage for cloud scenarios. Supports multiple destination servers, database renaming, and batch operations for migrating multiple databases efficiently.
 
@@ -645,11 +645,20 @@ function Copy-DbaDatabase {
             }
             try {
                 $null = $server.AttachDatabase($dbName, $fileStructure, $dbOwner, [Microsoft.SqlServer.Management.Smo.AttachOptions]::None)
-                return $true
             } catch {
                 Stop-Function -Message "Issue mounting database." -ErrorRecord $_
                 return $false
             }
+            # SMO sets the owner only under a condition and does not tell when it did not, so the owner is read back
+            try {
+                $attachedOwner = Get-DatabaseOwnerInfo -Server $server -Database $dbName
+                if ($server.GetStringComparer().Compare([string]$attachedOwner.Name, $dbOwner) -ne 0) {
+                    $null = $server.Query("ALTER AUTHORIZATION ON DATABASE::[$($dbName.Replace("]", "]]"))] TO [$($dbOwner.Replace("]", "]]"))]")
+                }
+            } catch {
+                Write-Message -Level Warning -Message "$dbName is attached to $server, but its owner could not be set to $dbOwner." -ErrorRecord $_
+            }
+            return $true
         }
 
         function Start-SqlFileTransfer {
@@ -1584,7 +1593,7 @@ function Copy-DbaDatabase {
                         }
 
                         # For the reattach, so this is a login of the source, whatever logins the destination has
-                        $dbOwner = $sourceServer.Databases[$dbName].Owner
+                        $dbOwner = $sourceDbOwnerInfo.Name
 
                         if (-not $dbOwner -or $sourceServer.Logins.Name -notcontains $dbOwner) {
                             $dbOwner = Get-SaLoginName -SqlInstance $sourceServer
@@ -1676,7 +1685,7 @@ function Copy-DbaDatabase {
                                         $NewDatabase.Alter()
                                         Write-Message -Level Verbose -Message "Successfully updated Trustworthy to $sourceDbTrustworthy for $destinationDbName on $destinstance"
                                     } else {
-                                        $trustworthyNote = "TRUSTWORTHY is not carried over, because the owner $($sourceDbOwnerInfo.Name) was replaced"
+                                        $trustworthyNote = "TRUSTWORTHY is not carried over, because the login that owns the database is not the owner on the source, $($sourceDbOwnerInfo.Name) with the SID $($sourceDbOwnerInfo.Sid)"
                                         Write-Message -Level Warning -Message "${trustworthyNote}: $destinationDbName on $destinstance. Set the owner first and then TRUSTWORTHY, if the database needs it."
                                     }
                                 } catch {

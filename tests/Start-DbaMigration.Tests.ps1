@@ -665,6 +665,59 @@ Describe $CommandName -Tag IntegrationTests {
         }
     }
 
+    Context "When two databases differ only in case and only one of them is TRUSTWORTHY" {
+        BeforeDiscovery {
+            # Databases whose names differ only in case exist on a case sensitive instance only. No CI environment has such
+            # an instance, so InstanceCaseSensitive comes from a lab configuration, as for the tests of Copy-DbaLogin, and
+            # this test skips itself everywhere else.
+            $hasCaseSensitive = -not [string]::IsNullOrWhiteSpace($TestConfig.InstanceCaseSensitive)
+        }
+
+        It "Sets TRUSTWORTHY only for the one that had it" -Skip:(-not $hasCaseSensitive) {
+            $global:dbatoolsciCaseServer = Connect-DbaInstance -SqlInstance $TestConfig.InstanceCaseSensitive
+            $global:dbatoolsciCaseDb = "dbatoolsci_TrustCase$random"
+            $lowerCaseDb = $global:dbatoolsciCaseDb.ToLowerInvariant()
+            $dataPath = $global:dbatoolsciCaseServer.DefaultFile.TrimEnd("\")
+            try {
+                # The file names differ, because the file system ignores case
+                $null = $global:dbatoolsciCaseServer.Query("CREATE DATABASE [$($global:dbatoolsciCaseDb)] ON (NAME = data1, FILENAME = '$dataPath\trustcase1_$random.mdf') LOG ON (NAME = log1, FILENAME = '$dataPath\trustcase1_$random.ldf')")
+                $null = $global:dbatoolsciCaseServer.Query("CREATE DATABASE [$lowerCaseDb] ON (NAME = data2, FILENAME = '$dataPath\trustcase2_$random.mdf') LOG ON (NAME = log2, FILENAME = '$dataPath\trustcase2_$random.ldf')")
+                $null = $global:dbatoolsciCaseServer.Query("ALTER DATABASE [$($global:dbatoolsciCaseDb)] SET TRUSTWORTHY ON")
+
+                # There is only one such instance, so it is the source and the destination. What the copy does is what it
+                # does when the owner has no login yet: both databases are there, without TRUSTWORTHY.
+                Mock -CommandName Copy-DbaLogin -ModuleName dbatools -MockWith { }
+                Mock -CommandName Copy-DbaDatabase -ModuleName dbatools -MockWith {
+                    $null = $global:dbatoolsciCaseServer.Query("ALTER DATABASE [$($global:dbatoolsciCaseDb)] SET TRUSTWORTHY OFF")
+                    foreach ($copiedName in $global:dbatoolsciCaseDb, $global:dbatoolsciCaseDb.ToLowerInvariant()) {
+                        [PSCustomObject]@{
+                            Name                = $copiedName
+                            DestinationServer   = $global:dbatoolsciCaseServer.Name
+                            DestinationDatabase = $copiedName
+                            Status              = "Successful"
+                        }
+                    }
+                }
+                $splatCaseMigration = @{
+                    Source        = $TestConfig.InstanceCaseSensitive
+                    Destination   = $TestConfig.InstanceCaseSensitive
+                    BackupRestore = $true
+                    SharedPath    = $backupPath
+                    Exclude       = "SpConfigure", "SysDbUserObjects", "AgentServer", "CentralManagementServer", "ExtendedEvents", "PolicyManagement", "ResourceGovernor", "Endpoints", "ServerAuditSpecifications", "Audits", "LinkedServers", "SystemTriggers", "DataCollector", "DatabaseMail", "BackupDevices", "Credentials", "StartupProcedures", "MasterCertificates", "CustomErrors", "ServerRoles", "ExtendedStoredProcedures", "SsisCatalog"
+                }
+                $null = Start-DbaMigration @splatCaseMigration
+
+                $caseStates = @($global:dbatoolsciCaseServer.Query("SELECT name, is_trustworthy_on FROM sys.databases WHERE name IN (N'$($global:dbatoolsciCaseDb)', N'$lowerCaseDb')"))
+                $caseStates.Count | Should -Be 2
+                ($caseStates | Where-Object name -ceq $global:dbatoolsciCaseDb).is_trustworthy_on | Should -BeTrue
+                ($caseStates | Where-Object name -ceq $lowerCaseDb).is_trustworthy_on | Should -BeFalse
+            } finally {
+                $null = Remove-DbaDatabase -SqlInstance $TestConfig.InstanceCaseSensitive -Database $global:dbatoolsciCaseDb, $lowerCaseDb -EnableException
+                Remove-Variable -Name dbatoolsciCaseServer, dbatoolsciCaseDb -Scope Global
+            }
+        }
+    }
+
     Context "When using SetSourceOffline parameter" {
         BeforeAll {
             $PSDefaultParameterValues["*-Dba*:EnableException"] = $true

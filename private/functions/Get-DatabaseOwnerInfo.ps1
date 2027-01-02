@@ -3,7 +3,7 @@ function Get-DatabaseOwnerInfo {
     .SYNOPSIS
         Internal function. Returns the owner of a database and whether the database is TRUSTWORTHY, read from the instance.
 
-        IsSa is true for the login with the SID 0x01, whatever its name is. Returns nothing if the database does not exist.
+        Sid is the SID of the owner as a string such as 0x01, which is sa, whatever its name is. Returns nothing if the database does not exist.
     #>
     [CmdletBinding()]
     param (
@@ -15,7 +15,7 @@ function Get-DatabaseOwnerInfo {
 
     $query = @"
 SELECT SUSER_SNAME(owner_sid) AS OwnerName,
-    CAST(CASE WHEN owner_sid = 0x01 THEN 1 ELSE 0 END AS bit) AS IsSa,
+    CONVERT(varchar(200), owner_sid, 1) AS OwnerSid,
     is_trustworthy_on AS Trustworthy
 FROM sys.databases
 WHERE name = N'$($Database.Replace("'", "''"))'
@@ -23,7 +23,7 @@ WHERE name = N'$($Database.Replace("'", "''"))'
     foreach ($row in $Server.Query($query)) {
         [PSCustomObject]@{
             Name        = [string]$row.OwnerName
-            IsSa        = [bool]$row.IsSa
+            Sid         = [string]$row.OwnerSid
             Trustworthy = [bool]$row.Trustworthy
         }
     }

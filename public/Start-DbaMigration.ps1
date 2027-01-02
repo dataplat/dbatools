@@ -556,7 +556,8 @@ function Start-DbaMigration {
                 }
 
                 # Read before the copy, because a detached database is no longer on the source afterwards
-                $trustworthyOwners = @{ }
+                # Ordinal, because Orders and orders are two databases on a case sensitive instance
+                $trustworthyOwners = New-Object -TypeName System.Collections.Hashtable -ArgumentList ([System.StringComparer]::Ordinal)
                 foreach ($sourceDb in ($sourceServer.Databases | Where-Object { -not $PSItem.IsSystemObject -and $PSItem.Trustworthy })) {
                     $trustworthyOwners[$sourceDb.Name] = Get-DatabaseOwnerInfo -Server $sourceServer -Database $sourceDb.Name
                 }
